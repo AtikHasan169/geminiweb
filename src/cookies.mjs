@@ -167,13 +167,21 @@ export async function importCookie(body) {
     body: { label, cookie: header, note: 'Added by geminiweb admin', authuser: authUser },
   });
   const addData = await addRes.json().catch(() => ({}));
-  if (!addRes.ok || !Number.isInteger(addData?.added?.id)) {
+  // The backend returns the added account directly ({id, label, ...}) —
+  // NOT wrapped in {added: {...}}. The magpie base reads added.id at top
+  // level (setup.mjs importCookie); the wrapped shape is kept only as a
+  // fallback. A 200 without a top-level id used to throw "unknown error"
+  // even though the cookie was accepted.
+  const id = Number.isInteger(addData?.id)
+    ? addData.id
+    : (Number.isInteger(addData?.added?.id) ? addData.added.id : null);
+  if (!addRes.ok || id === null) {
+    const detail = addData?.error || JSON.stringify(addData || {}).slice(0, 200) || 'unknown error';
     throw Object.assign(
-      new Error(`The backend rejected the cookie (HTTP ${addRes.status}): ${addData?.error || 'unknown error'}`),
+      new Error(`The backend rejected the cookie (HTTP ${addRes.status}): ${detail}`),
       { status: 502, code: 'GOOGLE_COOKIES_INVALID' },
     );
   }
-  const id = addData.added.id;
 
   // Validate live: the backend itself fetches gemini.google.com with it.
   let checkData = null;
