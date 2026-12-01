@@ -14,12 +14,15 @@ process.env.GEMINIWEB_BACKEND_PORT = '18085';
 
 const SECRET = 'test-secret-123';
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-const GIF_BYTES = Buffer.from('GIF89a', 'ascii');
+const GIF_BYTES = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(3594)]);
+let mockCaptchaBytes = GIF_BYTES;
+const seenRequests = [];
 
 // --- Mock upstream fetch (NID + BDRIS) ------------------------------------
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
+  seenRequests.push({ url: u, headers: { ...(init.headers || {}) } });
   const headers = new Headers({ 'Content-Type': 'text/html' });
   const ok = (body, extraHeaders = {}) => {
     const h = new Headers({ 'Content-Type': 'text/html', ...extraHeaders });
@@ -53,14 +56,16 @@ globalThis.fetch = async (url, init = {}) => {
       + '<tr><td>Sex</td><td>Male</td></tr></table>');
   }
   if (u.includes('/captcha.gif')) {
-    return new Response(GIF_BYTES, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
+    return new Response(mockCaptchaBytes, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
   }
   if (u === 'https://everify.bdris.gov.bd/') {
-    return ok('<html><body><form>'
+    const h = new Headers({ 'Content-Type': 'text/html' });
+    h.append('set-cookie', 'TS018a6c6e=mock-ts-1; Path=/');
+    return new Response('<html><body><form>'
       + '<input type="hidden" name="__RequestVerificationToken" value="TOKEN-XYZ">'
       + '<input type="hidden" name="CaptchaDeText" value="DE-123">'
       + '<img id="CaptchaImage" src="/captcha.gif">'
-      + '</form></body></html>');
+      + '</form></body></html>', { status: 200, headers: h });
   }
   throw new Error(`unexpected upstream URL in test: ${u}`);
 };
@@ -195,6 +200,33 @@ test('BRN validate rejects non-numeric dates', async () => {
     () => identity.brnValidate({ session_id: start.session_id, brn: '1', day: 'x', month: 1, year: 1990, captcha: '1' }),
     (err) => err.code === 'bad_request',
   );
+});
+
+test('BRN start sends browser headers and carries homepage cookies to the captcha image', async () => {
+  seenRequests.length = 0;
+  const start = await identity.brnStart();
+  assert.ok(start.session_id);
+  const home = seenRequests.find((r) => r.url === 'https://everify.bdris.gov.bd/');
+  assert.ok(home, 'homepage was requested');
+  assert.match(home.headers['User-Agent'] || '', /Mozilla/);
+  const img = seenRequests.find((r) => r.url.includes('/captcha.gif'));
+  assert.ok(img, 'captcha image was requested');
+  assert.match(img.headers.Cookie || '', /TS018a6c6e=mock-ts-1/);
+});
+
+test('BRN start rejects the BDRIS placeholder image instead of returning it', async () => {
+  seenRequests.length = 0;
+  mockCaptchaBytes = Buffer.alloc(1237);
+  try {
+    await assert.rejects(
+      () => identity.brnStart(),
+      (err) => err.code === 'brn_unreachable',
+    );
+  } finally {
+    mockCaptchaBytes = GIF_BYTES;
+  }
+  // One retry: the placeholder-sized image was fetched twice.
+  assert.equal(seenRequests.filter((r) => r.url.includes('/captcha.gif')).length, 2);
 });
 
 after(() => { globalThis.fetch = realFetch; });

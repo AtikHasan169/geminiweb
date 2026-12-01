@@ -380,11 +380,29 @@ function detectImageMime(buf) {
   return 'image/png';
 }
 
-export async function brnStart() {
+// BDRIS only serves the real captcha to browser-like requests: without a
+// browser User-Agent/Referer the homepage sets a reduced cookie set, and the
+// captcha image request then gets BDRIS's placeholder GIF (black + red X,
+// HTTP 200, valid GIF — no error signal). Teal sends these headers; match it.
+const BRN_BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Origin: BRN_BASE_URL,
+  Referer: `${BRN_BASE_URL}/`,
+};
+
+// Real BDRIS captchas are multi-KB GIFs (measured 3.6–4.7 KB); the placeholder
+// BDRIS serves without the session cookies is 1237 bytes (md5
+// 7748ae3666d0361a89af8b50169b69ef, 2 colours, no digits).
+const BRN_CAPTCHA_MIN_BYTES = 2000;
+
+async function brnFetchPageAndCaptcha() {
   const jar = newJar();
   let page;
   try {
-    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar);
+    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar, { headers: BRN_BROWSER_HEADERS });
     page = await res.text();
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
@@ -405,7 +423,7 @@ export async function brnStart() {
   const imgUrl = imgSrc.startsWith('http') ? imgSrc : `${BRN_BASE_URL}${imgSrc.startsWith('/') ? '' : '/'}${imgSrc}`;
   let imageBuf;
   try {
-    const res = await upstreamGet(imgUrl, jar);
+    const res = await upstreamGet(imgUrl, jar, { headers: BRN_BROWSER_HEADERS });
     imageBuf = Buffer.from(await res.arrayBuffer());
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
@@ -423,7 +441,21 @@ export async function brnStart() {
   return {
     session_id: sessionId,
     captcha_image: `data:${mime};base64,${imageBuf.toString('base64')}`,
+    image_bytes: imageBuf.length,
   };
+}
+
+export async function brnStart() {
+  // A placeholder image means the session cookies did not take; retry once
+  // with a fresh page load instead of handing the panel a useless image.
+  // If it persists, fail as brn_unreachable so the panel says "try again"
+  // rather than showing a black box with a red X.
+  let last = await brnFetchPageAndCaptcha();
+  if (last.image_bytes < BRN_CAPTCHA_MIN_BYTES) last = await brnFetchPageAndCaptcha();
+  if (last.image_bytes < BRN_CAPTCHA_MIN_BYTES) {
+    throw Object.assign(new Error('BDRIS site returned no usable captcha image.'), { status: 502, code: 'brn_unreachable' });
+  }
+  return { session_id: last.session_id, captcha_image: last.captcha_image };
 }
 
 export async function brnGuess(sessionId, ocrImpl = null) {
