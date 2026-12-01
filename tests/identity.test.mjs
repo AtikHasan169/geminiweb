@@ -48,12 +48,25 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response('<html><head><meta name="_csrf" content="CSRF-ABC-123"></head></html>', { status: 200, headers });
   }
   if (u.includes('/UBRNVerification/Search')) {
-    return ok('<table class="table-hover">'
-      + '<tr><td>BRN</td><td>20001234567890123</td></tr>'
-      + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
-      + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
-      + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr>'
-      + '<tr><td>Sex</td><td>Male</td></tr></table>');
+    // Real BDRIS result shape: two positional tables (labels are Bangla),
+    // table 0 = header (row 2: reg date / office / issuance date, row 4:
+    // dob / brn / sex), table 1 = names (row 0: person, row 1: place of
+    // birth, row 2: mother, row 3: mother nationality, row 4: father,
+    // row 5: father nationality; cell [1] = Bangla, cell [3] = English).
+    return ok('<table class="table table-hover">'
+      + '<tr><td>Birth Registration Record Verification</td></tr>'
+      + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
+      + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
+      + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
+      + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>'
+      + '<table class="table table-hover">'
+      + '<tr><td>নিবন্ধিত ব্যক্তির নাম</td><td>আতিক হাসান</td><td>Registered Person Name</td><td>ATIK HASAN</td><td></td></tr>'
+      + '<tr><td>জন্মস্থান</td><td>কুষ্টিয়া</td><td>Place of Birth</td><td>KUSHTIA</td></tr>'
+      + '<tr><td>মাতার নাম</td><td>মোছাঃ ফাতেমা বেগম</td><td>Mother\'s Name</td><td>MST FATEMA BEGUM</td></tr>'
+      + '<tr><td>মাতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Mother\'s Nationality</td><td>Bangladeshi</td></tr>'
+      + '<tr><td>পিতার নাম</td><td>মোঃ আব্দুল করিম</td><td>Father\'s Name</td><td>MD ABDUL KARIM</td></tr>'
+      + '<tr><td>পিতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Father\'s Nationality</td><td>Bangladeshi</td></tr></table>'
+      + '<em>CHAPRA, KUMARKHALI, KUSHTIA.</em>');
   }
   if (u.includes('/captcha.gif')) {
     return new Response(mockCaptchaBytes, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
@@ -123,19 +136,74 @@ test('parseFormFields extracts inputs, selects and textareas', () => {
   assert.deepEqual(fields[2], { tag: 'textarea', name: 'c', id: 'c', type: 'textarea', value: 'notes' });
 });
 
-test('parseBrnResult maps tables, normalises dates, title-cases English names', () => {
-  const ok = identity.parseBrnResult(
-    '<table class="table-hover"><tr><td>BRN</td><td>20001234567890123</td></tr>'
-    + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
-    + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
-    + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr></table>',
-  );
+const REAL_BRN_HTML = '<table class="table table-hover">'
+  + '<tr><td>Birth Registration Record Verification</td></tr>'
+  + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
+  + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
+  + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
+  + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>'
+  + '<table class="table table-hover">'
+  + '<tr><td>নিবন্ধিত ব্যক্তির নাম</td><td>আতিক হাসান</td><td>Registered Person Name</td><td>ATIK HASAN</td><td></td></tr>'
+  + '<tr><td>জন্মস্থান</td><td>কুষ্টিয়া</td><td>Place of Birth</td><td>KUSHTIA</td></tr>'
+  + '<tr><td>মাতার নাম</td><td>মোছাঃ ফাতেমা বেগম</td><td>Mother\'s Name</td><td>MST FATEMA BEGUM</td></tr>'
+  + '<tr><td>মাতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Mother\'s Nationality</td><td>Bangladeshi</td></tr>'
+  + '<tr><td>পিতার নাম</td><td>মোঃ আব্দুল করিম</td><td>Father\'s Name</td><td>MD ABDUL KARIM</td></tr>'
+  + '<tr><td>পিতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Father\'s Nationality</td><td>Bangladeshi</td></tr></table>'
+  + '<em>CHAPRA, KUMARKHALI, KUSHTIA.</em>';
+
+test('parseBrnResult parses the real two-table BDRIS shape positionally', () => {
+  const ok = identity.parseBrnResult(REAL_BRN_HTML);
   assert.equal(ok.status, 'SUCCESS');
   assert.equal(ok.data.brn, '20001234567890123');
+  assert.equal(ok.data.dor, '25/11/2026');
+  assert.equal(ok.data.doi, '25/11/2026');
   assert.equal(ok.data.dob, '15/01/1990');
-  assert.equal(ok.data.name_english, 'Atik Hasan');
+  assert.equal(ok.data.sex, 'Female');
+  assert.equal(ok.data.address1, 'Chapra Union Parishad');
+  assert.equal(ok.data.address2, 'Chapra, Kumarkhali, Kushtia');
   assert.equal(ok.data.name_bangla, 'আতিক হাসান');
+  assert.equal(ok.data.name_english, 'Atik Hasan');
+  assert.equal(ok.data.pob_bangla, 'কুষ্টিয়া, বাংলাদেশ');
+  assert.equal(ok.data.pob_english, 'Kushtia, Bangladesh');
+  assert.equal(ok.data.mother_bangla, 'মোছাঃ ফাতেমা বেগম');
+  assert.equal(ok.data.mother_english, 'Mst Fatema Begum');
+  assert.equal(ok.data.mother_n_bangla, 'বাংলাদেশী');
+  assert.equal(ok.data.mother_n_english, 'Bangladeshi');
+  assert.equal(ok.data.father_bangla, 'মোঃ আব্দুল করিম');
+  assert.equal(ok.data.father_english, 'Md Abdul Karim');
+  assert.equal(ok.data.father_n_bangla, 'বাংলাদেশী');
+  assert.equal(ok.data.father_n_english, 'Bangladeshi');
   assert.deepEqual(identity.parseBrnResult('<p>No Record Found</p>'), { status: 'FAILED', error: 'No Record Found' });
+});
+
+test('parseBrnResult fails instead of returning SUCCESS with garbage', () => {
+  // Live failure (2026-12-02): the old label/value regex matched only the
+  // header table and returned SUCCESS with one garbage field
+  // { dob: "Birth Registration Number / Sex" } and no names — the panel
+  // then marked the BRN correct while the name check silently did nothing.
+  const headerOnly = '<table class="table table-hover">'
+    + '<tr><td>Birth Registration Record Verification</td></tr>'
+    + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
+    + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
+    + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
+    + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>';
+  assert.deepEqual(
+    identity.parseBrnResult(headerOnly),
+    { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' },
+  );
+  // Structurally fine tables but no names: never SUCCESS without names.
+  const nameless = REAL_BRN_HTML
+    .replace('<td>আতিক হাসান</td>', '<td></td>')
+    .replace('<td>মোছাঃ ফাতেমা বেগম</td>', '<td></td>')
+    .replace('<td>মোঃ আব্দুল করিম</td>', '<td></td>');
+  assert.deepEqual(
+    identity.parseBrnResult(nameless),
+    { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' },
+  );
+  // A short second table (missing the father rows) also fails.
+  const shortSecond = REAL_BRN_HTML.slice(0, REAL_BRN_HTML.indexOf('<tr><td>পিতার নাম</td>'))
+    + '</table><em>CHAPRA, KUMARKHALI, KUSHTIA.</em>';
+  assert.equal(identity.parseBrnResult(shortSecond).status, 'FAILED');
 });
 
 test('NID start → guess → validate round trip (mocked upstream + OCR)', async () => {
