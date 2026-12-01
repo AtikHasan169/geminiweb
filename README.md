@@ -1,0 +1,90 @@
+# geminiweb — Gemini Gateway
+
+A Gemini Web wrapper API + playground dashboard, hosted on **Railway only**.
+Same features as `geminiwebapi`, rebuilt on a different engine: instead of
+reimplementing the Gemini Web protocol, this server downloads, verifies and
+runs the known-working **`gemini-web2api-go`** binary (v4.33.1-magpie.2, the
+engine behind `magpie-gemini-web`) and forwards requests to its
+OpenAI-compatible `/v1` API. Photos go through the binary too, which is the
+whole point — the Python reimplementation's image path hangs.
+
+## What it serves
+
+| Route | What it does |
+|---|---|
+| `GET /` | Playground dashboard (model picker, chat, photo attach, streaming, API key field, admin, docs) |
+| `GET /api/health` | `{status, maxUploadBytes, maxSingleFileBytes, backend}` |
+| `GET /api/models` | Model catalog (friendly IDs, live-discovered flag, usage) |
+| `POST /api/generate`, `POST /api/generate/fast` | Gateway generate — JSON, multipart, or raw image body. `"stream": true` returns SSE (unlike geminiwebapi, where the flag was ignored). |
+| `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible (stream supported) |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /claude/v1/models` | Claude-compatible (stream supported) |
+| `GET/POST /v1beta/models…`, `GET/POST /gemini/v1beta/models…` | Gemini-native `:generateContent` / `:streamGenerateContent` |
+| `POST /api/login`, `GET /api/auth/status`, `POST /api/logout` | Password login (12 h HMAC session cookie) |
+| `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
+| `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
+| `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
+
+Auth: `Authorization: Bearer <APP_PASSWORD>`, `X-API-Key`, or `?key=`.
+When no `APP_PASSWORD` is set, no auth is required.
+
+## Models
+
+Friendly IDs (same as geminiwebapi): `gemini-3.6-flash` (default),
+`gemini-auto`, `gemini-3.5-flash-lite`, `gemini-4-hydrogen`,
+`gemini-4-neon`, `gemini-4-carbon`, plus compat aliases
+`gemini-2.5-flash` → 3.6 Flash, `gemini-3.0-flash` → 4 Hydrogen,
+`gemini-2.5-pro` → 4 Neon, `gemini-3.0-pro` → 4 Carbon (by design), and
+the live-picker pins `gemini-everyday-help` → Hydrogen,
+`gemini-deeper-analysis-neon` → Neon,
+`gemini-code-and-complex-work-carbon` → Carbon.
+
+## Run locally
+
+```bash
+node server.mjs            # listens on :8080 (PORT env overrides)
+```
+
+The first start downloads the backend binary into `./data/bin` (SHA-256
+verified) and starts it on `127.0.0.1:8083`. Open `http://localhost:8080`,
+sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
+
+## Deploy on Railway
+
+1. Railway → New project → **Deploy from GitHub repo** → `AtikHasan169/geminiweb`.
+2. Railway builds the `Dockerfile` (Node 22; the binary is downloaded and
+   verified at build time).
+3. Variables:
+   - `APP_PASSWORD` — **required**, your API + playground password.
+   - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
+     (falls back to `APP_PASSWORD`).
+   - `GEMINIWEB_DATA_DIR=/data` — set when a volume is attached.
+4. Optional but recommended: add a **Volume** mounted at `/data` so the
+   Google cookie survives redeploys. Without it, re-paste the cookie after
+   each deploy.
+5. Deploy, open the Railway domain, sign in, Admin → paste the Google
+   cookie (private window, `gemini.google.com` request — must contain
+   `OSID`) → Save & validate. Test with a photo in the Playground.
+
+No Vercel files exist in this repo — Railway only, by design.
+
+## Tests
+
+```bash
+npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
+```
+
+## Layout
+
+- `server.mjs` — HTTP server + routing
+- `src/config.mjs` — env, constants, pinned binary release
+- `src/models.mjs` — model catalog, friendly-ID resolution, thinking modes
+- `src/auth.mjs` — password + HMAC session auth
+- `src/usage.mjs` — rate limits + usage counters (file-backed)
+- `src/binary.mjs` — download/verify/start the Go backend, admin API client
+- `src/cookies.mjs` — Google cookie parse/import/refresh
+- `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
+- `src/images.mjs` — image input normalisation, multipart parsing
+- `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
+- `src/http.mjs` — small HTTP helpers
+- `public/` — playground SPA (vanilla JS, no build step)
+- `scripts/download-binary.mjs` — binary download (build-time + fallback)

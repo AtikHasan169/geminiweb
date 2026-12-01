@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gemini Gateway · Studio &amp; Multi-Protocol API</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">✦</span>
+      <div>
+        <strong>Gemini Gateway</strong>
+        <small>Gemini Web wrapper · OpenAI / Claude / Gemini APIs</small>
+      </div>
+    </div>
+    <nav class="nav">
+      <button data-view="playground" class="active">Playground</button>
+      <button data-view="models">Models</button>
+      <button data-view="docs">Docs</button>
+      <button data-view="admin">Admin</button>
+      <button data-view="deploy">Deploy</button>
+    </nav>
+    <div class="top-right">
+      <span id="healthBadge" class="badge">checking…</span>
+      <span id="authBadge" class="badge">signed out</span>
+      <button id="logoutBtn" class="btn ghost hidden">Log out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Login gate -->
+    <section id="loginGate" class="card hidden">
+      <h2>Sign in</h2>
+      <p class="muted">This gateway is protected by <code>APP_PASSWORD</code>. Enter it once — a session cookie is kept for 12 hours.</p>
+      <div class="row">
+        <input id="loginPassword" type="password" placeholder="APP_PASSWORD" autocomplete="current-password">
+        <button id="loginBtn" class="btn primary">Sign in</button>
+      </div>
+      <p id="loginError" class="error hidden"></p>
+    </section>
+
+    <!-- Playground -->
+    <section id="view-playground" class="view">
+      <div class="grid">
+        <div class="card">
+          <h2>Playground</h2>
+          <label>Model
+            <select id="modelSelect"><option value="">loading models…</option></select>
+          </label>
+          <label>Protocol preset
+            <select id="presetSelect">
+              <option value="multipart">Gateway · /api/generate (multipart)</option>
+              <option value="fast-binary">Gateway fast · /api/generate/fast</option>
+              <option value="openai">OpenAI · /v1/chat/completions</option>
+              <option value="claude">Claude · /v1/messages</option>
+              <option value="gemini">Gemini · /v1beta/models/…:generateContent</option>
+              <option value="models-gateway">Models · GET /api/models</option>
+              <option value="models-openai">Models · GET /v1/models</option>
+              <option value="health">Health · GET /api/health</option>
+            </select>
+          </label>
+          <label>System prompt (OpenAI / Claude / Gemini only)
+            <textarea id="systemInput" rows="2" placeholder="Optional system instruction…"></textarea>
+          </label>
+          <label>Prompt
+            <textarea id="promptInput" rows="5" placeholder="Ask anything…">What text is visible in this image? Reply with only the visible text.</textarea>
+          </label>
+          <div class="row wrap">
+            <label class="inline">Thinking
+              <select id="thinkingSelect">
+                <option value="auto">Auto</option>
+                <option value="off">Off</option>
+                <option value="minimal">Minimal</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <label class="inline check"><input type="checkbox" id="jsonToggle"> JSON output</label>
+            <label class="inline check"><input type="checkbox" id="streamToggle"> Stream (SSE)</label>
+            <label class="inline check"><input type="checkbox" id="tempToggle" checked> Temporary chat</label>
+          </div>
+          <label>Photos
+            <input id="photoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+          </label>
+          <div id="photoPreview" class="photos"></div>
+          <label>API key <span class="muted">(sent as Authorization: Bearer — use your APP_PASSWORD)</span>
+            <input id="apiKeyInput" type="password" placeholder="YOUR_APP_PASSWORD" autocomplete="off">
+          </label>
+          <div class="row">
+            <button id="sendBtn" class="btn primary">Send</button>
+            <button id="clearBtn" class="btn ghost">Clear</button>
+            <span id="sendStatus" class="muted"></span>
+          </div>
+          <h3>Response</h3>
+          <div id="thoughtsBox" class="thoughts hidden"></div>
+          <pre id="responseBox" class="response">No response yet.</pre>
+        </div>
+        <div class="card">
+          <h2>Request preview</h2>
+          <div class="tabs">
+            <button data-tab="json" class="active">JSON</button>
+            <button data-tab="curl">cURL</button>
+            <button data-tab="python">Python</button>
+            <button data-tab="node">Node</button>
+          </div>
+          <pre id="payloadPreview" class="response">—</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Models -->
+    <section id="view-models" class="view hidden">
+      <div class="card">
+        <h2>Models <button id="refreshModelsBtn" class="btn ghost small">Refresh</button></h2>
+        <p class="muted" id="modelsMeta">—</p>
+        <div id="modelsList" class="models"></div>
+      </div>
+    </section>
+
+    <!-- Docs -->
+    <section id="view-docs" class="view hidden">
+      <div class="card docs">
+        <h2>API docs</h2>
+        <p>All API calls accept <code>Authorization: Bearer &lt;APP_PASSWORD&gt;</code>, <code>X-API-Key</code>, or <code>?key=</code>. The playground sends the key from the API key field.</p>
+        <h3>Gateway</h3>
+        <pre>POST /api/generate        {prompt, model?, thinking_mode?, thinking?, json_mode?, json_schema?, temporary?, images?[]}
+POST /api/generate/fast   same — mode "fast_binary", default model gemini-auto, thinking off unless requested
+  Accepts: application/json, multipart/form-data (files), or a raw image body
+  (prompt/model via ?prompt= / X-Prompt headers). "stream": true returns SSE.
+  Response: {success, mode, model, thinking_mode, thinking_enabled, temporary,
+             thoughts, images_processed, payload_bytes, duration_ms, text}</pre>
+        <h3>Protocols</h3>
+        <pre>POST /v1/chat/completions            OpenAI — stream:true returns SSE
+GET  /v1/models
+POST /v1/messages                   Claude — stream:true returns SSE
+POST /v1/messages/count_tokens
+GET  /claude/v1/models
+GET  /v1beta/models[/{id}]          Gemini native (+ /gemini/v1beta/… variants)
+POST /v1beta/models/{id}:generateContent | :streamGenerateContent (SSE)</pre>
+        <h3>Admin &amp; usage</h3>
+        <pre>GET  /api/health                     {status, maxUploadBytes, maxSingleFileBytes, backend}
+GET  /api/models                     {models, liveDiscovered, accountSlot, defaultModel, thinkingModes, usage}
+GET  /api/usage                      usage snapshot (also /api/admin/usage, admin only)
+POST /api/admin/usage/config | /api/admin/usage/reset
+GET  /api/admin/cookies              cookie status (admin only)
+POST /api/admin/cookies              {mode: "header"|"pair", cookie_header | secure_1psid + secure_1psidts, auth_user}
+POST /api/admin/cookies/refresh
+DELETE /api/admin/cookies</pre>
+        <h3>Identity check (no auth — OCR calls are usage-counted)</h3>
+        <pre>GET  /api/nid/health | /api/brn/health
+POST /api/nid/start   → {session_id, captcha_image}
+POST /api/nid/guess   {session_id} → {captcha_guess, ocr_ok, ocr_error}
+POST /api/nid/validate {session_id, nid, day, month, year, captcha} → {result, fields?}
+POST /api/brn/start | /api/brn/guess | /api/brn/validate (brn instead of nid)</pre>
+      </div>
+    </section>
+
+    <!-- Admin -->
+    <section id="view-admin" class="view hidden">
+      <div class="grid">
+        <div class="card">
+          <h2>Google cookie</h2>
+          <p class="muted">Paste the full <code>cookie</code> header copied from a <code>gemini.google.com</code> request in a private window (Network tab). It must contain <code>OSID</code>. The backend stores it in its own pool — this server never keeps the raw cookie.</p>
+          <div class="row wrap">
+            <label class="inline">Mode
+              <select id="cookieMode">
+                <option value="header">Full cookie header</option>
+                <option value="pair">__Secure-1PSID pair</option>
+              </select>
+            </label>
+            <label class="inline">Account slot (authuser)
+              <input id="authUserInput" type="number" min="0" max="9" value="0" style="width:4rem">
+            </label>
+          </div>
+          <label id="cookieHeaderLabel">Cookie header
+            <textarea id="cookieInput" rows="4" placeholder="SID=…; HSID=…; SSID=…; APISID=…; SAPISID=…; __Secure-1PSID=…; OSID=…"></textarea>
+          </label>
+          <div id="pairInputs" class="hidden">
+            <label>__Secure-1PSID <input id="psidInput" type="text" autocomplete="off"></label>
+            <label>__Secure-1PSIDTS <input id="psidtsInput" type="text" autocomplete="off"></label>
+          </div>
+          <div class="row">
+            <button id="saveCookieBtn" class="btn primary">Save &amp; validate cookie</button>
+            <button id="refreshCookieBtn" class="btn">Refresh</button>
+            <button id="deleteCookieBtn" class="btn danger">Delete</button>
+          </div>
+          <p id="cookieMsg" class="muted"></p>
+          <h3>Status</h3>
+          <pre id="cookieStatus" class="response">—</pre>
+        </div>
+        <div class="card">
+          <h2>Backend &amp; usage</h2>
+          <p class="muted">Backend: gemini-web2api-go <span id="backendVersion">…</span> — <span id="backendStatus">…</span></p>
+          <pre id="usageBox" class="response">—</pre>
+          <div class="row">
+            <button id="resetUsageBtn" class="btn danger">Reset usage counters</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Deploy -->
+    <section id="view-deploy" class="view hidden">
+      <div class="card docs">
+        <h2>Deploy on Railway</h2>
+        <ol>
+          <li>In Railway, create a new project → <strong>Deploy from GitHub repo</strong> → pick <code>AtikHasan169/geminiweb</code>.</li>
+          <li>Railway builds the <code>Dockerfile</code> (Node 22). The <code>gemini-web2api-go</code> binary is downloaded and SHA-256-verified at build time.</li>
+          <li>Set variables (Variables tab):
+            <pre>APP_PASSWORD=your-strong-password
+IDENTITY_SESSION_SECRET=another-random-secret   (optional, falls back to APP_PASSWORD)
+GEMINIWEB_DATA_DIR=/data</pre>
+          </li>
+          <li>Optional but recommended: add a <strong>Volume</strong> mounted at <code>/data</code> so the Google cookie survives redeploys. Without it, re-paste the cookie after each deploy.</li>
+          <li>Deploy. Open the Railway domain — the playground loads. Sign in with <code>APP_PASSWORD</code>.</li>
+          <li>Admin → paste the Google cookie (private window, <code>gemini.google.com</code> request, must contain <code>OSID</code>) → Save &amp; validate.</li>
+          <li>Test in the Playground: pick a model, send a prompt — and attach a photo to check the image path.</li>
+        </ol>
+        <p class="muted">No Vercel files exist in this repo — Railway only, by design. The service listens on <code>$PORT</code>; the backend binary runs on <code>127.0.0.1:8083</code> inside the container.</p>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
