@@ -90,6 +90,24 @@ test('binaryModelFor: twin routing', () => {
   );
 });
 
+test('binaryModelFor: auto, aliases and picker pins translate to the canonical model the binary knows', () => {
+  // The binary rejects the friendly names with "unknown model: gemini-auto".
+  assert.deepEqual(binaryModelFor(selectModel('gemini-auto'), 'off'), { id: 'gemini-3.6-flash', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-2.5-flash'), 'off'), { id: 'gemini-3.6-flash', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-3.0-flash'), 'off'), { id: 'gemini-4-hydrogen', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-2.5-pro'), 'off'), { id: 'gemini-4-neon', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-3.0-pro'), 'off'), { id: 'gemini-4-carbon', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-everyday-help'), 'off'), { id: 'gemini-4-hydrogen', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-deeper-analysis-neon'), 'off'), { id: 'gemini-4-neon', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-code-and-complex-work-carbon'), 'off'), { id: 'gemini-4-carbon', reasoningEffort: 'none' });
+  // Canonical models pass through unchanged, and twins still route after translation.
+  assert.deepEqual(binaryModelFor(selectModel('gemini-3.6-flash'), 'off'), { id: 'gemini-3.6-flash', reasoningEffort: 'none' });
+  assert.deepEqual(binaryModelFor(selectModel('gemini-auto'), 'high'), { id: 'gemini-3.6-flash-thinking', reasoningEffort: 'high' });
+  // Live-discovered models carry no hex id and pass through unchanged.
+  const liveOnly = selectModel('gemini-video', [{ id: 'gemini-video' }]);
+  assert.deepEqual(binaryModelFor(liveOnly, 'off'), { id: 'gemini-video', reasoningEffort: 'none' });
+});
+
 test('mergeLiveModels: hides twins, marks live, keeps catalog order', () => {
   const merged = mergeLiveModels([
     'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-4-hydrogen-thinking',

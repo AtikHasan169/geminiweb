@@ -10,7 +10,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminiweb-generate-'));
-const MOCK_PORT = 18084;
+// Must differ from cookies.test.mjs (18084): node --test runs files in
+// parallel and two stub servers on one port crash with EADDRINUSE.
+const MOCK_PORT = 18085;
 process.env.GEMINIWEB_DATA_DIR = tmpDir;
 process.env.GEMINIWEB_BACKEND_PORT = String(MOCK_PORT);
 process.env.GEMINIWEB_BINARY_PATH = path.join(tmpDir, 'stub-binary.mjs');
@@ -186,10 +188,10 @@ test('handleGenerate: PHOTO is forwarded to the binary as a data URI', async () 
   assert.equal(imagePart.image_url.url, `data:image/png;base64,${PNG_1X1_B64}`);
   const textPart = content.find((p) => p.type === 'text');
   assert.ok(textPart.text.includes('What text is visible'));
-  // gemini-3.0-flash is the Hydrogen alias; the binary receives the friendly
-  // id as-is (it does its own model discovery, like the magpie plugin does —
-  // only the thinking-twin suffix is ever rewritten).
-  assert.equal(lastChatBody.model, 'gemini-3.0-flash');
+  // gemini-3.0-flash is the Hydrogen alias; the binary only knows its own
+  // model ids, so it receives the canonical gemini-4-hydrogen — the
+  // friendly name would be rejected with "unknown model".
+  assert.equal(lastChatBody.model, 'gemini-4-hydrogen');
 });
 
 test('handleGenerate: fast mode defaults to gemini-auto, thinking off', async () => {
@@ -256,7 +258,7 @@ test('OpenAI translation: messages + image_url pass through, response mapped', (
     stream: false,
   });
   assert.equal(model.id, 'gemini-3.0-flash');
-  assert.equal(out.model, 'gemini-3.0-flash');
+  assert.equal(out.model, 'gemini-4-hydrogen'); // binary-bound id: alias translated
   assert.equal(out.messages[0].content[1].type, 'image_url');
   const resp = generate.openAIResponseFromBinary(openAiReply('done', 'thinking…'), model);
   assert.equal(resp.object, 'chat.completion');

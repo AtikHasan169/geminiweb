@@ -1,8 +1,11 @@
 // Model catalog for geminiweb — the same friendly IDs geminiwebapi exposes,
-// with the same upstream identities. The Go backend is addressed by the
-// friendly id itself; aliases resolve to their canonical entry.
+// with the same upstream identities. The Go backend only knows its own
+// model ids: canonical entries are sent as-is, but aliases, the auto entry
+// and the live-picker pins are friendly names that must be translated to
+// the canonical entry sharing their upstream hex id (see binaryModelFor).
+// The binary rejects anything else with "unknown model: <id>".
 //
-// Canonical upstream hex ids are kept for reference/compat (the Python
+// Canonical upstream hex ids are kept for that translation (the Python
 // implementation addressed Gemini Web by hex id in a request header; the
 // binary takes the friendly name). isAlias entries are compat names that
 // deliberately resolve to another model: gemini-2.5-flash -> 3.6 Flash,
@@ -183,7 +186,17 @@ export function resolveThinking(model, requestedMode) {
 // understands, and to the model id the binary expects (magpie twin routing:
 // medium -> <model>-thinking-medium, high -> <model>-thinking).
 export function binaryModelFor(model, thinkingMode, binaryModelIds = null) {
+  // The binary only knows its own model ids (its /v1/models list). Friendly
+  // names that are not on that list — gemini-auto, the compat aliases and
+  // the live-picker pins — share an upstream hex id with the canonical
+  // model they stand for, so translate to that canonical entry first.
+  // Without this the binary answers "unknown model: gemini-auto".
   let id = model.id;
+  if (model.upstreamModelId) {
+    const canonical = CATALOG.find((m) =>
+      m.upstreamModelId === model.upstreamModelId && !m.isAlias && m.id !== 'gemini-auto');
+    if (canonical) id = canonical.id;
+  }
   let reasoningEffort = 'none';
   if (thinkingMode === 'minimal') reasoningEffort = 'minimal';
   else if (thinkingMode === 'low') reasoningEffort = 'low';
