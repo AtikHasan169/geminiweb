@@ -3,42 +3,54 @@
 // the e-Passport NID check, the cookie admin, and the playground SPA.
 // Pure node:http; the only runtime dependency is the MongoDB driver
 // (e-Passport session state).
+//
+// API contract mirrors geminiwebapi's api/index.py + identity_routes.py:
+// same routes, auth credentials, 401 bodies, validation errors, response
+// shapes, rate-limit headers and SSE event shapes.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  APP_PASSWORD,
   BACKEND_VERSION,
   MAX_SINGLE_FILE_BYTES,
   MAX_TOTAL_BYTES,
   PORT,
 } from './src/config.mjs';
-import { authenticate, authRequired, clearSessionCookieHeader, issueSessionToken, sessionCookieHeader, verifySessionToken } from './src/auth.mjs';
-import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
-import { clearCookie, cookieStatus, importCookie, refreshCookie } from './src/cookies.mjs';
 import {
-  binaryChat,
-  binaryChatStream,
-  claudeRequestToBinary,
-  claudeResponseFromBinary,
-  claudeSseEvents,
-  geminiRequestToBinary,
-  geminiResponseFromBinary,
+  authenticate,
+  authRequired,
+  clearSessionCookieHeader,
+  issueSessionToken,
+  passwordMatches,
+  sessionCookieHeader,
+} from './src/auth.mjs';
+import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
+import { clearCookie, cookieStatus, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
+import {
+  checkReserveOrThrow,
+  extractClaudePrompt,
+  extractGeminiPrompt,
+  extractOpenAIPrompt,
   handleGenerate,
   handleGenerateStream,
-  openAIRequestToBinary,
-  openAIResponseFromBinary,
+  newId,
   parseGenerateInput,
-  sseHeaders,
+  resolveClaudeThinkingMode,
+  resolveGeminiThinkingMode,
+  runStatelessGenerate,
+  totalImageBytes,
 } from './src/generate.mjs';
 import { estimateTokens, usage } from './src/usage.mjs';
-import { CATALOG, DEFAULT_MODEL_ID, THINKING_MODES, mergeLiveModels, publicModel, selectModel } from './src/models.mjs';
+import { THINKING_MODES, buildPublicModels, normalizeThinkingMode, publicModel } from './src/models.mjs';
 import {
   brnGuess, brnStart, brnValidate, identityConfigured,
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
-import { corsHeaders, errorDetail, errorStatus, parseJsonBody, rateLimitHeaders, readBody, relaySse, sendError, sendJson } from './src/http.mjs';
+import {
+  corsHeaders, errorDetail, errorStatus, parseJsonBody, readBody,
+  relaySse, sendError, sendJson, sseHeaders,
+} from './src/http.mjs';
 import {
   epassportAdminReset,
   epassportAdminSave,
@@ -67,7 +79,15 @@ let backendStartAttempt = null;
 function kickBackendStart() {
   if (backendStartAttempt) return backendStartAttempt;
   backendStartAttempt = ensureBackend()
-    .then(() => { backendReady = true; return true; })
+    .then(async () => {
+      backendReady = true;
+      // Cold-start: re-sync the MongoDB-held Google cookie into the
+      // backend pool when the pool does not already hold it.
+      try { await syncCookieToBackend(); } catch (err) {
+        console.error('[cookies] stored-cookie sync failed:', err.message);
+      }
+      return true;
+    })
     .catch((err) => {
       console.error('[backend] failed to start:', err.message);
       backendReady = false;
@@ -88,111 +108,94 @@ async function requireBackend() {
   }
 }
 
-// Live model ids from the binary, cached 60 s.
-let liveCache = { ids: null, at: 0, binaryIds: null };
-async function liveModelIds() {
+// Cold-start storage load: cookie + usage state from MongoDB into memory
+// (file fallback when MongoDB is not configured/unreachable). Kicked at
+// boot; admin routes await it so status reflects the loaded backend.
+let storageInitAttempt = null;
+function kickStorageInit() {
+  if (storageInitAttempt) return storageInitAttempt;
+  storageInitAttempt = Promise.all([
+    initCookieStore().catch((err) => console.error('[cookies] cold load failed:', err.message)),
+    usage.init().catch((err) => console.error('[usage] cold load failed:', err.message)),
+  ]).then(() => true);
+  return storageInitAttempt;
+}
+
+// Live model ids from the binary, cached 60 s (?refresh=1 bypasses).
+let liveCache = { ids: null, at: 0 };
+async function liveModelIds(forceRefresh = false) {
   const now = Date.now();
-  if (liveCache.ids && now - liveCache.at < 60_000) return liveCache;
+  if (!forceRefresh && liveCache.ids && now - liveCache.at < 60_000) return liveCache;
   try {
     await requireBackend();
     const models = await listBackendModels();
     const ids = models.map((m) => m.id).filter((id) => typeof id === 'string');
-    liveCache = { ids, at: now, binaryIds: ids };
+    liveCache = { ids, at: now };
     return liveCache;
   } catch {
-    liveCache = { ids: [], at: now, binaryIds: [] };
+    liveCache = { ids: [], at: now };
     return liveCache;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Auth helpers
+// Auth helpers (geminiwebapi api/auth.py 401 bodies)
 // ---------------------------------------------------------------------------
-function apiOrAdmin(req, url) {
-  const a = authenticate(req, url);
-  return a.authenticated;
+const ADMIN_401 = 'Admin sign-in required.';
+const API_401 = 'Unauthorized. Provide Authorization: Bearer <APP_PASSWORD>, X-API-Key, x-goog-api-key, ?key=, or sign in.';
+
+function isAuthenticated(req, url) {
+  return authenticate(req, url).authenticated;
 }
 
-function adminOnly(req, url) {
-  const a = authenticate(req, url);
-  return a.authenticated && a.admin;
+function adminUnauthorized(res, cors) {
+  sendJson(res, 401, { detail: ADMIN_401 }, cors);
 }
 
-function unauthorized(res, cors) {
-  sendJson(res, 401, { detail: 'Invalid APP_PASSWORD.' }, cors);
+function apiUnauthorized(res, cors) {
+  sendJson(res, 401, { detail: API_401 }, cors);
 }
 
-function rateLimitError(res, cors, err) {
-  sendJson(res, 429, {
-    detail: err.message,
-    code: 'RATE_LIMIT_EXCEEDED',
-    scope: err.scope,
-    retry_after: err.retryAfter,
-  }, { ...cors, ...rateLimitHeaders(err) });
+// FastAPI 422 validation body shape.
+function validationError(res, cors, loc, msg, type = 'missing') {
+  sendJson(res, 422, {
+    detail: [{ type, loc, msg, input: null }],
+  }, cors);
 }
 
-function openAIError(res, cors, err) {
-  const status = errorStatus(err);
-  const type = status >= 500 ? 'api_error' : 'invalid_request_error';
-  const code = status === 400 ? 'invalid_request_error'
-    : status === 401 ? 'unauthorized'
-    : status === 404 ? 'not_found'
-    : status === 429 ? 'rate_limit_exceeded'
-    : status === 502 ? 'bad_gateway'
-    : status === 504 ? 'gateway_timeout' : type;
-  sendJson(res, status, { error: { message: errorDetail(err), type, param: null, code } }, cors);
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-function claudeError(res, cors, err) {
-  const status = errorStatus(err);
-  sendJson(res, status, { type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message: errorDetail(err) } }, cors);
+// /api/models payload (geminiwebapi list_api_models), shared by the
+// OpenAI / Claude / Gemini model lists.
+async function apiModelsPayload(forceRefresh = false) {
+  const live = await liveModelIds(forceRefresh);
+  const models = buildPublicModels(live.ids);
+  const modelIds = models.map((m) => m.id).filter(Boolean);
+  const snap = usage.snapshot(modelIds);
+  const enriched = models.map((m) => publicModel(m, snap.models[m.id] || undefined));
+  const status = cookieStatus();
+  return {
+    models: enriched,
+    liveDiscovered: live.ids.length > 0,
+    accountSlot: String(status.authUser || ''),
+    defaultModel: enriched[0]?.id || 'gemini-2.5-flash',
+    thinkingModes: THINKING_MODES,
+    usage: snap,
+  };
 }
 
-function geminiError(res, cors, err) {
-  const status = errorStatus(err);
-  sendJson(res, status, { error: { code: status, message: errorDetail(err), status: status === 404 ? 'NOT_FOUND' : 'INTERNAL' } }, cors);
-}
-
-// Reserve usage for a protocol call; throws a 429-style error when limited.
-function reserveOrThrow(modelId, promptTokens) {
-  const limited = usage.checkAndReserve(modelId, promptTokens);
-  if (limited) {
-    const err = new Error(limited.detail);
-    err.status = 429;
-    err.code = 'RATE_LIMIT_EXCEEDED';
-    err.scope = limited.scope;
-    err.retryAfter = limited.retryAfter;
-    throw err;
-  }
-}
-
-function flattenPrompt(messages) {
-  return (messages || []).map((m) => {
-    const text = typeof m.content === 'string'
-      ? m.content
-      : (m.content || []).filter((p) => p.type === 'text').map((p) => p.text).join(' ');
-    return `${(m.role || 'user').toUpperCase()}: ${text}`;
-  }).join('\n\n');
-}
-
-async function readSseText(res) {
-  const text = await res.text();
-  let content = '';
-  let reasoning = '';
-  for (const block of text.split('\n\n')) {
-    for (const line of block.split('\n')) {
-      if (!line.startsWith('data:')) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === '[DONE]') continue;
-      try {
-        const obj = JSON.parse(data);
-        const delta = obj.choices?.[0]?.delta || {};
-        if (typeof delta.content === 'string') content += delta.content;
-        if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
-      } catch { /* ignore partial lines */ }
-    }
-  }
-  return { content, reasoning };
+function geminiModelObject(model) {
+  return {
+    name: `models/${model.id}`,
+    version: '1.0',
+    displayName: model.displayName,
+    description: model.description || '',
+    inputTokenLimit: 1000000,
+    outputTokenLimit: 65536,
+    supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+  };
 }
 
 const MIME = {
@@ -206,19 +209,19 @@ const MIME = {
 
 function serveStatic(req, res, cors, pathname) {
   const dir = staticDir();
-  let file = pathname === '/' || pathname.startsWith('/admin') ? 'index.html' : pathname.slice(1);
-  if (file.includes('..')) { sendError(res, 400, 'Bad path.', cors); return; }
+  const file = pathname === '/' || pathname.startsWith('/admin') ? 'index.html' : pathname.slice(1);
+  if (file.includes('..')) { sendError(res, 400, 'Bad path.', {}, cors); return; }
   const full = path.join(dir, file);
-  if (!full.startsWith(dir + path.sep) && full !== dir) { sendError(res, 400, 'Bad path.', cors); return; }
+  if (!full.startsWith(dir + path.sep) && full !== dir) {
+    sendError(res, 400, 'Bad path.', {}, cors);
+    return;
+  }
   fs.readFile(full, (err, data) => {
     if (err) {
-      if (pathname.startsWith('/api/') || pathname.startsWith('/v1') || pathname.startsWith('/claude/') || pathname.startsWith('/gemini/')) {
-        sendError(res, 404, 'Not found.', cors);
-        return;
-      }
-      // SPA fallback: unknown UI paths serve index.html.
+      // SPA fallback: unknown UI paths serve index.html (API paths are
+      // routed before this and never reach here).
       fs.readFile(path.join(dir, 'index.html'), (err2, indexData) => {
-        if (err2) { sendError(res, 404, 'Not found.', cors); return; }
+        if (err2) { sendError(res, 404, 'Not Found', {}, cors); return; }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...cors });
         res.end(indexData);
       });
@@ -246,45 +249,55 @@ async function route(req, res) {
   }
 
   const readJson = async () => parseJsonBody(await readBody(req));
+  const query = Object.fromEntries(url.searchParams);
 
   // -- Health (no auth) -----------------------------------------------------
   if (method === 'GET' && pathname === '/api/health') {
-    const backend = await backendStatus();
     sendJson(res, 200, {
       status: 'ok',
       maxUploadBytes: MAX_TOTAL_BYTES,
       maxSingleFileBytes: MAX_SINGLE_FILE_BYTES,
-      backend: backend.status,
-      backendVersion: BACKEND_VERSION,
     }, cors);
     return;
   }
 
   // -- Auth status / login / logout ----------------------------------------
   if (method === 'GET' && pathname === '/api/auth/status') {
-    const a = authenticate(req, url);
-    sendJson(res, 200, { authRequired, authenticated: a.authenticated }, cors);
+    sendJson(res, 200, {
+      authRequired,
+      authenticated: isAuthenticated(req, url),
+    }, cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/login') {
-    const body = await readJson().catch(() => ({}));
+    let body;
+    try {
+      body = await readJson();
+    } catch {
+      validationError(res, cors, ['body'], 'Invalid JSON', 'json_invalid');
+      return;
+    }
+    if (!isPlainObject(body) || typeof body.password !== 'string') {
+      validationError(res, cors, ['body', 'password'], 'Field required');
+      return;
+    }
     if (!authRequired) {
       sendJson(res, 200, { ok: true }, cors);
       return;
     }
-    if (body.password !== APP_PASSWORD) {
+    if (!passwordMatches(body.password) && !passwordMatches(body.password.trim())) {
       sendJson(res, 401, { detail: 'Invalid APP_PASSWORD.' }, cors);
       return;
     }
     const token = issueSessionToken();
     sendJson(res, 200, { ok: true, adminToken: token }, {
       ...cors,
-      'Set-Cookie': sessionCookieHeader(token),
+      'Set-Cookie': sessionCookieHeader(token, req),
     });
     return;
   }
   if (method === 'POST' && pathname === '/api/logout') {
-    sendJson(res, 200, { ok: true }, { ...cors, 'Set-Cookie': clearSessionCookieHeader() });
+    sendJson(res, 200, { ok: true }, { ...cors, 'Set-Cookie': clearSessionCookieHeader(req) });
     return;
   }
 
@@ -294,117 +307,181 @@ async function route(req, res) {
     return;
   }
   if (method === 'GET' && pathname === '/api/admin/usage') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     sendJson(res, 200, usage.snapshot(), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/usage/config') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
-    const body = await readJson().catch(() => ({}));
-    sendJson(res, 200, usage.updateConfig(body), cors);
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+      return;
+    }
+    if (!isPlainObject(body)) {
+      sendError(res, 400, 'Expected JSON object for usage configuration.', {}, cors);
+      return;
+    }
+    try {
+      sendJson(res, 200, await usage.updateConfig(body), cors);
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+    }
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/usage/reset') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
-    sendJson(res, 200, usage.reset(), cors);
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    try {
+      sendJson(res, 200, await usage.reset(), cors);
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+    }
     return;
   }
 
   // -- Models --------------------------------------------------------------
   if (method === 'GET' && pathname === '/api/models') {
-    const live = await liveModelIds();
-    const models = mergeLiveModels(live.ids);
-    const snap = usage.snapshot();
-    const withUsage = models.map((m) => publicModel(m, snap.models[m.id] || undefined));
-    const status = cookieStatus();
-    sendJson(res, 200, {
-      models: withUsage,
-      liveDiscovered: live.ids.length > 0,
-      accountSlot: status.authUser,
-      defaultModel: withUsage[0]?.id || DEFAULT_MODEL_ID,
-      thinkingModes: THINKING_MODES,
-      usage: snap,
-    }, cors);
+    const refresh = ['1', 'true', 'yes'].includes(String(query.refresh || '').toLowerCase());
+    sendJson(res, 200, await apiModelsPayload(refresh), cors);
     return;
   }
   if (method === 'GET' && pathname === '/v1/models') {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
-    const live = await liveModelIds();
-    const ids = live.ids.length ? live.ids : CATALOG.map((m) => m.id);
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    const payload = await apiModelsPayload();
+    const now = Math.floor(Date.now() / 1000);
     sendJson(res, 200, {
       object: 'list',
-      data: ids.map((id) => ({
-        id, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'google-gemini-web',
+      data: payload.models.map((m) => ({
+        id: m.id, object: 'model', created: now, owned_by: 'google-gemini-web',
       })),
     }, cors);
     return;
   }
   if (method === 'GET' && pathname === '/claude/v1/models') {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
-    const live = await liveModelIds();
-    const ids = live.ids.length ? live.ids : CATALOG.map((m) => m.id);
-    const now = new Date().toISOString();
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    const payload = await apiModelsPayload();
+    const createdAt = new Date().toISOString().slice(0, 19) + 'Z';
     sendJson(res, 200, {
-      data: ids.map((id) => ({ id, display_name: id, created_at: now, type: 'model' })),
+      data: payload.models.map((m) => ({
+        id: m.id, display_name: m.displayName, created_at: createdAt, type: 'model',
+      })),
       has_more: false,
-      first_id: ids[0] || null,
-      last_id: ids[ids.length - 1] || null,
+      first_id: payload.models[0]?.id || 'gemini-2.5-flash',
+      last_id: payload.models[payload.models.length - 1]?.id || 'gemini-2.5-flash',
     }, cors);
     return;
   }
 
   // -- Cookie admin ---------------------------------------------------------
   if (method === 'GET' && pathname === '/api/admin/cookies') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    await kickStorageInit();
     sendJson(res, 200, cookieStatus(), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch {
+      validationError(res, cors, ['body'], 'Invalid JSON', 'json_invalid');
+      return;
+    }
+    if (!isPlainObject(body)) {
+      validationError(res, cors, ['body'], 'Input should be a valid dictionary', 'dict_type');
+      return;
+    }
+    for (const field of ['mode', 'cookie_header', 'secure_1psid', 'secure_1psidts', 'auth_user']) {
+      if (body[field] !== undefined && body[field] !== null && typeof body[field] !== 'string') {
+        validationError(res, cors, ['body', field], 'Input should be a valid string', 'string_type');
+        return;
+      }
+    }
     try {
       await requireBackend();
-      const body = await readJson().catch(() => ({}));
       const result = await importCookie(body);
+      liveCache = { ids: null, at: 0 };
       sendJson(res, 200, result, cors);
     } catch (err) {
-      sendError(res, errorStatus(err), errorDetail(err), { ...cors, ...(err.code ? { code: err.code } : {}) });
+      const extra = err.code === 'GOOGLE_COOKIES_INVALID' ? { code: err.code } : {};
+      sendError(res, errorStatus(err), errorDetail(err), extra, cors);
     }
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies/refresh') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     try {
       await requireBackend();
       const result = await refreshCookie();
       sendJson(res, 200, result, cors);
     } catch (err) {
-      sendError(res, errorStatus(err), errorDetail(err), { ...cors, ...(err.code ? { code: err.code } : {}) });
+      const extra = err.code === 'GOOGLE_COOKIES_INVALID' ? { code: err.code } : {};
+      sendError(res, errorStatus(err), errorDetail(err), extra, cors);
     }
     return;
   }
   if (method === 'DELETE' && pathname === '/api/admin/cookies') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
-    const result = await clearCookie().catch(() => cookieStatus());
-    sendJson(res, 200, result, cors);
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    try {
+      const result = await clearCookie();
+      liveCache = { ids: null, at: 0 };
+      sendJson(res, 200, result, cors);
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+    }
     return;
   }
 
-  // -- e-Passport NID admin (panel config in MongoDB; status never
-  //    contains secret values) --------------------------------------------
+  // -- Python bundle equivalent: the Node server source, same shape --------
+  if (method === 'GET' && pathname === '/api/python-bundle') {
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const exportFiles = [
+      'server.mjs',
+      'src/auth.mjs',
+      'src/binary.mjs',
+      'src/config.mjs',
+      'src/cookies.mjs',
+      'src/epassport.mjs',
+      'src/generate.mjs',
+      'src/http.mjs',
+      'src/identity.mjs',
+      'src/images.mjs',
+      'src/models.mjs',
+      'src/mongo.mjs',
+      'src/usage.mjs',
+      'package.json',
+      'railway.json',
+      'Dockerfile',
+      'README.md',
+    ];
+    const files = [];
+    for (const relPath of exportFiles) {
+      try {
+        files.push({ path: relPath, content: fs.readFileSync(path.join(__dirname, relPath), 'utf8') });
+      } catch { /* missing file skipped, like geminiwebapi */ }
+    }
+    sendJson(res, 200, { files }, cors);
+    return;
+  }
+
+  // -- e-Passport NID admin --------------------------------------------------
   if (method === 'GET' && pathname === '/api/admin/epassport') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await epassportAdminStatus();
     sendJson(res, status, payload, cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/epassport') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     let body;
     try {
       body = await readJson();
     } catch (err) {
       const status = err && err.status === 413 ? 413 : 400;
-      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
       return;
     }
     const { status, payload } = await epassportAdminSave(body);
@@ -412,13 +489,14 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/epassport/reset') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await epassportAdminReset();
     sendJson(res, status, payload, cors);
     return;
   }
+  // Extra route (not in geminiwebapi): backend diagnostics for the admin UI.
   if (method === 'GET' && pathname === '/api/backend/status') {
-    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const backend = await backendStatus();
     sendJson(res, 200, { ...backend, version: backend.version || BACKEND_VERSION, ready: backendReady }, cors);
     return;
@@ -426,172 +504,369 @@ async function route(req, res) {
 
   // -- Gateway generate -----------------------------------------------------
   if (method === 'POST' && (pathname === '/api/generate' || pathname === '/api/generate/fast')) {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
     const fast = pathname.endsWith('/fast');
     try {
       await requireBackend();
       const rawBody = await readBody(req);
-      // Raw-binary meta from query / X-* headers.
-      req._generateMeta = {
-        prompt: url.searchParams.get('prompt') || req.headers['x-prompt'] || undefined,
-        model: url.searchParams.get('model') || req.headers['x-model'] || undefined,
-        thinkingMode: url.searchParams.get('thinking_mode') || req.headers['x-thinking-mode'] || undefined,
-        thinking: url.searchParams.get('thinking') ?? req.headers['x-thinking'],
-        jsonMode: url.searchParams.get('json_mode') ?? req.headers['x-json-mode'],
-        temporary: url.searchParams.get('temporary') ?? req.headers['x-temporary'],
-        stream: url.searchParams.get('stream') ?? req.headers['x-stream'],
-      };
-      const parsed = await parseGenerateInput(req, req.headers['content-type'] || '', rawBody);
+      const parsed = await parseGenerateInput(
+        req, req.headers['content-type'] || '', rawBody, { query, headers: req.headers }, fast,
+      );
       const live = await liveModelIds();
       if (parsed.stream) {
-        const { response } = await handleGenerateStream(parsed, { fast, liveModels: live.ids });
-        await relaySse(response, req, res, cors);
+        const stream = await handleGenerateStream(parsed, { fast, liveModels: live.ids });
+        await relaySse(stream.response, req, res, { ...cors, ...stream.headers }, (text, thoughts) => {
+          usage.recordCompleted(
+            stream.activeModel, stream.promptTokens,
+            estimateTokens(text), estimateTokens(thoughts),
+          );
+        });
         return;
       }
-      const result = await handleGenerate(parsed, { fast, liveModels: live.ids });
-      sendJson(res, 200, result, cors);
+      const { payload, headers } = await handleGenerate(parsed, { fast, liveModels: live.ids });
+      sendJson(res, 200, payload, { ...cors, ...headers });
     } catch (err) {
-      if (err.status === 429) { rateLimitError(res, cors, err); return; }
-      sendError(res, errorStatus(err), errorDetail(err), { ...cors, ...(err.code ? { code: err.code } : {}) });
+      if (err.status === 429) {
+        sendJson(res, 429, {
+          detail: err.message,
+          code: 'RATE_LIMIT_EXCEEDED',
+          scope: err.scope,
+          retry_after: err.retryAfter,
+        }, { ...cors, ...(err.headers || {}) });
+        return;
+      }
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
     }
     return;
   }
 
   // -- OpenAI protocol ------------------------------------------------------
   if (method === 'POST' && pathname === '/v1/chat/completions') {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch {
+      validationError(res, cors, ['body'], 'Invalid JSON', 'json_invalid');
+      return;
+    }
+    if (!isPlainObject(body) || !Array.isArray(body.messages)) {
+      validationError(res, cors, ['body', 'messages'], 'Field required');
+      return;
+    }
     try {
       await requireBackend();
-      const body = await readJson();
+      if (!body.messages.length) {
+        sendError(res, 400, "Field 'messages' cannot be empty.", {}, cors);
+        return;
+      }
+      const reqModel = typeof body.model === 'string' && body.model ? body.model : 'gemini-2.5-flash';
+      const { prompt, images } = await extractOpenAIPrompt(body);
+      if (!prompt) {
+        sendError(res, 400, 'Messages contain no text prompt.', {}, cors);
+        return;
+      }
+      if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
+        sendError(res, 413, 'Total image payload exceeds 20 MB limit.', {}, cors);
+        return;
+      }
+      const respFmt = isPlainObject(body.response_format) ? body.response_format : {};
+      const useJson = ['json_object', 'json_schema'].includes(respFmt.type);
+      const jsonSchema = useJson && isPlainObject(respFmt.json_schema)
+        ? (respFmt.json_schema.schema ?? null) : null;
+      const rawEffort = body.thinking_mode || body.reasoning_effort || null;
+      const resolvedMode = normalizeThinkingMode(
+        rawEffort, reqModel.toLowerCase().includes('thinking'),
+      );
+      const promptTokens = estimateTokens(prompt);
+      try {
+        checkReserveOrThrow(reqModel, promptTokens);
+      } catch (err) {
+        sendJson(res, 429, {
+          error: { message: err.message, type: 'rate_limit_exceeded', code: 'rate_limit_exceeded' },
+        }, { ...cors, ...(err.headers || {}) });
+        return;
+      }
       const live = await liveModelIds();
-      const { out, model } = openAIRequestToBinary(body, live.ids);
-      reserveOrThrow(model.id, estimateTokens(flattenPrompt(out.messages)));
-      if (out.stream) {
-        const upstream = await binaryChatStream(out);
-        await relaySse(upstream, req, res, cors);
-        return;
-      }
-      const openAi = await binaryChat({
-        modelId: out.model,
-        reasoningEffort: out.reasoning_effort,
-        messages: out.messages,
-        jsonMode: !!out.response_format,
-        jsonSchema: out.response_format?.json_schema?.schema,
+      const gen = await runStatelessGenerate({
+        prompt,
+        images,
+        requestedModel: reqModel,
+        thinkingMode: resolvedMode,
+        jsonMode: useJson,
+        jsonSchema,
+        liveModels: live.ids,
       });
-      const result = openAIResponseFromBinary(openAi, model);
-      usage.recordCompleted(model.id, result.usage.completion_tokens, 0);
-      sendJson(res, 200, result, cors);
-    } catch (err) {
-      if (err.status === 429) {
-        sendJson(res, 429, { error: { message: err.message, type: 'rate_limit_error', param: null, code: 'rate_limit_exceeded' } }, { ...cors, ...rateLimitHeaders(err) });
+      const completionId = newId('chatcmpl-');
+      const created = Math.floor(Date.now() / 1000);
+      const reasoningTokens = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
+      const rawCompletionTokens = estimateTokens(gen.text);
+      const completionTokens = rawCompletionTokens + reasoningTokens;
+      const headers = usage.recordCompleted(
+        gen.model, promptTokens, rawCompletionTokens, reasoningTokens,
+      );
+      if (body.stream) {
+        const delta = { role: 'assistant', content: gen.text };
+        if (gen.thoughts) delta.reasoning_content = gen.thoughts;
+        const c1 = {
+          id: completionId, object: 'chat.completion.chunk', created, model: gen.model,
+          choices: [{ index: 0, delta, finish_reason: null }],
+        };
+        const c2 = {
+          id: completionId, object: 'chat.completion.chunk', created, model: gen.model,
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          },
+        };
+        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
+        res.end(`data: ${JSON.stringify(c1)}\n\ndata: ${JSON.stringify(c2)}\n\ndata: [DONE]\n\n`);
         return;
       }
-      openAIError(res, cors, err);
+      const message = { role: 'assistant', content: gen.text };
+      if (gen.thoughts) message.reasoning_content = gen.thoughts;
+      sendJson(res, 200, {
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model: gen.model,
+        choices: [{ index: 0, message, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+        },
+      }, { ...cors, ...headers });
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
     }
     return;
   }
 
   // -- Claude protocol ------------------------------------------------------
   if (method === 'POST' && pathname === '/v1/messages/count_tokens') {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
-    const body = await readJson().catch(() => ({}));
-    const text = flattenPrompt(body.messages || []) + (typeof body.system === 'string' ? body.system : '');
-    sendJson(res, 200, { input_tokens: estimateTokens(text) }, cors);
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      sendError(res, 500, 'Internal Server Error', {}, cors);
+      return;
+    }
+    const { prompt } = await extractClaudePrompt(isPlainObject(body) ? body : {}, { withImages: false });
+    sendJson(res, 200, { input_tokens: estimateTokens(prompt) }, cors);
     return;
   }
   if (method === 'POST' && pathname === '/v1/messages') {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      sendError(res, 500, 'Internal Server Error', {}, cors);
+      return;
+    }
+    const claudeError = (status, type, message, headers = {}) => {
+      sendJson(res, status, { type: 'error', error: { type, message } }, { ...cors, ...headers });
+    };
+    if (!isPlainObject(body) || !Array.isArray(body.messages) || !body.messages.length) {
+      claudeError(400, 'invalid_request_error', "Field 'messages' must be a non-empty array.");
+      return;
+    }
     try {
       await requireBackend();
-      const body = await readJson();
+      const { prompt, images } = await extractClaudePrompt(body);
+      if (!prompt) {
+        claudeError(400, 'invalid_request_error', 'Messages contain no text prompt.');
+        return;
+      }
+      if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
+        claudeError(413, 'invalid_request_error', 'Total image payload exceeds 20 MB limit.');
+        return;
+      }
+      const reqModel = String(body.model || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+      const resolvedMode = resolveClaudeThinkingMode(body, reqModel);
+      const inTok = estimateTokens(prompt);
+      try {
+        checkReserveOrThrow(reqModel, inTok);
+      } catch (err) {
+        claudeError(429, 'rate_limit_error', err.message, err.headers || {});
+        return;
+      }
       const live = await liveModelIds();
-      const { model, binaryModelId, reasoningEffort, messages } = claudeRequestToBinary(body, live.ids);
-      reserveOrThrow(model.id, estimateTokens(flattenPrompt(messages)));
+      const gen = await runStatelessGenerate({
+        prompt,
+        images,
+        requestedModel: reqModel,
+        thinkingMode: resolvedMode,
+        liveModels: live.ids,
+      });
+      const msgId = newId('msg_');
+      const rawOutTok = estimateTokens(gen.text);
+      const thoughtTok = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
+      const outTok = rawOutTok + thoughtTok;
+      const headers = usage.recordCompleted(gen.model, inTok, rawOutTok, thoughtTok);
       if (body.stream) {
-        const upstream = await binaryChatStream({ modelId: binaryModelId, reasoningEffort, messages });
-        const { content, reasoning } = await readSseText(upstream);
-        const fake = { choices: [{ message: { content, reasoning_content: reasoning } }] };
-        res.writeHead(200, { ...sseHeaders(), ...cors });
-        res.end(claudeSseEvents(fake, model));
-        usage.recordCompleted(model.id, estimateTokens(content) + estimateTokens(reasoning), estimateTokens(reasoning));
+        const fmt = (evt, data) => `event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`;
+        let out = fmt('message_start', {
+          type: 'message_start',
+          message: {
+            id: msgId, type: 'message', role: 'assistant', model: gen.model,
+            content: [], stop_reason: null, stop_sequence: null,
+            usage: { input_tokens: inTok, output_tokens: 0 },
+          },
+        });
+        let blockIdx = 0;
+        if (gen.thoughts) {
+          out += fmt('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'thinking', thinking: '' } });
+          out += fmt('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'thinking_delta', thinking: gen.thoughts } });
+          out += fmt('content_block_stop', { type: 'content_block_stop', index: blockIdx });
+          blockIdx += 1;
+        }
+        out += fmt('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'text', text: '' } });
+        out += fmt('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: gen.text } });
+        out += fmt('content_block_stop', { type: 'content_block_stop', index: blockIdx });
+        out += fmt('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outTok } });
+        out += fmt('message_stop', { type: 'message_stop' });
+        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
+        res.end(out);
         return;
       }
-      const openAi = await binaryChat({ modelId: binaryModelId, reasoningEffort, messages });
-      const result = claudeResponseFromBinary(openAi, model);
-      usage.recordCompleted(model.id, result.usage.output_tokens, 0);
-      sendJson(res, 200, result, cors);
+      const content = [];
+      if (gen.thoughts) content.push({ type: 'thinking', thinking: gen.thoughts });
+      content.push({ type: 'text', text: gen.text });
+      sendJson(res, 200, {
+        id: msgId,
+        type: 'message',
+        role: 'assistant',
+        model: gen.model,
+        content,
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: { input_tokens: inTok, output_tokens: outTok },
+      }, { ...cors, ...headers });
     } catch (err) {
-      if (err.status === 429) {
-        sendJson(res, 429, { type: 'error', error: { type: 'rate_limit_error', message: err.message } }, { ...cors, ...rateLimitHeaders(err) });
-        return;
-      }
-      claudeError(res, cors, err);
+      claudeError(errorStatus(err), err.code || 'GENERATION_ERROR', errorDetail(err));
     }
     return;
   }
 
   // -- Gemini-native protocol ----------------------------------------------
-  const geminiModelMatch = pathname.match(/^\/(?:gemini\/)?v1beta\/models\/([^/:]+)(?::(generateContent|streamGenerateContent))?$/);
-  if (geminiModelMatch && apiOrAdmin(req, url)) {
-    const modelId = decodeURIComponent(geminiModelMatch[1]);
-    const action = geminiModelMatch[2];
-    try {
-      if (method === 'GET' && !action) {
-        const model = selectModel(modelId);
-        if (!CATALOG.some((m) => m.id === model.id) && model.id !== modelId) {
-          geminiError(res, cors, Object.assign(new Error(`Model models/${modelId} not found.`), { status: 404 }));
-          return;
-        }
-        sendJson(res, 200, geminiModelObject(model), cors);
-        return;
-      }
-      if (method === 'GET' && pathname.match(/^\/(?:gemini\/)?v1beta\/models$/)) {
-        // handled below
-      }
-      if (method === 'POST' && action) {
-        await requireBackend();
-        const body = await readJson();
-        const live = await liveModelIds();
-        const { model, binaryModelId, reasoningEffort, messages, jsonMode, jsonSchema } =
-          geminiRequestToBinary(body, modelId, live.ids);
-        reserveOrThrow(model.id, estimateTokens(flattenPrompt(messages)));
-        if (action === 'streamGenerateContent') {
-          const upstream = await binaryChatStream({ modelId: binaryModelId, reasoningEffort, messages, jsonMode, jsonSchema });
-          const { content, reasoning } = await readSseText(upstream);
-          const fake = { choices: [{ message: { content, reasoning_content: reasoning } }] };
-          const payload = geminiResponseFromBinary(fake, model);
-          usage.recordCompleted(model.id, estimateTokens(content) + estimateTokens(reasoning), estimateTokens(reasoning));
-          res.writeHead(200, { ...sseHeaders(), ...cors });
-          res.end(`data: ${JSON.stringify(payload)}\n\n`);
-          return;
-        }
-        const openAi = await binaryChat({ modelId: binaryModelId, reasoningEffort, messages, jsonMode, jsonSchema });
-        const result = geminiResponseFromBinary(openAi, model);
-        usage.recordCompleted(model.id, result.usageMetadata.candidatesTokenCount, result.usageMetadata.thoughtsTokenCount);
-        sendJson(res, 200, result, cors);
-        return;
-      }
-    } catch (err) {
-      if (err.status === 429) {
-        sendJson(res, 429, { error: { code: 429, message: err.message, status: 'RESOURCE_EXHAUSTED' } }, { ...cors, ...rateLimitHeaders(err) });
-        return;
-      }
-      geminiError(res, cors, err);
-    }
-    return;
-  }
   if (method === 'GET' && (pathname === '/v1beta/models' || pathname === '/gemini/v1beta/models')) {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
-    const live = await liveModelIds();
-    const ids = live.ids.length ? live.ids : CATALOG.map((m) => m.id);
-    sendJson(res, 200, {
-      models: ids.map((id) => geminiModelObject(selectModel(id))),
-    }, cors);
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    const payload = await apiModelsPayload();
+    sendJson(res, 200, { models: payload.models.map(geminiModelObject) }, cors);
     return;
   }
-  if ((method === 'GET' || method === 'POST') && pathname.match(/^\/(?:gemini\/)?v1beta\//)) {
-    if (!apiOrAdmin(req, url)) { unauthorized(res, cors); return; }
-    geminiError(res, cors, Object.assign(new Error('Not found.'), { status: 404 }));
+  const geminiGetMatch = pathname.match(/^\/(?:gemini\/)?v1beta\/models\/(.+)$/);
+  if (method === 'GET' && geminiGetMatch) {
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    const rawId = decodeURIComponent(geminiGetMatch[1]).trim().replace(/^models\//, '');
+    const payload = await apiModelsPayload();
+    const match = payload.models.find((m) => m.id === rawId);
+    if (!match) {
+      sendError(res, 404, `Model models/${rawId} not found.`, {}, cors);
+      return;
+    }
+    sendJson(res, 200, geminiModelObject(match), cors);
+    return;
+  }
+  const geminiPostMatch = pathname.match(/^\/(?:gemini\/)?v1beta\/models\/(.+)$/);
+  if (method === 'POST' && geminiPostMatch) {
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    const modelAction = decodeURIComponent(geminiPostMatch[1]);
+    if (!modelAction.includes(':')) {
+      sendError(res, 400,
+        'Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.',
+        {}, cors);
+      return;
+    }
+    const colon = modelAction.lastIndexOf(':');
+    const reqModel = modelAction.slice(0, colon).trim() || 'gemini-2.5-flash';
+    const action = modelAction.slice(colon + 1).trim();
+    if (!['generateContent', 'streamGenerateContent'].includes(action)) {
+      sendError(res, 404, `Unsupported action :${action}.`, {}, cors);
+      return;
+    }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      sendError(res, 500, 'Internal Server Error', {}, cors);
+      return;
+    }
+    const contents = isPlainObject(body) && Array.isArray(body.contents) ? body.contents : [];
+    if (!contents.length) {
+      sendError(res, 400, "Field 'contents' must be a non-empty array.", {}, cors);
+      return;
+    }
+    try {
+      await requireBackend();
+      const { prompt, images } = await extractGeminiPrompt(body);
+      if (!prompt) {
+        sendError(res, 400, 'Contents contain no text prompt.', {}, cors);
+        return;
+      }
+      if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
+        sendError(res, 413, 'Total image payload exceeds 20 MB limit.', {}, cors);
+        return;
+      }
+      const genCfg = isPlainObject(body.generationConfig) ? body.generationConfig : {};
+      const respMime = String(genCfg.responseMimeType || genCfg.response_mime_type || '').toLowerCase();
+      const useJson = respMime === 'application/json';
+      const jsonSchema = genCfg.responseSchema || genCfg.response_schema || null;
+      const resolvedMode = resolveGeminiThinkingMode(genCfg, reqModel);
+      const inTok = estimateTokens(prompt);
+      try {
+        checkReserveOrThrow(reqModel, inTok);
+      } catch (err) {
+        sendJson(res, 429, {
+          error: { code: 429, message: err.message, status: 'RESOURCE_EXHAUSTED' },
+        }, { ...cors, ...(err.headers || {}) });
+        return;
+      }
+      const live = await liveModelIds();
+      const gen = await runStatelessGenerate({
+        prompt,
+        images,
+        requestedModel: reqModel,
+        thinkingMode: resolvedMode,
+        jsonMode: useJson,
+        jsonSchema,
+        liveModels: live.ids,
+      });
+      const thoughtTok = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
+      const outTok = estimateTokens(gen.text);
+      const headers = usage.recordCompleted(gen.model, inTok, outTok, thoughtTok);
+      const parts = [];
+      if (gen.thoughts) parts.push({ text: gen.thoughts, thought: true });
+      parts.push({ text: gen.text });
+      const usageMeta = {
+        promptTokenCount: inTok,
+        candidatesTokenCount: outTok,
+        totalTokenCount: inTok + outTok + thoughtTok,
+      };
+      if (thoughtTok) usageMeta.thoughtsTokenCount = thoughtTok;
+      const payload = {
+        candidates: [{
+          content: { role: 'model', parts },
+          finishReason: 'STOP',
+          index: 0,
+        }],
+        usageMetadata: usageMeta,
+        modelVersion: gen.model,
+      };
+      if (action === 'streamGenerateContent') {
+        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
+        res.end(`data: ${JSON.stringify(payload)}\n\n`);
+        return;
+      }
+      sendJson(res, 200, payload, { ...cors, ...headers });
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+    }
     return;
   }
 
@@ -606,7 +881,11 @@ async function route(req, res) {
   }
   if ((pathname === '/api/nid/start' || pathname === '/api/brn/start') && method === 'POST') {
     if (!identityConfigured()) {
-      sendJson(res, 500, { ok: false, error: 'identity check not configured (IDENTITY_SESSION_SECRET or APP_PASSWORD)', code: 'not_configured' }, cors);
+      sendJson(res, 500, {
+        ok: false,
+        error: 'identity check not configured (IDENTITY_SESSION_SECRET or APP_PASSWORD)',
+        code: 'not_configured',
+      }, cors);
       return;
     }
     try {
@@ -617,24 +896,30 @@ async function route(req, res) {
     }
     return;
   }
-  if ((pathname === '/api/nid/guess' || pathname === '/api/brn/guess') && method === 'POST') {
+  if ((pathname === '/api/nid/guess' || pathname === '/api/brn/guess' ||
+       pathname === '/api/nid/validate' || pathname === '/api/brn/validate') && method === 'POST') {
+    let body;
     try {
-      const body = await readJson();
-      const result = pathname.startsWith('/api/nid')
-        ? await nidGuess(body.session_id)
-        : await brnGuess(body.session_id);
-      sendJson(res, 200, { ok: true, ...result }, cors);
+      body = await readJson();
     } catch (err) {
-      sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'bad_session' }, cors);
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      return;
     }
-    return;
-  }
-  if ((pathname === '/api/nid/validate' || pathname === '/api/brn/validate') && method === 'POST') {
+    if (!isPlainObject(body)) {
+      sendJson(res, 400, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      return;
+    }
+    if (!body.session_id) {
+      sendJson(res, 400, { ok: false, error: 'session expired', code: 'bad_session' }, cors);
+      return;
+    }
     try {
-      const body = await readJson();
-      const result = pathname.startsWith('/api/nid')
-        ? await nidValidate(body)
-        : await brnValidate(body);
+      let result;
+      if (pathname === '/api/nid/guess') result = await nidGuess(body.session_id);
+      else if (pathname === '/api/brn/guess') result = await brnGuess(body.session_id);
+      else if (pathname === '/api/nid/validate') result = await nidValidate(body);
+      else result = await brnValidate(body);
       sendJson(res, 200, { ok: true, ...result }, cors);
     } catch (err) {
       sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'bad_request' }, cors);
@@ -650,7 +935,7 @@ async function route(req, res) {
       body = await readJson();
     } catch (err) {
       const status = err && err.status === 413 ? 413 : 400;
-      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
       return;
     }
     const { status, payload } = await epassportNidCheck(body, {
@@ -660,25 +945,36 @@ async function route(req, res) {
     return;
   }
 
-  // -- Static / SPA fallback -------------------------------------------------
+  // -- Fallback: API paths 404/405 like FastAPI, UI paths serve the SPA -----
+  const apiPath = pathname.startsWith('/api/') || pathname.startsWith('/v1/') ||
+    pathname.startsWith('/v1beta/') || pathname.startsWith('/claude/') ||
+    pathname.startsWith('/gemini/');
+  if (apiPath) {
+    // Known path with the wrong method -> 405, else 404 (FastAPI shapes).
+    const knownPaths = new Set([
+      '/api/health', '/api/auth/status', '/api/login', '/api/logout',
+      '/api/usage', '/api/admin/usage', '/api/admin/usage/config',
+      '/api/admin/usage/reset', '/api/models', '/v1/models',
+      '/claude/v1/models', '/api/admin/cookies', '/api/admin/cookies/refresh',
+      '/api/python-bundle', '/api/admin/epassport', '/api/admin/epassport/reset',
+      '/api/generate', '/api/generate/fast', '/v1/chat/completions',
+      '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
+      '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
+      '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
+      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+    ]);
+    if (knownPaths.has(pathname) || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
+      sendError(res, 405, 'Method Not Allowed', {}, cors);
+    } else {
+      sendError(res, 404, 'Not Found', {}, cors);
+    }
+    return;
+  }
   if (method === 'GET') {
     serveStatic(req, res, cors, pathname);
     return;
   }
-
-  sendError(res, 404, 'Not found.', cors);
-}
-
-function geminiModelObject(model) {
-  return {
-    name: `models/${model.id}`,
-    version: '1.0',
-    displayName: model.displayName,
-    description: model.description || '',
-    inputTokenLimit: 1000000,
-    outputTokenLimit: 65536,
-    supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
-  };
+  sendError(res, 404, 'Not Found', {}, cors);
 }
 
 // ---------------------------------------------------------------------------
@@ -688,7 +984,7 @@ const server = http.createServer((req, res) => {
   route(req, res).catch((err) => {
     console.error('[server] unhandled error:', err);
     try {
-      if (!res.headersSent) sendError(res, 500, 'Internal error.');
+      if (!res.headersSent) sendError(res, 500, 'Internal Server Error');
       else res.end();
     } catch { /* ignore */ }
   });
@@ -696,13 +992,16 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   console.log(`[geminiweb] listening on :${PORT} (backend ${BACKEND_VERSION})`);
-  // Start the Go backend in the background; the API stays up regardless.
+  // Cold-load cookie + usage state from MongoDB into memory, and start
+  // the Go backend in the background; the API stays up regardless.
+  kickStorageInit();
   kickBackendStart();
 });
 
 function shutdown(signal) {
   console.log(`[geminiweb] ${signal} — shutting down`);
-  server.close(() => {
+  server.close(async () => {
+    try { await Promise.all([usage.flushPersist(), flushCookieWrites()]); } catch { /* ignore */ }
     stopBackend();
     process.exit(0);
   });

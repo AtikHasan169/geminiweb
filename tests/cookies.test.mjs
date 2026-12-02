@@ -61,7 +61,9 @@ test('importCookie accepts the backend top-level id shape', async () => {
   addShape = 'top';
   const out = await cookies.importCookie({ mode: 'header', cookie_header: FULL_COOKIE, auth_user: '' });
   assert.equal(out.configured, true);
-  assert.deepEqual(out.availableModels, ['gemini-3.6-flash']);
+  assert.deepEqual(out.availableModels.map((m) => m.id), ['gemini-3.6-flash', 'gemini-auto']);
+  assert.equal(out.availableModels[0].displayName, 'Gemini 3.6 Flash');
+  assert.equal(out.authUser, '');
   const stored = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookie-status.json'), 'utf8'));
   assert.equal(stored.cookieId, 7);
 });
@@ -84,7 +86,7 @@ test('importCookie on a 200 with no id reports the body, not bare unknown error'
 
 test('importCookie rejects a cookie missing OSID', async () => {
   await assert.rejects(
-    () => cookies.importCookie({ mode: 'header', cookie_header: 'SID=x; HSID=x', auth_user: '' }),
+    () => cookies.importCookie({ mode: 'header', cookie_header: 'SID=x; HSID=x; __Secure-1PSID=x', auth_user: '' }),
     /missing.*OSID/,
   );
 });

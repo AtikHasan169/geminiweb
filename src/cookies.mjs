@@ -1,14 +1,32 @@
 // Google cookie handling for geminiweb.
 // The full cookie is pasted by the user (admin page), validated, and handed
 // to the gemini-web2api-go backend's admin API, which stores it in its own
-// pool (gemini.db). This server keeps only metadata (fingerprint, authuser,
-// timestamps) in data/cookie-status.json — never the raw cookie.
+// pool (gemini.db). The cookie record (raw header included, AES-256-GCM
+// encrypted when a storage secret is available) lives in MongoDB
+// (cookie_sessions/active_session): cold-start loaded once into memory,
+// served from cache, written back on admin save/delete (awaited) and in
+// the background on refresh. Without MongoDB it falls back to the file
+// store (data/cookie-status.json, metadata only). On cold start a
+// MongoDB-held cookie is re-synced into the backend pool when the pool
+// does not already hold it, so the /data volume is no longer required.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { adminRequest, backendState, readLocalSetup, listBackendModels } from './binary.mjs';
 import { dataPath } from './config.mjs';
+import {
+  decryptJsonBlob,
+  decryptLegacyStd1Json,
+  encryptJsonBlob,
+  getDocStore,
+  mongoConfigured as sharedMongoConfigured,
+  mongoErrorMessage,
+  storageSecretFromEnv,
+} from './mongo.mjs';
+import { buildPublicModels, publicModel } from './models.mjs';
 
 const STATUS_FILE = 'cookie-status.json';
+const COOKIE_COLLECTION = 'cookie_sessions';
+const COOKIE_DOC_ID = 'active_session';
 
 // Cookies the backend requires (magpie REQUIRED_COOKIES; OSID mandatory).
 export const REQUIRED_COOKIES = [
@@ -67,91 +85,281 @@ export function parseCookieInput(input) {
   return { header, missing, count: pairs.length };
 }
 
+export function sanitizeAuthUser(value) {
+  const cleaned = String(value ?? '').trim();
+  const m = cleaned.match(/\/u\/(\d+)/);
+  if (m) return m[1];
+  return /^\d+$/.test(cleaned) ? cleaned : '';
+}
+
 export function parseAuthUser(value) {
-  if (value === undefined || value === null || value === '') return 0;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 0 || n > 9) {
-    throw new Error('authuser must be an integer 0-9 (the N from /u/N/app).');
+  const sanitized = sanitizeAuthUser(value);
+  return sanitized ? Number.parseInt(sanitized, 10) : 0;
+}
+
+function cleanSingleCookieValue(rawVal, cookieName = '') {
+  let val = String(rawVal || '').trim();
+  if (cookieName && val.toLowerCase().startsWith(`${cookieName.toLowerCase()}=`)) {
+    val = val.slice(cookieName.length + 1).trim();
   }
-  return n;
+  if (val.endsWith(';')) val = val.slice(0, -1).trim();
+  if (val.length >= 2 && val[0] === val.at(-1) && (val[0] === '"' || val[0] === "'")) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
 }
 
-function fingerprint(header) {
-  return crypto.createHash('sha256').update(header).digest('hex').slice(0, 16);
+function fingerprint(psid, authUser = '') {
+  return crypto.createHash('sha256').update(`${psid}|${authUser}`).digest('hex').slice(0, 12);
 }
 
-function readStatus() {
+function envFallbackConfigured() {
+  return Boolean(
+    process.env.GEMINI_COOKIES || process.env.GEMINI_COOKIE_HEADER ||
+    process.env.GEMINI_SECURE_1PSID || process.env.GEMINI_COOKIE_1PSID,
+  );
+}
+
+function emptyRecord() {
+  return {
+    configured: false,
+    source: 'none',
+    mode: null,
+    authUser: '',
+    fingerprint: null,
+    cookieId: null,
+    updatedAt: null,
+    lastRefreshedAt: null,
+    cookie_header: '',
+    secure_1psid: '',
+    secure_1psidts: '',
+  };
+}
+
+export function normalizeCookieRecord(data) {
+  if (!data || typeof data !== 'object') return emptyRecord();
+  const header = typeof data.cookie_header === 'string' ? data.cookie_header.trim() : '';
+  const psid = cleanSingleCookieValue(data.secure_1psid, '__Secure-1PSID');
+  const psidts = cleanSingleCookieValue(data.secure_1psidts, '__Secure-1PSIDTS');
+  const authUser = sanitizeAuthUser(data.authUser ?? data.auth_user ?? '');
+  const configured = Boolean(data.configured || header || psid);
+  return {
+    configured,
+    source: configured ? 'admin_store' : 'none',
+    mode: data.mode === 'pair' ? 'pair' : (configured ? 'header' : null),
+    authUser,
+    fingerprint: data.fingerprint
+      || (psid ? fingerprint(psid, authUser) : null),
+    cookieId: Number.isInteger(data.cookieId) ? data.cookieId
+      : (Number.isInteger(data.cookie_id) ? data.cookie_id : null),
+    updatedAt: data.updatedAt || data.updated_at || null,
+    lastRefreshedAt: data.lastRefreshedAt || data.last_refreshed_at
+      || data.updatedAt || data.updated_at || null,
+    cookie_header: header,
+    secure_1psid: psid,
+    secure_1psidts: psidts,
+  };
+}
+
+function readFileRecord() {
   try {
-    return JSON.parse(fs.readFileSync(dataPath(STATUS_FILE), 'utf8'));
+    return normalizeCookieRecord(JSON.parse(fs.readFileSync(dataPath(STATUS_FILE), 'utf8')));
   } catch {
-    return {
-      configured: false,
-      source: 'none',
-      mode: null,
-      authUser: null,
-      fingerprint: null,
-      updatedAt: null,
-      lastRefreshedAt: null,
-    };
+    return emptyRecord();
   }
 }
 
-function writeStatus(status) {
-  fs.mkdirSync(dataPath('.'), { recursive: true });
-  fs.writeFileSync(dataPath(STATUS_FILE), JSON.stringify(status, null, 2));
+function writeFileRecord(record) {
+  try {
+    fs.mkdirSync(dataPath('.'), { recursive: true });
+    const { cookie_header, secure_1psid, secure_1psidts, ...metadata } = record;
+    fs.writeFileSync(dataPath(STATUS_FILE), JSON.stringify(metadata, null, 2));
+  } catch { /* file fallback is best-effort when MongoDB is primary */ }
+}
+
+export function encodeCookieDoc(record, secret) {
+  const normalized = normalizeCookieRecord(record);
+  const doc = {
+    _id: COOKIE_DOC_ID,
+    mode: normalized.mode,
+    auth_user: normalized.authUser,
+    fingerprint: normalized.fingerprint,
+    cookie_id: normalized.cookieId,
+    updated_at: normalized.updatedAt,
+    last_refreshed_at: normalized.lastRefreshedAt,
+  };
+  if (secret) doc.blob = encryptJsonBlob(normalized, secret);
+  else doc.record = normalized;
+  return doc;
+}
+
+export function decodeCookieDoc(doc, secret) {
+  if (!doc || typeof doc !== 'object') return null;
+  if (typeof doc.blob === 'string' && doc.blob) {
+    if (!secret) throw new Error('storage secret is required to read the stored cookie');
+    return normalizeCookieRecord(decryptJsonBlob(doc.blob, secret));
+  }
+  if (typeof doc.encrypted_payload === 'string' && doc.encrypted_payload) {
+    if (!secret) throw new Error('storage secret is required to read the stored cookie');
+    return normalizeCookieRecord(decryptLegacyStd1Json(doc.encrypted_payload, secret));
+  }
+  if (doc.record && typeof doc.record === 'object') {
+    return normalizeCookieRecord({ ...doc.record, cookieId: doc.record.cookieId ?? doc.cookie_id });
+  }
+  if (doc.cookie && typeof doc.cookie === 'object') return normalizeCookieRecord(doc.cookie);
+  if (doc.configured || doc.cookie_header || doc.secure_1psid || doc.fingerprint) {
+    return normalizeCookieRecord(doc);
+  }
+  return null;
+}
+
+// In-memory cache, cold-loaded once from MongoDB (or the file fallback).
+let cookieCache = null;
+let cookieLoadPromise = null;
+let cookieWriteChain = Promise.resolve();
+let cookieEnv = process.env;
+
+function cacheState(record, backend, mongoConnected, mongoError = null) {
+  cookieCache = {
+    record: normalizeCookieRecord(record),
+    backend,
+    mongoConnected: Boolean(mongoConnected),
+    mongoError,
+    loaded: true,
+  };
+  return cookieCache;
+}
+
+export function resetCookieCacheForTests() {
+  cookieCache = null;
+  cookieLoadPromise = null;
+  cookieWriteChain = Promise.resolve();
+  cookieEnv = process.env;
+}
+
+export async function flushCookieWrites() {
+  await cookieWriteChain;
+}
+
+async function persistRecord(record, options = {}) {
+  const env = options.env || process.env;
+  cookieEnv = env;
+  const normalized = normalizeCookieRecord(record);
+  writeFileRecord(normalized);
+  const injected = Boolean(options.store || options.collection);
+  if (!injected && !sharedMongoConfigured(env)) {
+    cacheState(normalized, 'file', false, null);
+    return cookieCache;
+  }
+  const write = async () => {
+    const store = await getDocStore(COOKIE_COLLECTION, env, options);
+    if (!store) throw new Error('MongoDB is not configured.');
+    if (normalized.configured) {
+      await store.saveDoc(COOKIE_DOC_ID, encodeCookieDoc(normalized, storageSecretFromEnv(env)));
+    } else {
+      await store.deleteDoc(COOKIE_DOC_ID);
+    }
+  };
+  const run = cookieWriteChain.then(write, write);
+  cookieWriteChain = run.catch(() => {});
+  try {
+    await run;
+    cacheState(normalized, 'mongodb', true, null);
+  } catch (err) {
+    cacheState(normalized, 'file', false, mongoErrorMessage(err));
+    if (options.awaitWrite) {
+      throw Object.assign(
+        new Error(`Cookie was applied but saving it to MongoDB failed: ${mongoErrorMessage(err)}`),
+        { status: 502, code: 'MONGO_WRITE_FAILED' },
+      );
+    }
+  }
+  return cookieCache;
+}
+
+function schedulePersistRecord(record, options = {}) {
+  const snapshot = normalizeCookieRecord(record);
+  cacheState(snapshot, cookieCache?.backend || 'file', cookieCache?.mongoConnected, cookieCache?.mongoError || null);
+  void persistRecord(snapshot, { ...options, awaitWrite: false }).catch(() => {});
+}
+
+export async function initCookieStore(options = {}) {
+  if (cookieCache?.loaded && !options.force && !options.store && !options.collection) {
+    return cookieStatus();
+  }
+  if (cookieLoadPromise && !options.force && !options.store && !options.collection) {
+    return cookieLoadPromise;
+  }
+  const env = options.env || process.env;
+  cookieEnv = env;
+  cookieLoadPromise = (async () => {
+    const fileRecord = readFileRecord();
+    const injected = Boolean(options.store || options.collection);
+    if (!injected && !sharedMongoConfigured(env)) {
+      cacheState(fileRecord, 'file', false, null);
+      return cookieStatus();
+    }
+    try {
+      const store = await getDocStore(COOKIE_COLLECTION, env, options);
+      if (!store) throw new Error('MongoDB is not configured.');
+      const doc = await store.loadDoc(COOKIE_DOC_ID);
+      const mongoRecord = decodeCookieDoc(doc, storageSecretFromEnv(env));
+      if (mongoRecord && mongoRecord.configured) {
+        cacheState(mongoRecord, 'mongodb', true, null);
+        writeFileRecord(mongoRecord);
+        // Rewrite legacy/plain documents in the encrypted blob shape.
+        if (storageSecretFromEnv(env) && !doc.blob) {
+          schedulePersistRecord(mongoRecord, options);
+        }
+      } else if (fileRecord.configured) {
+        // One-time migration: file metadata (and raw cookie when present)
+        // becomes the MongoDB record.
+        cacheState(fileRecord, 'mongodb', true, null);
+        await persistRecord(fileRecord, { ...options, awaitWrite: false });
+        console.log('[cookies] migrated cookie record from file store to MongoDB');
+      } else {
+        cacheState(emptyRecord(), 'mongodb', true, null);
+      }
+    } catch (err) {
+      cacheState(fileRecord, 'file', false, mongoErrorMessage(err));
+      console.error('[cookies] MongoDB cold load failed, using file store:', mongoErrorMessage(err));
+    }
+    return cookieStatus();
+  })();
+  try {
+    return await cookieLoadPromise;
+  } finally {
+    cookieLoadPromise = null;
+  }
 }
 
 export function cookieStatus(extra = {}) {
-  const s = readStatus();
+  const record = cookieCache?.record || readFileRecord();
+  const backend = cookieCache?.backend || 'file';
   return {
-    configured: s.configured,
-    source: s.configured ? 'admin_store' : 'none',
-    storageBackend: 'file',
-    mongoConfigured: false,
-    mongoConnected: false,
-    mongoError: null,
-    mode: s.mode,
-    authUser: s.authUser,
-    fingerprint: s.fingerprint,
-    updatedAt: s.updatedAt,
-    lastRefreshedAt: s.lastRefreshedAt,
+    configured: Boolean(record.configured),
+    source: record.configured ? 'admin_store' : 'none',
+    storageBackend: cookieCache?.loaded && backend === 'mongodb'
+      ? 'mongodb'
+      : (record.configured ? 'file' : 'none'),
+    mongoConfigured: sharedMongoConfigured(cookieEnv),
+    mongoConnected: Boolean(cookieCache?.mongoConnected),
+    mongoError: cookieCache?.mongoError || null,
+    mode: record.mode ?? null,
+    authUser: record.authUser === null || record.authUser === undefined ? '' : String(record.authUser),
+    fingerprint: record.fingerprint ?? null,
+    updatedAt: record.updatedAt ?? null,
+    lastRefreshedAt: record.lastRefreshedAt ?? record.updatedAt ?? null,
     ephemeralStorage: false,
     runtime: 'node',
-    envFallbackConfigured: false,
+    envFallbackConfigured: envFallbackConfigured(),
     ...extra,
   };
 }
 
-// Import a cookie into the backend pool and validate it live.
-// body: { mode: 'header'|'pair', cookie_header, secure_1psid,
-//         secure_1psidts, auth_user }
-export async function importCookie(body) {
-  const mode = body.mode === 'pair' ? 'pair' : 'header';
-  const authUser = parseAuthUser(body.auth_user ?? body.authUser ?? '');
-  let header = '';
-  if (mode === 'header') {
-    const parsed = parseCookieInput(body.cookie_header || '');
-    if (!parsed.header) throw Object.assign(new Error('No cookie provided.'), { status: 400 });
-    if (parsed.missing.length > 0) {
-      throw Object.assign(
-        new Error(`The Cookie is incomplete; missing ${parsed.missing.join(', ')}. In DevTools → Network, copy the full cookie line from a request to gemini.google.com.`),
-        { status: 400, code: 'GOOGLE_COOKIES_INVALID' },
-      );
-    }
-    header = parsed.header;
-  } else {
-    const psid = String(body.secure_1psid || '').trim();
-    const psidts = String(body.secure_1psidts || '').trim();
-    if (!psid || !psidts) {
-      throw Object.assign(new Error('Both __Secure-1PSID and __Secure-1PSIDTS are required for pair mode.'), { status: 400 });
-    }
-    header = `__Secure-1PSID=${psid}; __Secure-1PSIDTS=${psidts}`;
-  }
-
+async function addCookieToBackend(header, authUser) {
   const setup = readLocalSetup();
   if (!setup) throw Object.assign(new Error('Backend is not configured.'), { status: 500 });
-
-  // The backend must support account proxy binding (capability check).
   const statusRes = await fetch(`${setup.origin}/`, { signal: AbortSignal.timeout(5000) });
   const statusData = await statusRes.json().catch(() => ({}));
   if (!statusData?.capabilities?.account_proxy_binding) {
@@ -160,18 +368,12 @@ export async function importCookie(body) {
       { status: 500 },
     );
   }
-
   const label = `GeminiWeb ${new Date().toISOString().slice(0, 10)}`;
   const addRes = await adminRequest('cookies', {
     method: 'POST',
     body: { label, cookie: header, note: 'Added by geminiweb admin', authuser: authUser },
   });
   const addData = await addRes.json().catch(() => ({}));
-  // The backend returns the added account directly ({id, label, ...}) —
-  // NOT wrapped in {added: {...}}. The magpie base reads added.id at top
-  // level (setup.mjs importCookie); the wrapped shape is kept only as a
-  // fallback. A 200 without a top-level id used to throw "unknown error"
-  // even though the cookie was accepted.
   const id = Number.isInteger(addData?.id)
     ? addData.id
     : (Number.isInteger(addData?.added?.id) ? addData.added.id : null);
@@ -179,11 +381,9 @@ export async function importCookie(body) {
     const detail = addData?.error || JSON.stringify(addData || {}).slice(0, 200) || 'unknown error';
     throw Object.assign(
       new Error(`The backend rejected the cookie (HTTP ${addRes.status}): ${detail}`),
-      { status: 502, code: 'GOOGLE_COOKIES_INVALID' },
+      { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
     );
   }
-
-  // Validate live: the backend itself fetches gemini.google.com with it.
   let checkData = null;
   try {
     const checkRes = await adminRequest(`cookies/${id}/check`, { method: 'POST', timeoutMs: 60_000 });
@@ -192,7 +392,6 @@ export async function importCookie(body) {
     checkData = { ok: false, detail: `check timed out: ${err.message}` };
   }
   if (!checkData || checkData.ok !== true) {
-    // Remove the bad cookie (best effort) so it never lingers in the pool.
     try { await adminRequest(`cookies/${id}`, { method: 'DELETE' }); } catch { /* ignore */ }
     const detail = checkData?.detail || checkData?.error || 'validation failed';
     throw Object.assign(
@@ -200,53 +399,167 @@ export async function importCookie(body) {
       { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
     );
   }
+  return { id, detail: checkData.detail || '' };
+}
+
+function backendPoolIds(data) {
+  const list = Array.isArray(data) ? data
+    : (Array.isArray(data?.cookies) ? data.cookies
+      : (Array.isArray(data?.data) ? data.data
+        : (Array.isArray(data?.accounts) ? data.accounts : null)));
+  if (!list) return null;
+  return list.map((entry) => entry?.id).filter((id) => Number.isInteger(id));
+}
+
+// Re-sync the MongoDB-held cookie into the Go backend pool at cold start
+// when the pool does not already hold it (e.g. fresh /data volume).
+export async function syncCookieToBackend(options = {}) {
+  await initCookieStore(options);
+  const record = cookieCache?.record;
+  if (!record?.configured || !record.cookie_header) return { synced: false, reason: 'no-stored-cookie' };
+  if (!readLocalSetup()) return { synced: false, reason: 'backend-not-configured' };
+  if (!options.force) {
+    try {
+      const listRes = await adminRequest('cookies', { method: 'GET', timeoutMs: 10_000 });
+      if (listRes.ok) {
+        const ids = backendPoolIds(await listRes.json().catch(() => null));
+        if (ids && record.cookieId !== null && ids.includes(record.cookieId)) {
+          return { synced: false, reason: 'already-in-pool' };
+        }
+        if (!ids) return { synced: false, reason: 'pool-list-unknown' };
+      } else {
+        return { synced: false, reason: 'pool-list-unavailable' };
+      }
+    } catch {
+      return { synced: false, reason: 'pool-list-unavailable' };
+    }
+  }
+  const authUser = record.authUser ? Number.parseInt(record.authUser, 10) : 0;
+  const { id } = await addCookieToBackend(record.cookie_header, authUser);
+  const now = new Date().toISOString();
+  await persistRecord(
+    { ...record, cookieId: id, lastRefreshedAt: now },
+    { ...options, awaitWrite: false },
+  );
+  console.log('[cookies] synced stored cookie into backend pool');
+  return { synced: true, cookieId: id };
+}
+
+// Import a cookie into the backend pool and validate it live.
+// body: { mode: 'header'|'pair', cookie_header, secure_1psid,
+//         secure_1psidts, auth_user }
+export async function importCookie(body) {
+  const authUserRaw = sanitizeAuthUser(body.auth_user ?? '');
+  const authUser = authUserRaw ? Number.parseInt(authUserRaw, 10) : 0;
+  let rawHeader = String(body.cookie_header || '').trim();
+  let psid = cleanSingleCookieValue(body.secure_1psid, '__Secure-1PSID');
+  let psidts = cleanSingleCookieValue(body.secure_1psidts, '__Secure-1PSIDTS');
+  let mode = body.mode ? String(body.mode).trim() : null;
+  if (!rawHeader && (psid.includes(';') || psid.includes('\t') ||
+      psid.startsWith('[') || psid.startsWith('{'))) {
+    rawHeader = psid;
+    mode = 'header';
+    psid = '';
+  }
+  const resolvedMode = mode || (rawHeader ? 'header' : 'pair');
+  let header = '';
+  if (resolvedMode === 'header') {
+    if (!rawHeader) {
+      throw Object.assign(new Error('Cookie header cannot be empty.'), { status: 400 });
+    }
+    const parsed = parseCookieInput(rawHeader);
+    const pairs = Object.fromEntries(
+      parsed.header.split('; ').filter(Boolean).map((part) => {
+        const eq = part.indexOf('=');
+        return [part.slice(0, eq), part.slice(eq + 1)];
+      }),
+    );
+    psid = pairs['__Secure-1PSID'] || psid;
+    psidts = pairs['__Secure-1PSIDTS'] || psidts;
+    if (!psid) {
+      throw Object.assign(
+        new Error('Cookie header is missing __Secure-1PSID. Copy the full Cookie header from an authenticated gemini.google.com request.'),
+        { status: 400 },
+      );
+    }
+    if (parsed.missing.length > 0) {
+      // The Go binary pool requires the full cookie set; geminiwebapi's
+      // Python client does not. Same 422 + code as an invalid session.
+      throw Object.assign(
+        new Error(`The Cookie is incomplete; missing ${parsed.missing.join(', ')}. In DevTools \u2192 Network, copy the full cookie line from a request to gemini.google.com.`),
+        { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
+      );
+    }
+    header = parsed.header;
+  } else {
+    if (!psid) {
+      throw Object.assign(new Error('__Secure-1PSID is required.'), { status: 400 });
+    }
+    // Pair mode cannot satisfy the binary's full-cookie requirement.
+    throw Object.assign(
+      new Error('The Cookie is incomplete; missing SID, HSID, SSID, APISID, SAPISID, OSID. In DevTools \u2192 Network, copy the full cookie line from a request to gemini.google.com.'),
+      { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
+    );
+  }
+  mode = resolvedMode;
+
+  await initCookieStore();
+  const { id } = await addCookieToBackend(header, authUser);
 
   const now = new Date().toISOString();
-  writeStatus({
+  await persistRecord({
     configured: true,
     source: 'admin_store',
     mode,
-    authUser,
-    fingerprint: fingerprint(header),
+    authUser: authUserRaw,
+    fingerprint: fingerprint(psid, authUserRaw),
     cookieId: id,
     updatedAt: now,
     lastRefreshedAt: now,
-  });
+    cookie_header: header,
+    secure_1psid: psid,
+    secure_1psidts: psidts,
+  }, { awaitWrite: true });
 
-  let availableModels = null;
+  let availableModels = buildPublicModels([]).map((m) => publicModel(m));
   try {
     const models = await listBackendModels();
-    availableModels = models.map((m) => m.id);
+    availableModels = buildPublicModels(models.map((m) => m.id)).map((m) => publicModel(m));
   } catch { /* availability is best-effort */ }
 
-  return { ...cookieStatus(), availableModels, detail: checkData.detail || '' };
+  return { ...cookieStatus(), availableModels };
 }
 
 // Re-validate the stored cookie against the live backend.
 export async function refreshCookie() {
-  const s = readStatus();
+  await initCookieStore();
+  const s = cookieCache.record;
   if (!s.configured) {
-    return { ...cookieStatus(), rotated: false };
+    throw Object.assign(
+      new Error('No Google session cookies configured to refresh.'),
+      { status: 400, code: 'COOKIES_MISSING' },
+    );
   }
   const setup = readLocalSetup();
   if (!setup) throw Object.assign(new Error('Backend is not configured.'), { status: 500 });
   const state = await backendState(setup);
   if (state === 'up') {
     const now = new Date().toISOString();
-    writeStatus({ ...s, lastRefreshedAt: now });
-    let availableModels = null;
-    try {
-      availableModels = (await listBackendModels()).map((m) => m.id);
-    } catch { /* ignore */ }
+    // Background write-back; the response does not wait on MongoDB.
+    schedulePersistRecord({ ...s, lastRefreshedAt: now });
     // The backend rotates the cookies it holds on its own timer; a refresh
     // here re-validates the session. Nothing to rotate server-side.
-    return { ...cookieStatus(), rotated: false, availableModels };
+    return { ...cookieStatus(), rotated: false };
   }
-  // Session is dead: clear the local record so the admin page shows it.
-  writeStatus({
-    configured: false, source: 'none', mode: null, authUser: null,
-    fingerprint: null, updatedAt: null, lastRefreshedAt: null,
-  });
+  // Backend pool lost the cookie (fresh volume): re-sync from MongoDB.
+  if (s.cookie_header) {
+    try {
+      await syncCookieToBackend({ force: true });
+      return { ...cookieStatus(), rotated: false };
+    } catch { /* fall through to the dead-session path */ }
+  }
+  // Session is dead: clear the record so the admin page shows it.
+  await persistRecord(emptyRecord(), { awaitWrite: false });
   throw Object.assign(
     new Error('Google cookies are invalid or expired (backend returned 401/403). Paste a fresh cookie.'),
     { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
@@ -254,13 +567,11 @@ export async function refreshCookie() {
 }
 
 export async function clearCookie() {
-  const s = readStatus();
+  await initCookieStore();
+  const s = cookieCache.record;
   if (s.cookieId) {
     try { await adminRequest(`cookies/${s.cookieId}`, { method: 'DELETE' }); } catch { /* ignore */ }
   }
-  writeStatus({
-    configured: false, source: 'none', mode: null, authUser: null,
-    fingerprint: null, updatedAt: null, lastRefreshedAt: null,
-  });
+  await persistRecord(emptyRecord(), { awaitWrite: true });
   return cookieStatus();
 }

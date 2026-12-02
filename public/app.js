@@ -248,6 +248,11 @@ Rules:
       els.cookieStatusText.textContent = "Not configured";
     } else {
       const parts = [
+        data.storageBackend === "mongodb"
+          ? "MongoDB"
+          : data.mongoConfigured
+            ? "MongoDB unreachable · file fallback"
+            : "Server File Store",
         data.source === "admin_store" ? "Server Store" : data.source,
         data.mode === "header" ? "Header" : "Pair",
         data.authUser ? `/u/${data.authUser}` : null,

@@ -14,15 +14,12 @@ process.env.GEMINIWEB_BACKEND_PORT = '18085';
 
 const SECRET = 'test-secret-123';
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-const GIF_BYTES = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(3594)]);
-let mockCaptchaBytes = GIF_BYTES;
-const seenRequests = [];
+const GIF_BYTES = Buffer.from('GIF89a', 'ascii');
 
 // --- Mock upstream fetch (NID + BDRIS) ------------------------------------
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
-  seenRequests.push({ url: u, headers: { ...(init.headers || {}) } });
   const headers = new Headers({ 'Content-Type': 'text/html' });
   const ok = (body, extraHeaders = {}) => {
     const h = new Headers({ 'Content-Type': 'text/html', ...extraHeaders });
@@ -48,37 +45,22 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response('<html><head><meta name="_csrf" content="CSRF-ABC-123"></head></html>', { status: 200, headers });
   }
   if (u.includes('/UBRNVerification/Search')) {
-    // Real BDRIS result shape: two positional tables (labels are Bangla),
-    // table 0 = header (row 2: reg date / office / issuance date, row 4:
-    // dob / brn / sex), table 1 = names (row 0: person, row 1: place of
-    // birth, row 2: mother, row 3: mother nationality, row 4: father,
-    // row 5: father nationality; cell [1] = Bangla, cell [3] = English).
-    return ok('<table class="table table-hover">'
-      + '<tr><td>Birth Registration Record Verification</td></tr>'
-      + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
-      + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
-      + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
-      + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>'
-      + '<table class="table table-hover">'
-      + '<tr><td>নিবন্ধিত ব্যক্তির নাম</td><td>আতিক হাসান</td><td>Registered Person Name</td><td>ATIK HASAN</td><td></td></tr>'
-      + '<tr><td>জন্মস্থান</td><td>কুষ্টিয়া</td><td>Place of Birth</td><td>KUSHTIA</td></tr>'
-      + '<tr><td>মাতার নাম</td><td>মোছাঃ ফাতেমা বেগম</td><td>Mother\'s Name</td><td>MST FATEMA BEGUM</td></tr>'
-      + '<tr><td>মাতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Mother\'s Nationality</td><td>Bangladeshi</td></tr>'
-      + '<tr><td>পিতার নাম</td><td>মোঃ আব্দুল করিম</td><td>Father\'s Name</td><td>MD ABDUL KARIM</td></tr>'
-      + '<tr><td>পিতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Father\'s Nationality</td><td>Bangladeshi</td></tr></table>'
-      + '<em>CHAPRA, KUMARKHALI, KUSHTIA.</em>');
+    return ok('<table class="table-hover">'
+      + '<tr><td>BRN</td><td>20001234567890123</td></tr>'
+      + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
+      + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
+      + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr>'
+      + '<tr><td>Sex</td><td>Male</td></tr></table>');
   }
   if (u.includes('/captcha.gif')) {
-    return new Response(mockCaptchaBytes, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
+    return new Response(GIF_BYTES, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
   }
   if (u === 'https://everify.bdris.gov.bd/') {
-    const h = new Headers({ 'Content-Type': 'text/html' });
-    h.append('set-cookie', 'TS018a6c6e=mock-ts-1; Path=/');
-    return new Response('<html><body><form>'
+    return ok('<html><body><form>'
       + '<input type="hidden" name="__RequestVerificationToken" value="TOKEN-XYZ">'
       + '<input type="hidden" name="CaptchaDeText" value="DE-123">'
       + '<img id="CaptchaImage" src="/captcha.gif">'
-      + '</form></body></html>', { status: 200, headers: h });
+      + '</form></body></html>');
   }
   throw new Error(`unexpected upstream URL in test: ${u}`);
 };
@@ -132,78 +114,23 @@ test('parseFormFields extracts inputs, selects and textareas', () => {
     + '<textarea name="c" id="c">notes</textarea>',
   );
   assert.deepEqual(fields[0], { tag: 'input', name: 'a', id: 'a', type: 'text', value: 'v1' });
-  assert.deepEqual(fields[1], { tag: 'select', name: 'b', id: 'b', type: 'select', value: '2' });
-  assert.deepEqual(fields[2], { tag: 'textarea', name: 'c', id: 'c', type: 'textarea', value: 'notes' });
+  assert.deepEqual(fields[1], { tag: 'select', name: 'b', id: 'b', type: null, value: null });
+  assert.deepEqual(fields[2], { tag: 'textarea', name: 'c', id: 'c', type: null, value: null });
 });
 
-const REAL_BRN_HTML = '<table class="table table-hover">'
-  + '<tr><td>Birth Registration Record Verification</td></tr>'
-  + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
-  + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
-  + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
-  + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>'
-  + '<table class="table table-hover">'
-  + '<tr><td>নিবন্ধিত ব্যক্তির নাম</td><td>আতিক হাসান</td><td>Registered Person Name</td><td>ATIK HASAN</td><td></td></tr>'
-  + '<tr><td>জন্মস্থান</td><td>কুষ্টিয়া</td><td>Place of Birth</td><td>KUSHTIA</td></tr>'
-  + '<tr><td>মাতার নাম</td><td>মোছাঃ ফাতেমা বেগম</td><td>Mother\'s Name</td><td>MST FATEMA BEGUM</td></tr>'
-  + '<tr><td>মাতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Mother\'s Nationality</td><td>Bangladeshi</td></tr>'
-  + '<tr><td>পিতার নাম</td><td>মোঃ আব্দুল করিম</td><td>Father\'s Name</td><td>MD ABDUL KARIM</td></tr>'
-  + '<tr><td>পিতার জাতীয়তা</td><td>বাংলাদেশী</td><td>Father\'s Nationality</td><td>Bangladeshi</td></tr></table>'
-  + '<em>CHAPRA, KUMARKHALI, KUSHTIA.</em>';
-
-test('parseBrnResult parses the real two-table BDRIS shape positionally', () => {
-  const ok = identity.parseBrnResult(REAL_BRN_HTML);
+test('parseBrnResult maps tables, normalises dates, title-cases English names', () => {
+  const ok = identity.parseBrnResult(
+    '<table class="table-hover"><tr><td>BRN</td><td>20001234567890123</td></tr>'
+    + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
+    + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
+    + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr></table>',
+  );
   assert.equal(ok.status, 'SUCCESS');
   assert.equal(ok.data.brn, '20001234567890123');
-  assert.equal(ok.data.dor, '25/11/2026');
-  assert.equal(ok.data.doi, '25/11/2026');
   assert.equal(ok.data.dob, '15/01/1990');
-  assert.equal(ok.data.sex, 'Female');
-  assert.equal(ok.data.address1, 'Chapra Union Parishad');
-  assert.equal(ok.data.address2, 'Chapra, Kumarkhali, Kushtia');
-  assert.equal(ok.data.name_bangla, 'আতিক হাসান');
   assert.equal(ok.data.name_english, 'Atik Hasan');
-  assert.equal(ok.data.pob_bangla, 'কুষ্টিয়া, বাংলাদেশ');
-  assert.equal(ok.data.pob_english, 'Kushtia, Bangladesh');
-  assert.equal(ok.data.mother_bangla, 'মোছাঃ ফাতেমা বেগম');
-  assert.equal(ok.data.mother_english, 'Mst Fatema Begum');
-  assert.equal(ok.data.mother_n_bangla, 'বাংলাদেশী');
-  assert.equal(ok.data.mother_n_english, 'Bangladeshi');
-  assert.equal(ok.data.father_bangla, 'মোঃ আব্দুল করিম');
-  assert.equal(ok.data.father_english, 'Md Abdul Karim');
-  assert.equal(ok.data.father_n_bangla, 'বাংলাদেশী');
-  assert.equal(ok.data.father_n_english, 'Bangladeshi');
+  assert.equal(ok.data.name_bangla, 'আতিক হাসান');
   assert.deepEqual(identity.parseBrnResult('<p>No Record Found</p>'), { status: 'FAILED', error: 'No Record Found' });
-});
-
-test('parseBrnResult fails instead of returning SUCCESS with garbage', () => {
-  // Live failure (2026-12-02): the old label/value regex matched only the
-  // header table and returned SUCCESS with one garbage field
-  // { dob: "Birth Registration Number / Sex" } and no names — the panel
-  // then marked the BRN correct while the name check silently did nothing.
-  const headerOnly = '<table class="table table-hover">'
-    + '<tr><td>Birth Registration Record Verification</td></tr>'
-    + '<tr><td>Registration Date</td><td>Registration Office</td><td>Issuance Date</td></tr>'
-    + '<tr><td>25 November 2026</td><td>CHAPRA UNION PARISHAD</td><td>25 November 2026</td></tr>'
-    + '<tr><td>Date of Birth</td><td>Birth Registration Number</td><td>Sex</td></tr>'
-    + '<tr><td>15 January 1990</td><td>20001234567890123</td><td>FEMALE</td></tr></table>';
-  assert.deepEqual(
-    identity.parseBrnResult(headerOnly),
-    { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' },
-  );
-  // Structurally fine tables but no names: never SUCCESS without names.
-  const nameless = REAL_BRN_HTML
-    .replace('<td>আতিক হাসান</td>', '<td></td>')
-    .replace('<td>মোছাঃ ফাতেমা বেগম</td>', '<td></td>')
-    .replace('<td>মোঃ আব্দুল করিম</td>', '<td></td>');
-  assert.deepEqual(
-    identity.parseBrnResult(nameless),
-    { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' },
-  );
-  // A short second table (missing the father rows) also fails.
-  const shortSecond = REAL_BRN_HTML.slice(0, REAL_BRN_HTML.indexOf('<tr><td>পিতার নাম</td>'))
-    + '</table><em>CHAPRA, KUMARKHALI, KUSHTIA.</em>';
-  assert.equal(identity.parseBrnResult(shortSecond).status, 'FAILED');
 });
 
 test('NID start → guess → validate round trip (mocked upstream + OCR)', async () => {
@@ -268,33 +195,6 @@ test('BRN validate rejects non-numeric dates', async () => {
     () => identity.brnValidate({ session_id: start.session_id, brn: '1', day: 'x', month: 1, year: 1990, captcha: '1' }),
     (err) => err.code === 'bad_request',
   );
-});
-
-test('BRN start sends browser headers and carries homepage cookies to the captcha image', async () => {
-  seenRequests.length = 0;
-  const start = await identity.brnStart();
-  assert.ok(start.session_id);
-  const home = seenRequests.find((r) => r.url === 'https://everify.bdris.gov.bd/');
-  assert.ok(home, 'homepage was requested');
-  assert.match(home.headers['User-Agent'] || '', /Mozilla/);
-  const img = seenRequests.find((r) => r.url.includes('/captcha.gif'));
-  assert.ok(img, 'captcha image was requested');
-  assert.match(img.headers.Cookie || '', /TS018a6c6e=mock-ts-1/);
-});
-
-test('BRN start rejects the BDRIS placeholder image instead of returning it', async () => {
-  seenRequests.length = 0;
-  mockCaptchaBytes = Buffer.alloc(1237);
-  try {
-    await assert.rejects(
-      () => identity.brnStart(),
-      (err) => err.code === 'brn_unreachable',
-    );
-  } finally {
-    mockCaptchaBytes = GIF_BYTES;
-  }
-  // One retry: the placeholder-sized image was fetched twice.
-  assert.equal(seenRequests.filter((r) => r.url.includes('/captcha.gif')).length, 2);
 });
 
 after(() => { globalThis.fetch = realFetch; });

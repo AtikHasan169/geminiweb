@@ -66,15 +66,16 @@ test('resolveThinking: auto follows the original "naturally thinking" rule', () 
   // thinking/reasoning/pro/neon/research/carbon/argon. Hydrogen's name has
   // none of those, so auto means off for it — same as the original.
   const hydrogen = selectModel('gemini-4-hydrogen');
-  assert.deepEqual(resolveThinking(hydrogen, 'auto'), { mode: 'off', thinkingEnabled: false });
+  assert.deepEqual(resolveThinking(hydrogen, 'auto'), { mode: 'auto', thinkingEnabled: false, wire: 1 });
   const neon = selectModel('gemini-4-neon');
-  assert.deepEqual(resolveThinking(neon, 'auto'), { mode: 'high', thinkingEnabled: true });
+  assert.deepEqual(resolveThinking(neon, 'auto'), { mode: 'auto', thinkingEnabled: true, wire: 2 });
   const carbon = selectModel('gemini-4-carbon');
-  assert.deepEqual(resolveThinking(carbon, 'auto'), { mode: 'high', thinkingEnabled: true });
+  assert.deepEqual(resolveThinking(carbon, 'auto'), { mode: 'auto', thinkingEnabled: true, wire: 2 });
   const flash = selectModel('gemini-3.6-flash');
-  assert.deepEqual(resolveThinking(flash, 'auto'), { mode: 'off', thinkingEnabled: false });
-  assert.deepEqual(resolveThinking(flash, 'high'), { mode: 'high', thinkingEnabled: true });
-  assert.deepEqual(resolveThinking(hydrogen, 'off'), { mode: 'off', thinkingEnabled: false });
+  assert.deepEqual(resolveThinking(flash, 'auto'), { mode: 'auto', thinkingEnabled: false, wire: 1 });
+  assert.deepEqual(resolveThinking(flash, 'high'), { mode: 'high', thinkingEnabled: true, wire: 2 });
+  assert.deepEqual(resolveThinking(hydrogen, 'off'), { mode: 'off', thinkingEnabled: false, wire: 1 });
+  assert.deepEqual(resolveThinking(flash, 'minimal'), { mode: 'minimal', thinkingEnabled: false, wire: 1 });
 });
 
 test('binaryModelFor: twin routing', () => {
@@ -108,17 +109,20 @@ test('binaryModelFor: auto, aliases and picker pins translate to the canonical m
   assert.deepEqual(binaryModelFor(liveOnly, 'off'), { id: 'gemini-video', reasoningEffort: 'none' });
 });
 
-test('mergeLiveModels: hides twins, marks live, keeps catalog order', () => {
+test('mergeLiveModels: live list replaces catalog, twins hidden, auto appended', () => {
   const merged = mergeLiveModels([
-    'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-4-hydrogen-thinking',
-    'gemini-9-something-new',
+    'gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen',
+    'gemini-4-hydrogen-thinking-medium', 'gemini-video',
   ]);
-  assert.equal(merged.find((m) => m.id === 'gemini-3.6-flash').liveDiscovered, true);
-  assert.equal(merged.find((m) => m.id === 'gemini-4-neon').liveDiscovered, false);
-  assert.equal(merged.some((m) => m.id.includes('-thinking')), false);
-  const extra = merged.find((m) => m.id === 'gemini-9-something-new');
-  assert.ok(extra && extra.liveDiscovered);
-  assert.equal(merged[0].id, 'gemini-3.6-flash');
+  assert.deepEqual(merged.map((m) => m.id), [
+    'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-video', 'gemini-auto',
+  ]);
+  assert.equal(merged[0].liveDiscovered, true);
+  assert.equal(merged.at(-1).displayName, 'Gemini Auto (Fast Router)');
+  assert.equal(merged.at(-1).isAlias, true);
+  const catalog = mergeLiveModels([]);
+  assert.equal(catalog.length, 13);
+  assert.equal(catalog[0].id, 'gemini-3.6-flash');
 });
 
 test('publicModel drops internal aliases field', () => {

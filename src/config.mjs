@@ -14,20 +14,29 @@ export const PORT = Number(process.env.PORT || 8080);
 // Auth
 // ---------------------------------------------------------------------------
 // First non-empty wins, mirroring geminiwebapi's password env order.
+// Values are cleaned the same way (strip + surrounding quotes removed).
+function cleanEnv(value) {
+  let v = String(value || '').trim();
+  if (v.length >= 2 && ((v[0] === '"' && v.at(-1) === '"') || (v[0] === "'" && v.at(-1) === "'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+
 export const APP_PASSWORD =
-  process.env.APP_PASSWORD ||
-  process.env.ADMIN_PASSWORD ||
-  process.env.GATEWAY_PASSWORD ||
-  process.env.VITE_APP_PASSWORD ||
+  cleanEnv(process.env.APP_PASSWORD) ||
+  cleanEnv(process.env.ADMIN_PASSWORD) ||
+  cleanEnv(process.env.GATEWAY_PASSWORD) ||
+  cleanEnv(process.env.VITE_APP_PASSWORD) ||
   '';
 
 export const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  process.env.COOKIE_ENCRYPTION_SECRET ||
+  cleanEnv(process.env.SESSION_SECRET) ||
+  cleanEnv(process.env.COOKIE_ENCRYPTION_SECRET) ||
   '';
 
 export const IDENTITY_SESSION_SECRET =
-  process.env.IDENTITY_SESSION_SECRET || APP_PASSWORD;
+  cleanEnv(process.env.IDENTITY_SESSION_SECRET) || APP_PASSWORD;
 
 // Session cookie issued at login; 12 h TTL.
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -48,16 +57,6 @@ export const RATE_LIMITS = {
   tpm: Number(process.env.RATE_LIMIT_TPM || 250000),
   tpd: Number(process.env.RATE_LIMIT_TPD || 2000000),
 };
-
-// Per-model daily/minute request defaults: [rpm, rpd]
-export const MODEL_RATE_DEFAULTS = [
-  [/flash|hydrogen/, [30, 500]],
-  [/lite/, [60, 1000]],
-  [/neon|pro/, [15, 150]],
-  [/carbon/, [10, 100]],
-  [/deep-research/, [5, 50]],
-  [/thinking/, [15, 200]],
-];
 
 // ---------------------------------------------------------------------------
 // gemini-web2api-go backend binary (pinned from magpie-gemini-web
@@ -98,7 +97,9 @@ export const BACKEND_START_TIMEOUT_MS = 20_000;
 
 // Default generate behaviour.
 export const DEFAULT_TEMPORARY =
-  (process.env.GEMINI_TEMPORARY || 'true').toLowerCase() !== 'false';
+  !['0', 'false', 'no', 'off'].includes(
+    (process.env.GEMINI_TEMPORARY || 'true').trim().toLowerCase(),
+  );
 export const IDENTITY_OCR_MODEL =
   process.env.IDENTITY_OCR_MODEL || 'gemini-3.5-flash-lite';
 

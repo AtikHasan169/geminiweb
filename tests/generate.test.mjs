@@ -136,19 +136,39 @@ test('parseGenerateInput: multipart shape', async () => {
 });
 
 test('parseGenerateInput: raw binary image + meta headers', async () => {
-  const req = { _generateMeta: { prompt: 'read this', model: 'gemini-3.0-flash' } };
-  const parsed = await generate.parseGenerateInput(req, 'image/png', PNG_BUF);
+  const parsed = await generate.parseGenerateInput(
+    {}, 'image/png', PNG_BUF,
+    { query: { prompt: 'read this', model: 'gemini-3.0-flash' }, headers: {} },
+  );
   assert.equal(parsed.prompt, 'read this');
   assert.equal(parsed.model, 'gemini-3.0-flash');
   assert.equal(parsed.images.length, 1);
   assert.equal(parsed.images[0].base64, PNG_1X1_B64);
 });
 
-test('parseGenerateInput rejects empty prompt input and bad content types', async () => {
+test('parseGenerateInput: form fallback + exact validation errors', async () => {
   await assert.rejects(
     () => generate.parseGenerateInput({}, 'text/plain', Buffer.from('x')),
-    /Unsupported Content-Type/,
+    /Field 'prompt' cannot be empty\./,
   );
+  await assert.rejects(
+    () => generate.parseGenerateInput({}, 'application/json', Buffer.from('{bad')),
+    /Invalid JSON request body\./,
+  );
+  await assert.rejects(
+    () => generate.parseGenerateInput({}, 'application/json', Buffer.from('[1]')),
+    /JSON request body must be an object\./,
+  );
+  await assert.rejects(
+    () => generate.parseGenerateInput({}, 'application/json', Buffer.from('{}')),
+    /Field 'prompt' cannot be empty\./,
+  );
+  const form = await generate.parseGenerateInput(
+    {}, 'application/x-www-form-urlencoded',
+    Buffer.from('prompt=hello+form&model=gemini-4-neon'),
+  );
+  assert.equal(form.prompt, 'hello form');
+  assert.equal(form.model, 'gemini-4-neon');
 });
 
 test('handleGenerate: text-only round trip through the mock binary', async () => {
@@ -156,7 +176,7 @@ test('handleGenerate: text-only round trip through the mock binary', async () =>
   const parsed = await generate.parseGenerateInput(
     {}, 'application/json', Buffer.from(JSON.stringify({ prompt: 'say hi' })),
   );
-  const result = await generate.handleGenerate(parsed, {});
+  const { payload: result, headers } = await generate.handleGenerate(parsed, {});
   assert.equal(result.success, true);
   assert.equal(result.mode, 'standard');
   assert.equal(result.model, 'gemini-3.6-flash');
@@ -164,6 +184,8 @@ test('handleGenerate: text-only round trip through the mock binary', async () =>
   assert.equal(result.images_processed, 0);
   assert.equal(result.thinking_mode, 'off');
   assert.equal(result.thinking_enabled, false);
+  assert.equal(result.payload_bytes, 0);
+  assert.equal(headers['X-RateLimit-Model'], 'gemini-3.6-flash');
   assert.equal(typeof result.duration_ms, 'number');
 });
 
@@ -178,7 +200,7 @@ test('handleGenerate: PHOTO is forwarded to the binary as a data URI', async () 
       images: [PNG_1X1_B64],
     })),
   );
-  const result = await generate.handleGenerate(parsed, {});
+  const { payload: result, headers } = await generate.handleGenerate(parsed, {});
   assert.equal(result.images_processed, 1);
   // The mock binary must have received the image, intact, as a data URI.
   assert.ok(lastChatBody, 'binary never received the request');
@@ -198,8 +220,9 @@ test('handleGenerate: fast mode defaults to gemini-auto, thinking off', async ()
   usage.reset();
   const parsed = await generate.parseGenerateInput(
     {}, 'application/json', Buffer.from(JSON.stringify({ prompt: 'fast one' })),
+    {}, true,
   );
-  const result = await generate.handleGenerate(parsed, { fast: true });
+  const { payload: result } = await generate.handleGenerate(parsed, { fast: true });
   assert.equal(result.mode, 'fast_binary');
   assert.equal(result.model, 'gemini-auto');
   assert.equal(result.thinking_mode, 'off');
@@ -213,8 +236,8 @@ test('handleGenerate: json_mode repairs invalid JSON with one follow-up turn', a
     {}, 'application/json',
     Buffer.from(JSON.stringify({ prompt: 'give json', json_mode: true })),
   );
-  const result = await generate.handleGenerate(parsed, {});
-  assert.equal(result.text, '{"a":1}');
+  const { payload: result, headers } = await generate.handleGenerate(parsed, {});
+  assert.equal(result.text, '{"a": 1}');
   assert.equal(chatCalls >= 2, true);
 });
 
@@ -245,9 +268,8 @@ test('handleGenerateStream: relays the binary SSE chunks', async () => {
   assert.ok(text.includes('[DONE]'));
 });
 
-test('OpenAI translation: messages + image_url pass through, response mapped', () => {
-  const { out, model } = generate.openAIRequestToBinary({
-    model: 'gemini-3.0-flash',
+test('OpenAI extraction: flattening + image_url staging', async () => {
+  const single = await generate.extractOpenAIPrompt({
     messages: [{
       role: 'user',
       content: [
@@ -255,23 +277,22 @@ test('OpenAI translation: messages + image_url pass through, response mapped', (
         { type: 'image_url', image_url: { url: `data:image/png;base64,${PNG_1X1_B64}` } },
       ],
     }],
-    stream: false,
   });
-  assert.equal(model.id, 'gemini-3.0-flash');
-  assert.equal(out.model, 'gemini-4-hydrogen'); // binary-bound id: alias translated
-  assert.equal(out.messages[0].content[1].type, 'image_url');
-  const resp = generate.openAIResponseFromBinary(openAiReply('done', 'thinking…'), model);
-  assert.equal(resp.object, 'chat.completion');
-  assert.equal(resp.choices[0].message.content, 'done');
-  assert.equal(resp.choices[0].message.reasoning_content, 'thinking…');
-  assert.equal(resp.model, 'gemini-3.0-flash');
+  assert.equal(single.prompt, 'look');
+  assert.equal(single.images.length, 1);
+  assert.equal(single.images[0].mime, 'image/png');
+  const multi = await generate.extractOpenAIPrompt({
+    messages: [
+      { role: 'system', content: 'be brief' },
+      { role: 'user', content: 'hi' },
+    ],
+  });
+  assert.equal(multi.prompt, 'SYSTEM: be brief\n\nUSER: hi');
 });
 
-test('Claude translation: round trip with thinking + image', () => {
-  const { model, messages } = generate.claudeRequestToBinary({
-    model: 'gemini-4-neon',
+test('Claude extraction: system, image, tool_result, thinking mode', async () => {
+  const { prompt, images } = await generate.extractClaudePrompt({
     system: 'Be brief.',
-    thinking: { type: 'enabled', budget_tokens: 20000 },
     messages: [{
       role: 'user',
       content: [
@@ -280,25 +301,23 @@ test('Claude translation: round trip with thinking + image', () => {
       ],
     }],
   });
-  assert.equal(model.id, 'gemini-4-neon');
-  assert.equal(messages[0].role, 'system');
-  assert.equal(messages[1].content[0].type, 'image_url');
-  assert.ok(messages[1].content[0].image_url.url.startsWith('data:image/png;base64,'));
-  const resp = generate.claudeResponseFromBinary(openAiReply('a cat', 'saw whiskers'), model);
-  assert.equal(resp.type, 'message');
-  assert.equal(resp.content[0].type, 'thinking');
-  assert.equal(resp.content[1].type, 'text');
-  assert.equal(resp.content[1].text, 'a cat');
-  const sse = generate.claudeSseEvents(
-    { choices: [{ message: { content: 'hi', reasoning_content: 'r' } }] }, model,
+  assert.equal(prompt, 'SYSTEM: Be brief.\n\nUSER: describe');
+  assert.equal(images.length, 1);
+  assert.equal(
+    generate.resolveClaudeThinkingMode(
+      { thinking: { type: 'enabled', budget_tokens: 20000 } }, 'gemini-4-neon',
+    ),
+    'high',
   );
-  assert.ok(sse.includes('event: message_start'));
-  assert.ok(sse.includes('event: content_block_delta'));
-  assert.ok(sse.includes('event: message_stop'));
+  assert.equal(
+    generate.resolveClaudeThinkingMode({ thinking: { type: 'disabled' } }, 'gemini-4-neon'),
+    'off',
+  );
+  assert.equal(generate.resolveClaudeThinkingMode({}, 'gemini-2.5-flash'), 'auto');
 });
 
-test('Gemini translation: generateContent round trip', () => {
-  const { model, messages, jsonMode } = generate.geminiRequestToBinary({
+test('Gemini extraction: systemInstruction, inlineData, thinking config', async () => {
+  const { prompt, images } = await generate.extractGeminiPrompt({
     systemInstruction: { parts: [{ text: 'sys' }] },
     contents: [{
       role: 'user',
@@ -307,24 +326,18 @@ test('Gemini translation: generateContent round trip', () => {
         { inlineData: { mimeType: 'image/png', data: PNG_1X1_B64 } },
       ],
     }],
-    generationConfig: { responseMimeType: 'application/json' },
-  }, 'gemini-3.6-flash');
-  assert.equal(model.id, 'gemini-3.6-flash');
-  assert.equal(jsonMode, true);
-  assert.equal(messages[0].role, 'system');
-  assert.equal(messages[1].content[1].type, 'image_url');
-  const resp = generate.geminiResponseFromBinary(openAiReply('{"k":1}', 'th'), model);
-  assert.equal(resp.candidates[0].content.parts[1].text, '{"k":1}');
-  assert.equal(resp.candidates[0].content.parts[0].thought, true);
-  assert.equal(resp.modelVersion, 'gemini-3.6-flash');
-  assert.equal(typeof resp.usageMetadata.totalTokenCount, 'number');
-});
-
-test('claudeBudgetToMode mapping', () => {
-  const { claudeBudgetToMode } = generate;
-  assert.equal(claudeBudgetToMode(0), 'off');
-  assert.equal(claudeBudgetToMode(512), 'minimal');
-  assert.equal(claudeBudgetToMode(4096), 'low');
-  assert.equal(claudeBudgetToMode(16384), 'medium');
-  assert.equal(claudeBudgetToMode(99999), 'high');
+  });
+  assert.equal(prompt, 'SYSTEM: sys\n\nUSER: read');
+  assert.equal(images.length, 1);
+  assert.equal(
+    generate.resolveGeminiThinkingMode(
+      { thinkingConfig: { thinkingBudget: 4096 } }, 'gemini-3.6-flash',
+    ),
+    'low',
+  );
+  assert.equal(
+    generate.resolveGeminiThinkingMode({ thinkingConfig: {} }, 'gemini-3.6-flash'),
+    'high',
+  );
+  assert.equal(generate.resolveGeminiThinkingMode({}, 'gemini-3.6-flash'), 'auto');
 });

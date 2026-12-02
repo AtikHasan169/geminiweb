@@ -24,8 +24,10 @@ test('detectMime by magic bytes', () => {
   assert.equal(detectMime(PNG_1X1), 'image/png');
   assert.equal(detectMime(JPEG_MIN), 'image/jpeg');
   assert.equal(detectMime(WEBP_MIN), 'image/webp');
-  assert.equal(detectMime(Buffer.from('hello')), null);
-  assert.equal(detectMime(Buffer.alloc(0)), null);
+  // Unknown bytes fall back to the declared type (geminiwebapi rule).
+  assert.equal(detectMime(Buffer.from('hello')), 'image/jpeg');
+  assert.equal(detectMime(Buffer.from('hello'), 'image/gif'), 'image/jpeg');
+  assert.equal(detectMime(Buffer.from('hello'), 'image/png'), 'image/png');
 });
 
 test('normalizeImage: raw base64, data URI, object forms', async () => {
@@ -49,11 +51,16 @@ test('normalizeImage: raw base64, data URI, object forms', async () => {
 });
 
 test('normalizeImage rejects non-images and bad input', async () => {
-  await assert.rejects(() => normalizeImage('aGVsbG8='), /Unsupported image type/);
-  await assert.rejects(() => normalizeImage(''), /Empty image/);
-  await assert.rejects(() => normalizeImage({}), /no data/);
-  await assert.rejects(() => normalizeImage(42), /Unsupported image value/);
-  await assert.rejects(() => normalizeImage('data:image/png;base64,!!!not-base64!!!'), /Unsupported image type|Empty image/);
+  // Bare base64 of non-image bytes: mime falls back to jpeg (geminiwebapi).
+  const hello = await normalizeImage('aGVsbG8=');
+  assert.equal(hello.mime, 'image/jpeg');
+  await assert.rejects(() => normalizeImage(''), /Empty base64 image payload at index 1/);
+  await assert.rejects(() => normalizeImage({}), /Invalid image entry at index 1/);
+  await assert.rejects(() => normalizeImage(42), /Invalid image entry at index 1/);
+  await assert.rejects(
+    () => normalizeImage('data:image/png;base64,!!!not-base64!!!'),
+    /Invalid base64 image string at index 1/,
+  );
 });
 
 test('normalizeImages enforces the total limit', async () => {
@@ -92,8 +99,9 @@ test('parseMultipart: repeated fields become arrays', () => {
 });
 
 test('extractValidJson finds balanced JSON inside prose', () => {
-  assert.deepEqual(extractValidJson('here is {"a": 1, "b": [2, 3]} done'), { a: 1, b: [2, 3] });
-  assert.deepEqual(extractValidJson('[{"x":1}]'), [{ x: 1 }]);
+  assert.equal(extractValidJson('here is {"a": 1, "b": [2, 3]} done'), '{"a": 1, "b": [2, 3]}');
+  assert.equal(extractValidJson('[{"x":1}]'), '[{"x":1}]');
+  assert.equal(extractValidJson('```json\n{"a":1}\n```'), '{"a":1}');
   assert.equal(extractValidJson('no json here'), null);
   assert.equal(extractValidJson('{"unclosed": true'), null);
   assert.equal(isValidJson('{"a":1}'), true);

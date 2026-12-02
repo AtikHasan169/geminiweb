@@ -8,13 +8,13 @@ interface DeployGuideViewProps {
 const RAILWAY_ENV_TEMPLATE = `# Required: protects Admin UI and acts as the API key for all protocols
 APP_PASSWORD=<redacted>
 
-# Required for the e-Passport NID checker config/token state (MongoDB)
+# Required for cookie + usage + e-Passport storage (MongoDB, cold-start loaded)
 MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
 
-# Optional: encrypts e-Passport config/token state at rest
+# Optional: encrypts cookie + e-Passport config/token state at rest
 EPASSPORT_STATE_SECRET=<long-random-string>
 
-# Runtime data (backend binary, cookie store, usage counters)
+# Runtime data for the backend binary (file fallback store when MongoDB is absent)
 GEMINIWEB_DATA_DIR=/data`;
 
 const RAILWAY_CLI_COMMANDS = `# Install Railway CLI (if not installed)
@@ -92,13 +92,15 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
                 <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
                   <HardDrive className="h-3 w-3 text-emerald-600" /> Volume:
                 </span>{' '}
-                attach a Railway Volume at <code className="font-mono">/data</code> so the cookie
-                store and usage counters survive redeploys.
+                optional when MongoDB is configured — cookie, usage, and e-Passport state
+                live in MongoDB. A volume at <code className="font-mono">/data</code> only
+                holds backend runtime files and the file fallback.
               </p>
               <p>
                 <strong className="text-slate-900 dark:text-slate-100">MongoDB:</strong> set{' '}
-                <code className="font-mono">MONGODB_URI</code> for the e-Passport NID checker;
-                everything else is configured from Admin.
+                <code className="font-mono">MONGODB_URI</code> (or Railway{' '}
+                <code className="font-mono">MONGO_URL</code>) for cookie, usage, and
+                e-Passport storage; everything else is configured from Admin.
               </p>
             </div>
           </div>

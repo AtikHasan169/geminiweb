@@ -160,11 +160,11 @@ const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
   admin: {
     title: 'Cookie Admin, e-Passport & Usage Limits',
     subtitle:
-      'Server cookie store, e-Passport NID config in MongoDB, and configurable gateway & per-model rate limits',
+      'Cookie store, e-Passport NID config, and usage limits — all in MongoDB when configured',
   },
   deploy: {
     title: 'Railway Deployment',
-    subtitle: 'Deploy this Node gateway + React studio on Railway with a /data volume and MongoDB for e-Passport',
+    subtitle: 'Deploy this Node gateway + React studio on Railway with MongoDB for cookie, usage, and e-Passport storage',
   },
 };
 
@@ -845,8 +845,9 @@ for block in msg.content:
                         Google Session Cookies
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Live-validated against Gemini and saved in the server cookie store
-                        on the /data volume.
+                        Live-validated against Gemini and saved in MongoDB (cold-start loaded,
+                        written back in the background); server file fallback only when
+                        MongoDB is not configured.
                       </p>
                     </div>
                   </div>
@@ -938,9 +939,10 @@ for block in msg.content:
                       </span>
                     </div>
                     <p className="mt-1">
-                      Cookies live in temporary storage and reset on redeploy. Attach a Railway
-                      Volume at <code className="font-mono">/data</code> so cookies and usage
-                      quotas persist permanently.
+                      MongoDB is not connected, so cookies live in temporary storage and reset
+                      on redeploy. Set <code className="font-mono">MONGODB_URI</code> (or Railway{' '}
+                      <code className="font-mono">MONGO_URL</code>) so cookies and usage quotas
+                      persist in MongoDB.
                     </p>
                   </div>
                 )}
@@ -1118,7 +1120,7 @@ for block in msg.content:
                         Gateway Rate Limits &amp; Per-Model Usage Quotas
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Persisted in the server store with{' '}
+                        Persisted in MongoDB when configured (file fallback otherwise) with{' '}
                         <code className="font-mono">X-RateLimit-*</code> headers and HTTP{' '}
                         <code className="font-mono">429</code> enforcement.
                       </p>

@@ -1,128 +1,184 @@
-// Image input handling for geminiweb.
-// Accepts the same shapes geminiwebapi accepts: raw base64 string, data URI,
-// http(s) URL (fetched, 20 s timeout), or an object {data|base64|url|
-// image_url, mime_type|mimeType|media_type}. Only JPEG/PNG/WEBP (magic-byte
-// detected). Enforces the 20 MB per-file / 20 MB total limits.
-import { ACCEPTED_IMAGE_MIMES, MAX_SINGLE_FILE_BYTES, MAX_TOTAL_BYTES } from './config.mjs';
+// Image input handling for geminiweb — mirrors geminiwebapi's staging
+// helpers (_decode_base64_bytes / _stage_image_url / _stage_base64_image /
+// _stage_flexible_image_item) including error messages and index numbering.
+// Only JPEG/PNG/WEBP; 20 MB per file.
+import { ACCEPTED_IMAGE_MIMES, MAX_SINGLE_FILE_BYTES } from './config.mjs';
 
-export function detectMime(buf) {
-  if (!buf || buf.length < 4) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
-  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
-  return null;
+export const MAX_LIMIT_LABEL = '20 MB';
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+// Magic-byte detection with declared-type fallback (geminiwebapi
+// _detect_mime_from_bytes): unknown bytes fall back to the declared mime
+// when it is an accepted type, else image/jpeg.
+export function detectMime(buf, fallback = 'image/jpeg') {
+  if (buf && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf && buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf && buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  let norm = String(fallback || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  if (norm === 'image/jpg') norm = 'image/jpeg';
+  return ACCEPTED_IMAGE_MIMES.has(norm) ? norm : 'image/jpeg';
 }
 
 export function dataUriFor(mime, base64) {
   return `data:${mime};base64,${base64}`;
 }
 
-// Normalize one image input to { mime, base64, bytes }.
-export async function normalizeImage(item) {
-  let buf = null;
-  let declaredMime = null;
+export function decodeBase64Bytes(b64Str, index) {
+  const cleaned = String(b64Str || '').replace(/\s+/g, '');
+  if (!cleaned) throw httpError(400, `Empty base64 image payload at index ${index}.`);
+  // Python base64.b64decode is strict about alphabet/padding placement;
+  // Buffer.from is lenient, so validate first.
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw httpError(400, `Invalid base64 image string at index ${index}.`);
+  }
+  let padded = cleaned;
+  const pad = padded.length % 4;
+  if (pad) padded += '='.repeat(4 - pad);
+  let raw;
+  try {
+    raw = Buffer.from(padded, 'base64');
+    // Round-trip check catches invalid padding bits Python rejects.
+    if (raw.toString('base64').replace(/=+$/, '') !== cleaned.replace(/=+$/, '')) {
+      throw new Error('invalid');
+    }
+  } catch {
+    throw httpError(400, `Invalid base64 image string at index ${index}.`);
+  }
+  if (!raw.length) throw httpError(400, `Empty base64 image payload at index ${index}.`);
+  if (raw.length > MAX_SINGLE_FILE_BYTES) {
+    throw httpError(413, `Image #${index} exceeds ${MAX_LIMIT_LABEL} limit.`);
+  }
+  return raw;
+}
 
-  if (typeof item === 'string') {
-    const s = item.trim();
-    if (s.startsWith('data:')) {
-      const m = s.match(/^data:([^;,]+)?(;base64)?,(.*)$/s);
-      if (!m) throw Object.assign(new Error('Invalid data URI image.'), { status: 400 });
-      declaredMime = m[1] || null;
-      buf = Buffer.from(m[3], 'base64');
-    } else if (/^https?:\/\//i.test(s)) {
-      const res = await fetch(s, { signal: AbortSignal.timeout(20_000) });
-      if (!res.ok) throw Object.assign(new Error(`Could not fetch image URL: HTTP ${res.status}`), { status: 400 });
-      buf = Buffer.from(await res.arrayBuffer());
-    } else {
-      buf = Buffer.from(s, 'base64');
-    }
-  } else if (Buffer.isBuffer(item)) {
-    buf = item;
-  } else if (item && typeof item === 'object') {
-    declaredMime = item.mime_type || item.mimeType || item.media_type || null;
-    const raw = item.data ?? item.base64 ?? item.url ?? item.image_url ?? null;
-    if (raw === null || raw === undefined) {
-      throw Object.assign(new Error('Image object has no data, base64 or url.'), { status: 400 });
-    }
-    if (typeof raw === 'string' && /^https?:\/\//i.test(raw.trim())) {
-      const res = await fetch(raw.trim(), { signal: AbortSignal.timeout(20_000) });
-      if (!res.ok) throw Object.assign(new Error(`Could not fetch image URL: HTTP ${res.status}`), { status: 400 });
-      buf = Buffer.from(await res.arrayBuffer());
-    } else if (typeof raw === 'string' && raw.trim().startsWith('data:')) {
-      const nested = await normalizeImage(raw.trim());
-      return nested;
-    } else if (typeof raw === 'string') {
-      buf = Buffer.from(raw, 'base64');
-    } else if (Buffer.isBuffer(raw)) {
-      buf = raw;
-    } else {
-      throw Object.assign(new Error('Unsupported image value.'), { status: 400 });
-    }
-    if (typeof raw === 'object' && raw !== null && typeof raw.url === 'string') {
-      // { image_url: { url } } shape (OpenAI style)
-      const nested = await normalizeImage(raw.url);
-      return nested;
-    }
-  } else {
-    throw Object.assign(new Error('Unsupported image value.'), { status: 400 });
-  }
-
-  if (!buf || buf.length === 0) throw Object.assign(new Error('Empty image.'), { status: 400 });
-  if (buf.length > MAX_SINGLE_FILE_BYTES) {
-    throw Object.assign(new Error(`Image exceeds the ${MAX_SINGLE_FILE_BYTES} byte limit.`), { status: 413 });
-  }
-  const mime = detectMime(buf);
-  if (!mime) throw Object.assign(new Error('Unsupported image type (only JPEG, PNG and WEBP).'), { status: 400 });
-  if (declaredMime && declaredMime !== mime) {
-    // Trust the magic bytes over the declared type.
-  }
+function toImage(buf, mime) {
   return { mime, base64: buf.toString('base64'), bytes: buf.length };
+}
+
+const DATA_URL_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/;
+
+// geminiwebapi _stage_image_url: data URI, http(s) URL, or bare base64.
+export async function stageImageUrl(urlStr, index) {
+  const trimmed = String(urlStr || '').trim();
+  const m = DATA_URL_RE.exec(trimmed);
+  if (m) {
+    const raw = decodeBase64Bytes(m[2], index);
+    const mime = detectMime(raw, m[1]);
+    if (!ACCEPTED_IMAGE_MIMES.has(mime)) {
+      throw httpError(400, `Unsupported image type (${mime}). Allowed: JPEG, PNG, WEBP.`);
+    }
+    return toImage(raw, mime);
+  }
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    const res = await fetch(trimmed, {
+      headers: { 'User-Agent': 'gemini-gateway/2.0' },
+      signal: AbortSignal.timeout(20_000),
+    });
+    let ctype = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (ctype === 'image/jpg') ctype = 'image/jpeg';
+    if (!ACCEPTED_IMAGE_MIMES.has(ctype)) {
+      throw httpError(400, `Unsupported remote image type (${ctype}).`);
+    }
+    const raw = Buffer.from(await res.arrayBuffer());
+    if (raw.length > MAX_SINGLE_FILE_BYTES) {
+      throw httpError(413, `Remote image #${index} exceeds ${MAX_LIMIT_LABEL} limit.`);
+    }
+    return toImage(raw, ctype);
+  }
+  const raw = decodeBase64Bytes(trimmed, index);
+  return toImage(raw, detectMime(raw, 'image/jpeg'));
+}
+
+// geminiwebapi _stage_base64_image.
+export async function stageBase64Image(b64Data, rawMime, index) {
+  const trimmed = String(b64Data || '').trim();
+  const m = DATA_URL_RE.exec(trimmed);
+  let raw;
+  let mime;
+  if (m) {
+    raw = decodeBase64Bytes(m[2], index);
+    mime = detectMime(raw, m[1]);
+  } else {
+    raw = decodeBase64Bytes(trimmed, index);
+    mime = detectMime(raw, rawMime || 'image/jpeg');
+  }
+  if (!ACCEPTED_IMAGE_MIMES.has(mime)) {
+    throw httpError(400, `Unsupported image type (${mime}). Allowed: JPEG, PNG, WEBP.`);
+  }
+  return toImage(raw, mime);
+}
+
+// geminiwebapi _stage_flexible_image_item.
+export async function stageFlexibleImage(item, index) {
+  if (typeof item === 'string') return stageImageUrl(item, index);
+  if (item && typeof item === 'object' && !Buffer.isBuffer(item)) {
+    const rawMime = String(item.mime_type || item.mimeType || item.media_type || 'image/jpeg');
+    let dataVal = item.data || item.base64 || item.url || item.image_url;
+    if (dataVal && typeof dataVal === 'object') dataVal = dataVal.url || dataVal.data;
+    if (typeof dataVal === 'string' && dataVal.trim()) {
+      const s = dataVal.trim();
+      if (s.startsWith('data:') || s.startsWith('http://') || s.startsWith('https://')) {
+        return stageImageUrl(s, index);
+      }
+      return stageBase64Image(s, rawMime, index);
+    }
+  }
+  if (Buffer.isBuffer(item)) {
+    if (item.length > MAX_SINGLE_FILE_BYTES) {
+      throw httpError(413, `Image #${index} exceeds ${MAX_LIMIT_LABEL} limit.`);
+    }
+    return toImage(item, detectMime(item, 'image/jpeg'));
+  }
+  throw httpError(400,
+    `Invalid image entry at index ${index}. Expected base64 string, data: URI, or {data, mime_type}.`);
+}
+
+// Back-compat wrappers (older callers/tests).
+export async function normalizeImage(item, index = 1) {
+  return stageFlexibleImage(item, index);
 }
 
 export async function normalizeImages(items) {
   const list = Array.isArray(items) ? items : [items];
   const out = [];
-  let total = 0;
-  for (const item of list) {
-    const img = await normalizeImage(item);
-    total += img.bytes;
-    if (total > MAX_TOTAL_BYTES) {
-      throw Object.assign(new Error(`Images exceed the ${MAX_TOTAL_BYTES} byte total limit.`), { status: 413 });
-    }
-    out.push(img);
+  for (let i = 0; i < list.length; i++) {
+    out.push(await stageFlexibleImage(list[i], i + 1));
   }
   return out;
 }
 
 // ---------------------------------------------------------------------------
 // Minimal multipart/form-data parser (no dependencies).
-// Returns { fields: {name: string|string[]}, files: [{name, filename, mime, buffer}] }.
+// Returns { fields: {name: string|string[]}, files: [{name, filename, mime, buffer}] }
+// in document order via `entries` too (geminiwebapi iterates form.getlist
+// per field name, so order across names is files, images, images_base64,
+// files_base64 — the caller reproduces that).
 // ---------------------------------------------------------------------------
 export function parseMultipart(bodyBuffer, contentType) {
   const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType || '');
-  if (!m) throw Object.assign(new Error('multipart/form-data without a boundary.'), { status: 400 });
+  if (!m) throw httpError(400, 'multipart/form-data without a boundary.');
   const boundary = Buffer.from(`--${(m[1] || m[2]).trim()}`);
   const fields = {};
   const files = [];
   let start = 0;
   const addField = (name, value) => {
-    if (name in fields) {
-      fields[name] = [].concat(fields[name], value);
-    } else {
-      fields[name] = value;
-    }
+    if (name in fields) fields[name] = [].concat(fields[name], value);
+    else fields[name] = value;
   };
   while (true) {
     const bIdx = bodyBuffer.indexOf(boundary, start);
     if (bIdx === -1) break;
     let pos = bIdx + boundary.length;
-    if (bodyBuffer[pos] === 0x2d && bodyBuffer[pos + 1] === 0x2d) break; // -- end
+    if (bodyBuffer[pos] === 0x2d && bodyBuffer[pos + 1] === 0x2d) break;
     if (bodyBuffer[pos] === 0x0d && bodyBuffer[pos + 1] === 0x0a) pos += 2;
     const headerEnd = bodyBuffer.indexOf('\r\n\r\n', pos);
     if (headerEnd === -1) break;
     const headerText = bodyBuffer.toString('utf8', pos, headerEnd);
     const dataStart = headerEnd + 4;
-    let next = bodyBuffer.indexOf(boundary, dataStart);
+    const next = bodyBuffer.indexOf(boundary, dataStart);
     if (next === -1) break;
     let dataEnd = next;
     if (bodyBuffer[dataEnd - 2] === 0x0d && bodyBuffer[dataEnd - 1] === 0x0a) dataEnd -= 2;
@@ -136,7 +192,7 @@ export function parseMultipart(bodyBuffer, contentType) {
         files.push({
           name,
           filename,
-          mime: (typeM && typeM[1].trim()) || 'application/octet-stream',
+          mime: typeM ? typeM[1].trim() : '',
           buffer: Buffer.from(data),
         });
       } else {
@@ -148,33 +204,24 @@ export function parseMultipart(bodyBuffer, contentType) {
   return { fields, files };
 }
 
-// Find the first balanced JSON object/array in text (for json_mode repair).
+// geminiwebapi extract_valid_json: returns the JSON substring or null.
 export function extractValidJson(text) {
-  if (!text) return null;
-  const start = text.search(/[{[]/);
-  if (start === -1) return null;
-  const open = text[start];
-  const close = open === '{' ? '}' : ']';
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === '\\') esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === open) depth++;
-    else if (ch === close) {
-      depth--;
-      if (depth === 0) {
-        const candidate = text.slice(start, i + 1);
-        try { return JSON.parse(candidate); } catch { return null; }
-      }
-    }
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+  const candidates = [trimmed];
+  const fence = /^```[a-zA-Z0-9_+-]*\s*\n([\s\S]*?)\n?```$/i.exec(trimmed);
+  const unfenced = fence ? fence[1].trim() : trimmed;
+  if (unfenced !== trimmed) candidates.push(unfenced);
+  for (const [opener, closer] of [['{', '}'], ['[', ']']]) {
+    const start = unfenced.indexOf(opener);
+    const end = unfenced.lastIndexOf(closer);
+    if (start !== -1 && end > start) candidates.push(unfenced.slice(start, end + 1));
+  }
+  for (const candidate of candidates) {
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch { /* next */ }
   }
   return null;
 }

@@ -3,188 +3,363 @@
 // through the gemini-web2api-go binary's OpenAI-compatible /v1 API — the
 // Gemini Web protocol itself is never reimplemented here.
 //
-// Gateway response shape mirrors geminiwebapi:
-// {success, mode, model, thinking_mode, thinking_enabled, temporary,
-//  thoughts, images_processed, payload_bytes, duration_ms, text}
-// Unlike geminiwebapi, "stream": true on /api/generate IS honoured here:
-// the binary's SSE chunks are relayed as OpenAI-style `data:` events.
+// Request parsing, prompt flattening, thinking resolution, usage counting
+// and response shapes mirror geminiwebapi's api/index.py exactly. The one
+// deliberate superset: "stream": true on /api/generate is honoured here
+// (the binary's SSE chunks are relayed); geminiwebapi ignores it there.
 import { randomUUID } from 'node:crypto';
 import { backendRequest } from './binary.mjs';
-import { BACKEND_REQUEST_TIMEOUT_MS } from './config.mjs';
-import { binaryModelFor, resolveThinking, selectModel } from './models.mjs';
+import {
+  BACKEND_REQUEST_TIMEOUT_MS,
+  DEFAULT_TEMPORARY,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_TOTAL_BYTES,
+} from './config.mjs';
+import { binaryModelFor, normalizeThinkingMode, selectTargetModel } from './models.mjs';
 import { estimateTokens, usage } from './usage.mjs';
-import { dataUriFor, extractValidJson, isValidJson, normalizeImages, parseMultipart } from './images.mjs';
-import { DEFAULT_TEMPORARY, MAX_TOTAL_BYTES } from './config.mjs';
+import {
+  dataUriFor,
+  detectMime,
+  extractValidJson,
+  parseMultipart,
+  stageBase64Image,
+  stageFlexibleImage,
+  stageImageUrl,
+} from './images.mjs';
 import { sseHeaders } from './http.mjs';
 
-const IMAGE_FIELD_NAMES = new Set(['files', 'images', 'images_base64', 'files_base64']);
-
-function truthy(v) {
-  if (v === true) return true;
-  if (typeof v === 'string') return ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
-  return false;
+export function asBool(val) {
+  if (typeof val === 'boolean') return val;
+  return ['1', 'true', 'yes'].includes(String(val ?? '').trim().toLowerCase());
 }
 
-function readBodyText(body) {
-  if (typeof body === 'string') return body;
-  if (Buffer.isBuffer(body)) return body.toString('utf8');
-  return '';
+function httpError(status, message, extra = {}) {
+  return Object.assign(new Error(message), { status, ...extra });
+}
+
+export function rateLimitError(limited) {
+  return httpError(429, limited.message, {
+    code: 'RATE_LIMIT_EXCEEDED',
+    scope: limited.scope,
+    retryAfter: limited.retryAfter,
+    headers: limited.headers,
+  });
+}
+
+function checkReserveOrThrow(modelId, promptTokens) {
+  const limited = usage.checkAndReserve(modelId, promptTokens);
+  if (limited) throw rateLimitError(limited);
 }
 
 // ---------------------------------------------------------------------------
-// Input parsing: JSON / multipart / raw-binary image on one endpoint.
-// Returns { prompt, model, thinkingMode, thinking, jsonMode, jsonSchema,
-//           temporary, images: [{mime, base64, bytes}], payloadBytes, stream }
+// Gateway generate input parsing (geminiwebapi _handle_generate_request).
+// `meta` carries query params + headers for the raw/form fallbacks.
+// Returns { prompt, model, thinkingMode, useThinking, jsonMode, jsonSchema,
+//           temporary (bool|null), images, payloadBytes, stream }
 // ---------------------------------------------------------------------------
-export async function parseGenerateInput(req, contentType, rawBody) {
+export async function parseGenerateInput(req, contentType, rawBody, meta = {}, fast = false) {
+  const ct = String(contentType || '').toLowerCase();
+  const defaultModel = fast ? 'gemini-auto' : 'gemini-3.6-flash';
+  const query = meta.query || {};
+  const headers = meta.headers || req?.headers || {};
   const out = {
     prompt: '',
-    model: undefined,
-    thinkingMode: undefined,
-    thinking: undefined,
+    model: defaultModel,
+    thinkingMode: 'auto',
+    useThinking: false,
     jsonMode: false,
-    jsonSchema: undefined,
-    temporary: undefined,
+    jsonSchema: null,
+    temporary: null,
     images: [],
-    payloadBytes: rawBody ? rawBody.length : 0,
+    payloadBytes: 0,
     stream: false,
   };
-  const ct = (contentType || '').toLowerCase();
+
+  if (ct.startsWith('image/') || ct.includes('application/octet-stream')) {
+    if (!rawBody || rawBody.length === 0) {
+      throw httpError(400, 'Raw binary image request body is empty.');
+    }
+    if (rawBody.length > MAX_SINGLE_FILE_BYTES) {
+      throw httpError(413, 'Image payload exceeds 20 MB limit.');
+    }
+    const mime = detectMime(rawBody, ct);
+    // detectMime falls back to an accepted type; an unsupported declared
+    // type with unknown bytes is what geminiwebapi rejects.
+    const declared = ct.split(';')[0].trim();
+    const knownBytes = detectMime(rawBody, 'image/gif') !== 'image/jpeg' ||
+      (rawBody[0] === 0xff && rawBody[1] === 0xd8);
+    if (!knownBytes && !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(declared)) {
+      throw httpError(400, `Unsupported image type (${mime}). Allowed: JPEG, PNG, WEBP.`);
+    }
+    out.images = [{ mime, base64: rawBody.toString('base64'), bytes: rawBody.length }];
+    out.payloadBytes = rawBody.length;
+    out.prompt = String(query.prompt || headers['x-prompt'] ||
+      'Extract all visible text and structured fields into clean JSON.').trim();
+    out.model = String(query.model || headers['x-model'] || defaultModel).trim() || defaultModel;
+    const rawThinkingMode = query.thinking_mode || headers['x-thinking-mode'] || null;
+    const rawThinking = query.thinking ?? headers['x-thinking'] ?? null;
+    out.useThinking = rawThinking !== null ? asBool(rawThinking) : false;
+    out.thinkingMode = normalizeThinkingMode(
+      rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
+      out.useThinking,
+    );
+    const rawJson = query.json_mode ?? headers['x-json-mode'] ?? null;
+    out.jsonMode = rawJson !== null ? asBool(rawJson) : false;
+    const rawTemporary = query.temporary ?? headers['x-temporary'] ?? null;
+    out.temporary = rawTemporary !== null ? asBool(rawTemporary) : null;
+    out.stream = asBool(query.stream ?? headers['x-stream']);
+    return out;
+  }
 
   if (ct.includes('application/json')) {
-    const body = JSON.parse(readBodyText(rawBody) || '{}');
-    out.prompt = typeof body.prompt === 'string' ? body.prompt : '';
-    out.model = body.model;
-    out.thinkingMode = body.thinking_mode ?? body.thinkingMode;
-    out.thinking = body.thinking;
-    out.jsonMode = truthy(body.json_mode ?? body.jsonMode);
-    out.jsonSchema = body.json_schema ?? body.jsonSchema;
-    out.temporary = body.temporary;
-    out.stream = truthy(body.stream);
-    const rawImages = body.images ?? body.files ?? body.images_base64 ?? [];
-    if (rawImages !== undefined && rawImages !== null && rawImages !== '') {
-      out.images = await normalizeImages(rawImages);
+    let body;
+    try {
+      body = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      throw httpError(400, 'Invalid JSON request body.');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw httpError(400, 'JSON request body must be an object.');
+    }
+    out.prompt = String(body.prompt || '').trim();
+    if (!out.prompt) throw httpError(400, "Field 'prompt' cannot be empty.");
+    out.model = String(body.model || defaultModel).trim() || defaultModel;
+    const rawThinkingMode = body.thinking_mode || body.thinkingMode || null;
+    out.useThinking = body.thinking !== undefined && body.thinking !== null
+      ? asBool(body.thinking) : false;
+    out.thinkingMode = normalizeThinkingMode(
+      rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
+      out.useThinking,
+    );
+    out.jsonMode = body.json_mode !== undefined && body.json_mode !== null
+      ? asBool(body.json_mode) : false;
+    const rawTemporary = body.temporary !== undefined && body.temporary !== null
+      ? body.temporary
+      : (query.temporary !== undefined ? query.temporary : headers['x-temporary']);
+    out.temporary = rawTemporary !== undefined && rawTemporary !== null
+      ? asBool(rawTemporary) : null;
+    out.jsonSchema = body.json_schema ?? null;
+    out.stream = asBool(body.stream);
+    const rawImages = body.images !== undefined && body.images !== null
+      ? body.images
+      : (body.files !== undefined && body.files !== null ? body.files : body.images_base64);
+    let imageItems = [];
+    if (Array.isArray(rawImages)) imageItems = rawImages;
+    else if ((typeof rawImages === 'string' || (rawImages && typeof rawImages === 'object')) && rawImages) {
+      imageItems = [rawImages];
+    }
+    for (let i = 0; i < imageItems.length; i++) {
+      const item = imageItems[i];
+      if (typeof item === 'string' && !item.trim()) continue;
+      const img = await stageFlexibleImage(item, i + 1);
+      out.payloadBytes += img.bytes;
+      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+        throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
+      }
+      out.images.push(img);
     }
     return out;
   }
 
+  // Everything else is form data (multipart or urlencoded), like FastAPI.
+  let fields = {};
+  let files = [];
   if (ct.includes('multipart/form-data')) {
-    const { fields, files } = parseMultipart(rawBody, contentType);
-    const first = (name) => {
-      const v = fields[name];
-      return Array.isArray(v) ? v[0] : v;
-    };
-    out.prompt = first('prompt') || '';
-    out.model = first('model');
-    out.thinkingMode = first('thinking_mode');
-    out.thinking = first('thinking');
-    out.jsonMode = truthy(first('json_mode'));
-    out.temporary = first('temporary');
-    out.stream = truthy(first('stream'));
-    const imgs = [];
-    for (const f of files) {
-      if (IMAGE_FIELD_NAMES.has(f.name)) imgs.push(f.buffer);
+    ({ fields, files } = parseMultipart(rawBody, contentType));
+  } else {
+    const params = new URLSearchParams(rawBody.toString('utf8'));
+    for (const [k, v] of params) {
+      if (k in fields) fields[k] = [].concat(fields[k], v);
+      else fields[k] = v;
     }
-    for (const name of ['images_base64', 'files_base64']) {
-      const v = fields[name];
-      if (v) imgs.push(...(Array.isArray(v) ? v : [v]));
-    }
-    if (imgs.length) out.images = await normalizeImages(imgs);
-    return out;
   }
+  const first = (name) => {
+    const v = fields[name];
+    return Array.isArray(v) ? v[0] : v;
+  };
+  out.prompt = String(first('prompt') || query.prompt || headers['x-prompt'] || '').trim();
+  if (!out.prompt) throw httpError(400, "Field 'prompt' cannot be empty.");
+  out.model = String(first('model') || defaultModel).trim() || defaultModel;
+  const rawThinkingMode = first('thinking_mode') || query.thinking_mode ||
+    headers['x-thinking-mode'] || null;
+  out.useThinking = first('thinking') !== undefined ? asBool(first('thinking')) : false;
+  out.thinkingMode = normalizeThinkingMode(
+    rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
+    out.useThinking,
+  );
+  out.jsonMode = first('json_mode') !== undefined ? asBool(first('json_mode')) : false;
+  const rawTemporary = first('temporary') !== undefined
+    ? first('temporary')
+    : (query.temporary !== undefined ? query.temporary : headers['x-temporary']);
+  out.temporary = rawTemporary !== undefined && rawTemporary !== null
+    ? asBool(rawTemporary) : null;
+  out.stream = asBool(first('stream') ?? query.stream ?? headers['x-stream']);
 
-  if (ct.startsWith('image/') || ct === 'application/octet-stream') {
-    // Raw binary: the body is one image. Prompt/model/etc. come from the
-    // query string or X-* headers (set by the caller in server.mjs).
-    const meta = req._generateMeta || {};
-    out.prompt = meta.prompt || 'Extract all visible text and structured fields into clean JSON.';
-    out.model = meta.model;
-    out.thinkingMode = meta.thinkingMode;
-    out.thinking = meta.thinking;
-    out.jsonMode = truthy(meta.jsonMode);
-    out.temporary = meta.temporary;
-    out.stream = truthy(meta.stream);
-    if (rawBody.length > MAX_TOTAL_BYTES) {
-      throw Object.assign(new Error('Upload exceeds the size limit.'), { status: 413 });
-    }
-    out.images = await normalizeImages([Buffer.from(rawBody)]);
-    return out;
+  const rawItems = [];
+  for (const name of ['files', 'images', 'images_base64', 'files_base64']) {
+    for (const f of files.filter((x) => x.name === name)) rawItems.push(f);
+    const v = fields[name];
+    if (v !== undefined) rawItems.push(...(Array.isArray(v) ? v : [v]));
   }
-
-  throw Object.assign(new Error('Unsupported Content-Type for /api/generate (use application/json, multipart/form-data, or a raw image body).'), { status: 400 });
+  let imgIdx = 0;
+  for (const item of rawItems) {
+    if (item && typeof item === 'object' && Buffer.isBuffer(item.buffer)) {
+      if (!item.filename && !item.mime) continue;
+      imgIdx += 1;
+      const raw = item.buffer;
+      if (!raw.length) continue;
+      if (raw.length > MAX_SINGLE_FILE_BYTES) {
+        throw httpError(413, `Image #${imgIdx} exceeds 20 MB limit.`);
+      }
+      const ctype = detectMime(raw, (item.mime || '').toLowerCase());
+      const declared = (item.mime || '').split(';')[0].trim().toLowerCase();
+      const knownBytes = (raw[0] === 0xff && raw[1] === 0xd8) ||
+        (raw[0] === 0x89 && raw[1] === 0x50) ||
+        (raw.length >= 12 && raw.toString('ascii', 0, 4) === 'RIFF');
+      if (!knownBytes && !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(declared)) {
+        throw httpError(400,
+          `Unsupported file type for file #${imgIdx}: ${ctype || 'unknown'}. Allowed: JPEG, PNG, WEBP.`);
+      }
+      out.payloadBytes += raw.length;
+      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+        throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
+      }
+      out.images.push({ mime: ctype, base64: raw.toString('base64'), bytes: raw.length });
+    } else if (typeof item === 'string' && item.trim()) {
+      imgIdx += 1;
+      const img = await stageFlexibleImage(item.trim(), imgIdx);
+      out.payloadBytes += img.bytes;
+      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+        throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
+      }
+      out.images.push(img);
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
 // Binary call
 // ---------------------------------------------------------------------------
-function openAIMessages({ system, prompt, images }) {
-  const content = [];
-  if (prompt) content.push({ type: 'text', text: prompt });
+function openAIMessages(prompt, images) {
+  const content = [{ type: 'text', text: prompt }];
   for (const img of images || []) {
     content.push({ type: 'image_url', image_url: { url: dataUriFor(img.mime, img.base64) } });
   }
-  const messages = [];
-  if (system) messages.push({ role: 'system', content: system });
-  messages.push({ role: 'user', content });
-  return messages;
+  return [{ role: 'user', content }];
 }
 
-// One chat turn against the binary. Returns the parsed OpenAI response.
-export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs }) {
-  const body = { model: modelId, messages, stream: false };
-  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
-  if (jsonMode) {
-    body.response_format = jsonSchema
-      ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
-      : { type: 'json_object' };
-  }
+async function binaryRequest(body, { stream = false, timeoutMs } = {}) {
   const res = await backendRequest('/chat/completions', {
     method: 'POST',
     body,
     timeoutMs: timeoutMs || BACKEND_REQUEST_TIMEOUT_MS,
+    stream,
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    const err = new Error(`Upstream generate failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+    let message = text.slice(0, 300);
+    try {
+      const parsed = JSON.parse(text);
+      message = parsed?.error?.message || parsed?.detail || parsed?.message || message;
+    } catch { /* keep raw */ }
+    const err = new Error(message || `HTTP ${res.status}`);
     err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
-    err.upstreamBody = text;
-    throw err;
-  }
-  return res.json();
-}
-
-// Stream a chat turn: returns the raw fetch Response (SSE body) from the binary.
-export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema }) {
-  const body = { model: modelId, messages, stream: true };
-  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
-  if (jsonMode) {
-    body.response_format = jsonSchema
-      ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
-      : { type: 'json_object' };
-  }
-  const res = await backendRequest('/chat/completions', {
-    method: 'POST',
-    body,
-    timeoutMs: BACKEND_REQUEST_TIMEOUT_MS,
-    stream: true,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    const err = new Error(`Upstream generate failed: HTTP ${res.status} ${text.slice(0, 300)}`);
-    err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
+    err.code = err.status === 401 || err.status === 403
+      ? 'GOOGLE_COOKIES_INVALID' : 'GENERATION_ERROR';
     throw err;
   }
   return res;
 }
 
-function messageTextAndThoughts(openAiResponse) {
-  const choice = openAiResponse?.choices?.[0];
-  const message = choice?.message || {};
+export async function binaryChat({ modelId, reasoningEffort, messages, timeoutMs }) {
+  const body = { model: modelId, messages, stream: false };
+  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
+  const res = await binaryRequest(body, { timeoutMs });
+  return res.json();
+}
+
+export async function binaryChatStream({ modelId, reasoningEffort, messages }) {
+  const body = { model: modelId, messages, stream: true };
+  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
+  return binaryRequest(body, { stream: true });
+}
+
+export function messageTextAndThoughts(openAiResponse) {
+  const message = openAiResponse?.choices?.[0]?.message || {};
   return {
     text: typeof message.content === 'string' ? message.content : '',
     thoughts: typeof message.reasoning_content === 'string' ? message.reasoning_content : '',
-    finishReason: choice?.finish_reason || 'stop',
-    usage: openAiResponse?.usage || null,
+  };
+}
+
+// One stateless generate through the binary (geminiwebapi
+// run_stateless_generate): json_mode prompt prefix + extract/repair,
+// temporary resolution. Returns { text, thoughts, model, thinking_mode,
+// thinking_enabled, temporary }.
+export async function runStatelessGenerate({
+  prompt,
+  images = [],
+  requestedModel,
+  thinkingMode,
+  legacyThinking = null,
+  jsonMode = false,
+  jsonSchema = null,
+  temporary = null,
+  liveModels = [],
+  timeoutMs,
+}) {
+  let effectivePrompt = prompt;
+  if (jsonMode) {
+    const schemaNote = jsonSchema
+      ? `Match this JSON Schema strictly:\n${JSON.stringify(jsonSchema)}`
+      : 'Return a single valid JSON object or array.';
+    effectivePrompt =
+      'Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.\n' +
+      `${schemaNote}\n\n${prompt}`;
+  }
+  const target = selectTargetModel(requestedModel, thinkingMode, legacyThinking, liveModels);
+  const { id: binaryModelId, reasoningEffort } = binaryModelFor(
+    target.model, target.mode, null, target.thinkingEnabled,
+  );
+  const isTemporary = temporary !== null && temporary !== undefined
+    ? Boolean(temporary) : DEFAULT_TEMPORARY;
+
+  const call = async (text) => {
+    const openAi = await binaryChat({
+      modelId: binaryModelId,
+      reasoningEffort,
+      messages: openAIMessages(text, images),
+      timeoutMs,
+    });
+    return messageTextAndThoughts(openAi);
+  };
+
+  let { text, thoughts } = await call(effectivePrompt);
+  if (jsonMode) {
+    const valid = extractValidJson(text);
+    if (valid) {
+      text = valid;
+    } else {
+      const repairPrompt = `${effectivePrompt}\n\n` +
+        'Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary).';
+      try {
+        const repaired = await call(repairPrompt);
+        const validRepaired = extractValidJson(repaired.text);
+        if (validRepaired) {
+          text = validRepaired;
+          if (repaired.thoughts) thoughts = repaired.thoughts;
+        }
+      } catch { /* keep the original reply, like geminiwebapi */ }
+    }
+  }
+  return {
+    text,
+    thoughts,
+    model: target.activeModel,
+    thinking_mode: target.mode,
+    thinking_enabled: target.thinkingEnabled,
+    temporary: isTemporary,
   };
 }
 
@@ -193,201 +368,227 @@ function messageTextAndThoughts(openAiResponse) {
 // ---------------------------------------------------------------------------
 export async function handleGenerate(parsed, { fast = false, liveModels = [] } = {}) {
   const startedAt = Date.now();
-  const prompt = (parsed.prompt || '').trim();
-  if (!prompt) {
-    throw Object.assign(new Error('prompt is required and must be non-empty.'), { status: 400 });
-  }
-  const requestedModel = parsed.model || (fast ? 'gemini-auto' : 'gemini-3.6-flash');
-  const model = selectModel(requestedModel, liveModels);
-  let thinkingMode = parsed.thinkingMode;
-  if (parsed.thinking === true) thinkingMode = thinkingMode || 'high';
-  if (parsed.thinking === false) thinkingMode = 'off';
-  if (fast && parsed.thinking !== true && !thinkingMode) thinkingMode = 'off';
-  const { mode: resolvedMode, thinkingEnabled } = resolveThinking(model, thinkingMode);
-  const temporary = parsed.temporary === undefined
-    ? DEFAULT_TEMPORARY
-    : truthy(parsed.temporary);
-  const jsonMode = !!parsed.jsonMode;
-
-  const promptTokens = estimateTokens(prompt + (parsed.jsonSchema ? JSON.stringify(parsed.jsonSchema) : ''));
-  const limited = usage.checkAndReserve(model.id, promptTokens);
-  if (limited) {
-    const err = new Error(limited.detail);
-    err.status = 429;
-    err.code = 'RATE_LIMIT_EXCEEDED';
-    err.scope = limited.scope;
-    err.retryAfter = limited.retryAfter;
-    throw err;
-  }
-
-  const { id: binaryModelId, reasoningEffort } = binaryModelFor(model, resolvedMode);
-  const messages = openAIMessages({ prompt, images: parsed.images });
-
-  // JSON mode: prefix the prompt so the model answers with JSON only.
-  if (jsonMode) {
-    const schemaNote = parsed.jsonSchema
-      ? `\nMatch this JSON Schema strictly:\n${JSON.stringify(parsed.jsonSchema)}`
-      : '';
-    messages[messages.length - 1].content[0].text =
-      `Respond with valid JSON ONLY, no markdown fences, no extra text.${schemaNote}\n\n${prompt}`;
-  }
-
-  let openAi = await binaryChat({
-    modelId: binaryModelId,
-    reasoningEffort,
-    messages,
-    jsonMode,
+  const promptTokens = estimateTokens(parsed.prompt);
+  checkReserveOrThrow(parsed.model, promptTokens);
+  const gen = await runStatelessGenerate({
+    prompt: parsed.prompt,
+    images: parsed.images,
+    requestedModel: parsed.model,
+    thinkingMode: parsed.thinkingMode,
+    legacyThinking: parsed.useThinking,
+    jsonMode: parsed.jsonMode,
     jsonSchema: parsed.jsonSchema,
+    temporary: parsed.temporary,
+    liveModels,
   });
-  let { text, thoughts, usage: upUsage } = messageTextAndThoughts(openAi);
-
-  // One repair turn when json_mode produced invalid JSON.
-  if (jsonMode && text && !isValidJson(text)) {
-    const repaired = extractValidJson(text);
-    if (!repaired) {
-      const repairMessages = [
-        ...messages,
-        { role: 'assistant', content: text },
-        { role: 'user', content: 'That was not valid JSON. Reply with the corrected valid JSON only.' },
-      ];
-      openAi = await binaryChat({
-        modelId: binaryModelId,
-        reasoningEffort,
-        messages: repairMessages,
-        jsonMode,
-        jsonSchema: parsed.jsonSchema,
-      });
-      const second = messageTextAndThoughts(openAi);
-      text = second.text;
-      thoughts = second.thoughts || thoughts;
-      const fixed = extractValidJson(text);
-      if (fixed) text = JSON.stringify(fixed);
-    } else {
-      text = JSON.stringify(repaired);
-    }
-  }
-
-  const completionTokens = estimateTokens(text) + estimateTokens(thoughts);
-  usage.recordCompleted(model.id, completionTokens, estimateTokens(thoughts));
-
+  const headers = usage.recordCompleted(
+    gen.model,
+    promptTokens,
+    estimateTokens(gen.text),
+    gen.thoughts ? estimateTokens(gen.thoughts) : 0,
+  );
   return {
-    success: true,
-    mode: fast ? 'fast_binary' : 'standard',
-    model: model.id,
-    thinking_mode: resolvedMode,
-    thinking_enabled: thinkingEnabled,
-    temporary,
-    thoughts,
-    images_processed: parsed.images.length,
-    payload_bytes: parsed.payloadBytes,
-    duration_ms: Date.now() - startedAt,
-    text,
+    payload: {
+      success: true,
+      mode: fast ? 'fast_binary' : 'standard',
+      model: gen.model,
+      thinking_mode: gen.thinking_mode,
+      thinking_enabled: gen.thinking_enabled,
+      temporary: gen.temporary,
+      thoughts: gen.thoughts,
+      images_processed: parsed.images.length,
+      payload_bytes: parsed.payloadBytes,
+      duration_ms: Math.max(1, Math.round(Date.now() - startedAt)),
+      text: gen.text,
+    },
+    headers,
   };
 }
 
-// Streaming variant: relays the binary's OpenAI SSE chunks to the client.
+// Streaming superset: relays the binary's OpenAI SSE chunks. Usage is
+// counted from the relayed text by the caller via recordStreamUsage.
 export async function handleGenerateStream(parsed, { fast = false, liveModels = [] } = {}) {
-  const prompt = (parsed.prompt || '').trim();
-  if (!prompt) {
-    throw Object.assign(new Error('prompt is required and must be non-empty.'), { status: 400 });
-  }
-  const requestedModel = parsed.model || (fast ? 'gemini-auto' : 'gemini-3.6-flash');
-  const model = selectModel(requestedModel, liveModels);
-  let thinkingMode = parsed.thinkingMode;
-  if (parsed.thinking === true) thinkingMode = thinkingMode || 'high';
-  if (parsed.thinking === false) thinkingMode = 'off';
-  if (fast && parsed.thinking !== true && !thinkingMode) thinkingMode = 'off';
-  const { mode: resolvedMode } = resolveThinking(model, thinkingMode);
-  const promptTokens = estimateTokens(prompt);
-  const limited = usage.checkAndReserve(model.id, promptTokens);
-  if (limited) {
-    const err = new Error(limited.detail);
-    err.status = 429;
-    err.code = 'RATE_LIMIT_EXCEEDED';
-    err.scope = limited.scope;
-    err.retryAfter = limited.retryAfter;
-    throw err;
-  }
-  const { id: binaryModelId, reasoningEffort } = binaryModelFor(model, resolvedMode);
-  const messages = openAIMessages({ prompt, images: parsed.images });
+  const promptTokens = estimateTokens(parsed.prompt);
+  checkReserveOrThrow(parsed.model, promptTokens);
+  const target = selectTargetModel(parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
+  const { id: binaryModelId, reasoningEffort } = binaryModelFor(
+    target.model, target.mode, null, target.thinkingEnabled,
+  );
+  let prompt = parsed.prompt;
   if (parsed.jsonMode) {
-    messages[messages.length - 1].content[0].text =
-      `Respond with valid JSON ONLY, no markdown fences, no extra text.\n\n${prompt}`;
+    const schemaNote = parsed.jsonSchema
+      ? `Match this JSON Schema strictly:\n${JSON.stringify(parsed.jsonSchema)}`
+      : 'Return a single valid JSON object or array.';
+    prompt =
+      'Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.\n' +
+      `${schemaNote}\n\n${prompt}`;
   }
-  const res = await binaryChatStream({
+  const response = await binaryChatStream({
     modelId: binaryModelId,
     reasoningEffort,
-    messages,
-    jsonMode: !!parsed.jsonMode,
-    jsonSchema: parsed.jsonSchema,
+    messages: openAIMessages(prompt, parsed.images),
   });
-  return { response: res, model };
+  return {
+    response,
+    headers: usage.buildRateLimitHeaders(target.activeModel),
+    activeModel: target.activeModel,
+    promptTokens,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI protocol: POST /v1/chat/completions
+// Protocol prompt extraction (geminiwebapi flattening rules)
 // ---------------------------------------------------------------------------
-export function openAIRequestToBinary(body, liveModels = []) {
-  const requestedModel = body.model || 'gemini-2.5-flash';
-  const model = selectModel(requestedModel, liveModels);
-  const thinkingMode = body.thinking_mode ?? body.thinkingMode ??
-    (body.reasoning_effort === 'none' ? 'off' : body.reasoning_effort);
-  const { mode: resolvedMode } = resolveThinking(model, thinkingMode);
-  const { id: binaryModelId, reasoningEffort } = binaryModelFor(model, resolvedMode);
-
-  const messages = [];
-  for (const m of body.messages || []) {
-    if (typeof m.content === 'string') {
-      messages.push({ role: m.role, content: m.content });
-      continue;
-    }
-    const parts = [];
-    for (const part of m.content || []) {
-      if (part.type === 'text') parts.push({ type: 'text', text: part.text || '' });
-      else if (part.type === 'image_url') {
-        const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
-        if (url) parts.push({ type: 'image_url', image_url: { url } });
+export async function extractOpenAIPrompt(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const segments = [];
+  const images = [];
+  let imgIdx = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = String(msg.role || 'user').toUpperCase();
+    const content = msg.content;
+    if (typeof content === 'string') {
+      if (content.trim()) {
+        segments.push(messages.length === 1 && role === 'USER'
+          ? content.trim() : `${role}: ${content.trim()}`);
+      }
+    } else if (Array.isArray(content)) {
+      const textBits = [];
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue;
+        if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+          textBits.push(part.text.trim());
+        } else if (part.type === 'image_url' && part.image_url) {
+          const urlVal = typeof part.image_url === 'string'
+            ? part.image_url : String(part.image_url.url || '');
+          if (urlVal) {
+            imgIdx += 1;
+            images.push(await stageImageUrl(urlVal, imgIdx));
+          }
+        }
+      }
+      if (textBits.length) {
+        const joined = textBits.join('\n');
+        segments.push(messages.length === 1 && role === 'USER' ? joined : `${role}: ${joined}`);
       }
     }
-    messages.push({ role: m.role, content: parts });
   }
-  const out = { model: binaryModelId, messages, stream: !!body.stream };
-  if (reasoningEffort !== 'none') out.reasoning_effort = reasoningEffort;
-  if (body.response_format) out.response_format = body.response_format;
-  return { out, model, resolvedMode };
+  return { prompt: segments.join('\n\n').trim(), images };
 }
 
-export function openAIResponseFromBinary(openAi, model) {
-  const { text, thoughts, finishReason, usage: upUsage } = messageTextAndThoughts(openAi);
-  const promptTokens = upUsage?.prompt_tokens ?? estimateTokens(text);
-  const completionTokens = upUsage?.completion_tokens ?? estimateTokens(text) + estimateTokens(thoughts);
-  return {
-    id: `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`,
-    object: 'chat.completion',
-    created: Math.floor(Date.now() / 1000),
-    model: model.id,
-    choices: [{
-      index: 0,
-      message: {
-        role: 'assistant',
-        content: text,
-        ...(thoughts ? { reasoning_content: thoughts } : {}),
-      },
-      finish_reason: finishReason,
-    }],
-    usage: {
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      total_tokens: promptTokens + completionTokens,
-    },
-  };
+export async function extractClaudePrompt(body, { withImages = true } = {}) {
+  const segments = [];
+  const images = [];
+  let imgIdx = 0;
+  const systemVal = body.system;
+  if (typeof systemVal === 'string' && systemVal.trim()) {
+    segments.push(`SYSTEM: ${systemVal.trim()}`);
+  } else if (Array.isArray(systemVal)) {
+    const bits = systemVal
+      .filter((b) => b && typeof b === 'object' && b.type === 'text' && String(b.text || '').trim())
+      .map((b) => String(b.text).trim());
+    if (bits.length) segments.push(`SYSTEM: ${bits.join('\n')}`);
+  }
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = String(msg.role || 'user').toUpperCase();
+    const content = msg.content;
+    if (typeof content === 'string') {
+      if (content.trim()) {
+        segments.push(messages.length === 1 && !systemVal && role === 'USER'
+          ? content.trim() : `${role}: ${content.trim()}`);
+      }
+    } else if (Array.isArray(content)) {
+      const textBits = [];
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          textBits.push(block.text.trim());
+        } else if (block.type === 'image' && block.source && typeof block.source === 'object' && withImages) {
+          const src = block.source;
+          imgIdx += 1;
+          if (src.type === 'base64' && src.data) {
+            images.push(await stageBase64Image(
+              String(src.data), String(src.media_type || 'image/jpeg'), imgIdx,
+            ));
+          } else if (src.type === 'url' && src.url) {
+            images.push(await stageImageUrl(String(src.url), imgIdx));
+          } else {
+            imgIdx -= 1;
+          }
+        } else if (block.type === 'tool_result') {
+          const sub = block.content;
+          if (typeof sub === 'string' && sub.trim()) textBits.push(sub.trim());
+          else if (Array.isArray(sub)) {
+            for (const item of sub) {
+              if (item && typeof item === 'object' && item.type === 'text' &&
+                  String(item.text || '').trim()) {
+                textBits.push(String(item.text).trim());
+              }
+            }
+          }
+        }
+      }
+      if (textBits.length) {
+        const joined = textBits.join('\n');
+        segments.push(messages.length === 1 && !systemVal && role === 'USER'
+          ? joined : `${role}: ${joined}`);
+      }
+    }
+  }
+  return { prompt: segments.join('\n\n').trim(), images };
 }
 
-// ---------------------------------------------------------------------------
-// Claude protocol: POST /v1/messages
-// ---------------------------------------------------------------------------
-export function claudeBudgetToMode(budget) {
-  if (budget === undefined || budget === null) return 'auto';
+export async function extractGeminiPrompt(body) {
+  const contents = Array.isArray(body.contents) ? body.contents : [];
+  const segments = [];
+  const images = [];
+  let imgIdx = 0;
+  const sysInst = body.systemInstruction || body.system_instruction;
+  if (sysInst && typeof sysInst === 'object' && Array.isArray(sysInst.parts)) {
+    const sysText = sysInst.parts
+      .filter((p) => p && typeof p === 'object' && String(p.text || '').trim())
+      .map((p) => String(p.text).trim())
+      .join('\n');
+    if (sysText) segments.push(`SYSTEM: ${sysText}`);
+  }
+  for (const c of contents) {
+    if (!c || typeof c !== 'object') continue;
+    const role = String(c.role || 'user').toUpperCase();
+    const textBits = [];
+    for (const part of c.parts || []) {
+      if (!part || typeof part !== 'object') continue;
+      if (typeof part.text === 'string' && part.text.trim()) textBits.push(part.text.trim());
+      const inline = part.inlineData || part.inline_data;
+      if (inline && typeof inline === 'object' && inline.data) {
+        imgIdx += 1;
+        images.push(await stageBase64Image(
+          String(inline.data),
+          String(inline.mimeType || inline.mime_type || 'image/jpeg'),
+          imgIdx,
+        ));
+      }
+      const fileData = part.fileData || part.file_data;
+      if (fileData && typeof fileData === 'object') {
+        const uri = String(fileData.fileUri || fileData.file_uri || '');
+        if (uri.startsWith('http://') || uri.startsWith('https://')) {
+          imgIdx += 1;
+          images.push(await stageImageUrl(uri, imgIdx));
+        }
+      }
+    }
+    if (textBits.length) {
+      const joined = textBits.join('\n');
+      segments.push(contents.length === 1 && !sysInst && role === 'USER'
+        ? joined : `${role}: ${joined}`);
+    }
+  }
+  return { prompt: segments.join('\n\n').trim(), images };
+}
+
+function budgetToMode(budget) {
   if (budget <= 0) return 'off';
   if (budget <= 1024) return 'minimal';
   if (budget <= 4096) return 'low';
@@ -395,155 +596,44 @@ export function claudeBudgetToMode(budget) {
   return 'high';
 }
 
-export function claudeRequestToBinary(body, liveModels = []) {
-  const model = selectModel(body.model || 'gemini-2.5-flash', liveModels);
-  let thinkingMode = body.thinking_mode ?? body.thinkingMode;
-  if (body.thinking?.type === 'enabled') {
-    thinkingMode = claudeBudgetToMode(body.thinking.budget_tokens);
-  } else if (body.thinking?.type === 'disabled') {
-    thinkingMode = 'off';
+export function resolveClaudeThinkingMode(body, reqModel) {
+  const explicit = body.thinking_mode || body.thinkingMode;
+  if (explicit) {
+    return normalizeThinkingMode(String(explicit), reqModel.toLowerCase().includes('thinking'));
   }
-  const { mode: resolvedMode } = resolveThinking(model, thinkingMode);
-  const { id: binaryModelId, reasoningEffort } = binaryModelFor(model, resolvedMode);
+  const thinkingObj = body.thinking && typeof body.thinking === 'object' ? body.thinking : {};
+  const tType = String(thinkingObj.type || '').trim().toLowerCase();
+  if (['disabled', 'off', 'none'].includes(tType)) return 'off';
+  if (['enabled', 'adaptive'].includes(tType)) {
+    const budget = thinkingObj.budget_tokens;
+    if (typeof budget === 'number') return budgetToMode(budget);
+    return 'high';
+  }
+  return reqModel.toLowerCase().includes('thinking') ? 'high' : 'auto';
+}
 
-  const messages = [];
-  if (body.system) {
-    const sys = typeof body.system === 'string'
-      ? body.system
-      : (body.system || []).filter((p) => p.type === 'text').map((p) => p.text).join('\n');
-    if (sys) messages.push({ role: 'system', content: sys });
-  }
-  for (const m of body.messages || []) {
-    if (typeof m.content === 'string') {
-      messages.push({ role: m.role, content: m.content });
-      continue;
+export function resolveGeminiThinkingMode(genCfg, reqModel) {
+  const tCfg = genCfg.thinkingConfig || genCfg.thinking_config;
+  if (tCfg && typeof tCfg === 'object') {
+    const level = String(
+      tCfg.thinkingLevel || tCfg.thinking_level || tCfg.thinkingMode || '',
+    ).trim().toLowerCase();
+    if (level) {
+      return normalizeThinkingMode(level, reqModel.toLowerCase().includes('thinking'));
     }
-    const parts = [];
-    for (const part of m.content || []) {
-      if (part.type === 'text') parts.push({ type: 'text', text: part.text || '' });
-      else if (part.type === 'image' && part.source?.type === 'base64') {
-        parts.push({
-          type: 'image_url',
-          image_url: { url: dataUriFor(part.source.media_type || 'image/jpeg', part.source.data) },
-        });
-      } else if (part.type === 'image' && part.source?.type === 'url') {
-        parts.push({ type: 'image_url', image_url: { url: part.source.url } });
-      } else if (part.type === 'tool_result') {
-        const t = typeof part.content === 'string' ? part.content : JSON.stringify(part.content ?? '');
-        parts.push({ type: 'text', text: t });
-      }
-    }
-    messages.push({ role: m.role, content: parts });
+    const budget = tCfg.thinkingBudget !== undefined && tCfg.thinkingBudget !== null
+      ? tCfg.thinkingBudget : tCfg.thinking_budget;
+    if (typeof budget === 'number') return budgetToMode(budget);
+    return 'high';
   }
-  return { model, resolvedMode, binaryModelId, reasoningEffort, messages };
+  return reqModel.toLowerCase().includes('thinking') ? 'high' : 'auto';
 }
 
-export function claudeResponseFromBinary(openAi, model) {
-  const { text, thoughts } = messageTextAndThoughts(openAi);
-  const content = [];
-  if (thoughts) content.push({ type: 'thinking', thinking: thoughts });
-  content.push({ type: 'text', text });
-  const inputTokens = estimateTokens(text);
-  const outputTokens = estimateTokens(text) + estimateTokens(thoughts);
-  return {
-    id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
-    type: 'message',
-    role: 'assistant',
-    model: model.id,
-    content,
-    stop_reason: 'end_turn',
-    stop_sequence: null,
-    usage: { input_tokens: inputTokens, output_tokens: outputTokens },
-  };
+export function totalImageBytes(images) {
+  return (images || []).reduce((sum, img) => sum + img.bytes, 0);
 }
 
-// Claude SSE event sequence for a completed answer (geminiwebapi shape).
-export function claudeSseEvents(openAi, model) {
-  const { text, thoughts } = messageTextAndThoughts(openAi);
-  const msgId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
-  const events = [];
-  const push = (event, data) => events.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  push('message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: model.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: estimateTokens(text), output_tokens: 0 } } });
-  let idx = 0;
-  if (thoughts) {
-    push('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '' } });
-    push('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: thoughts } });
-    push('content_block_stop', { type: 'content_block_stop', index: idx });
-    idx += 1;
-  }
-  push('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } });
-  push('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text } });
-  push('content_block_stop', { type: 'content_block_stop', index: idx });
-  push('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: estimateTokens(text) + estimateTokens(thoughts) } });
-  push('message_stop', { type: 'message_stop' });
-  return events.join('');
+export { checkReserveOrThrow, sseHeaders };
+export function newId(prefix) {
+  return `${prefix}${randomUUID().replace(/-/g, '').slice(0, 24)}`;
 }
-
-// ---------------------------------------------------------------------------
-// Gemini-native protocol: /v1beta/models/{model}:generateContent
-// ---------------------------------------------------------------------------
-export function geminiRequestToBinary(body, modelId, liveModels = []) {
-  const model = selectModel(modelId || body.model || 'gemini-2.5-flash', liveModels);
-  const genConfig = body.generationConfig || {};
-  let thinkingMode;
-  const tc = genConfig.thinkingConfig || {};
-  if (tc.thinkingLevel || tc.thinking_level || tc.thinkingMode) {
-    thinkingMode = tc.thinkingLevel || tc.thinking_level || tc.thinkingMode;
-  } else if (tc.thinkingBudget !== undefined || tc.thinking_budget !== undefined) {
-    thinkingMode = claudeBudgetToMode(tc.thinkingBudget ?? tc.thinking_budget);
-  }
-  const { mode: resolvedMode } = resolveThinking(model, thinkingMode);
-  const { id: binaryModelId, reasoningEffort } = binaryModelFor(model, resolvedMode);
-
-  const messages = [];
-  if (body.systemInstruction?.parts) {
-    const sys = body.systemInstruction.parts.filter((p) => p.text).map((p) => p.text).join('\n');
-    if (sys) messages.push({ role: 'system', content: sys });
-  }
-  for (const c of body.contents || []) {
-    const role = c.role === 'model' ? 'assistant' : 'user';
-    const parts = [];
-    for (const p of c.parts || []) {
-      if (p.text !== undefined) parts.push({ type: 'text', text: p.text });
-      else if (p.inlineData) {
-        parts.push({
-          type: 'image_url',
-          image_url: { url: dataUriFor(p.inlineData.mimeType || 'image/jpeg', p.inlineData.data) },
-        });
-      } else if (p.fileData?.fileUri) {
-        throw Object.assign(new Error('fileData.fileUri is not supported by this gateway.'), { status: 400 });
-      }
-    }
-    messages.push({ role, content: parts });
-  }
-  const jsonMode = genConfig.responseMimeType === 'application/json';
-  return {
-    model, resolvedMode, binaryModelId, reasoningEffort, messages,
-    jsonMode, jsonSchema: genConfig.responseSchema,
-  };
-}
-
-export function geminiResponseFromBinary(openAi, model) {
-  const { text, thoughts } = messageTextAndThoughts(openAi);
-  const parts = [];
-  if (thoughts) parts.push({ text: thoughts, thought: true });
-  parts.push({ text });
-  const inputTokens = estimateTokens(text);
-  const outputTokens = estimateTokens(text) + estimateTokens(thoughts);
-  return {
-    candidates: [{
-      content: { role: 'model', parts },
-      finishReason: 'STOP',
-      index: 0,
-    }],
-    usageMetadata: {
-      promptTokenCount: inputTokens,
-      candidatesTokenCount: outputTokens,
-      totalTokenCount: inputTokens + outputTokens,
-      thoughtsTokenCount: estimateTokens(thoughts),
-    },
-    modelVersion: model.id,
-  };
-}
-
-export { sseHeaders };

@@ -16,7 +16,7 @@ import {
   NID_BASE_URL,
 } from './config.mjs';
 import { binaryChat } from './generate.mjs';
-import { resolveThinking, selectModel } from './models.mjs';
+import { binaryModelFor, selectModel } from './models.mjs';
 import { estimateTokens, usage } from './usage.mjs';
 
 const CAPTCHA_PROMPT =
@@ -120,12 +120,11 @@ function stripHtml(s) {
 // ---------------------------------------------------------------------------
 export async function ocrCaptcha(imageB64, mime, ocrImpl = null) {
   const model = selectModel(IDENTITY_OCR_MODEL);
-  const { mode } = resolveThinking(model, 'off');
-  const limited = usage.checkAndReserve(model.id, estimateTokens(CAPTCHA_PROMPT));
+  const limited = usage.checkAndReserve(IDENTITY_OCR_MODEL, estimateTokens(CAPTCHA_PROMPT));
   if (limited) return { captcha_guess: '', ocr_ok: false, ocr_error: 'failed' };
   const run = ocrImpl || (async () => {
     const openAi = await binaryChat({
-      modelId: model.id,
+      modelId: binaryModelFor(model, 'off').id,
       reasoningEffort: 'none',
       messages: [{
         role: 'user',
@@ -138,7 +137,13 @@ export async function ocrCaptcha(imageB64, mime, ocrImpl = null) {
       timeoutMs: IDENTITY_OCR_TIMEOUT_MS,
     });
     const text = openAi?.choices?.[0]?.message?.content || '';
-    usage.recordCompleted(model.id, estimateTokens(text), 0);
+    const thoughts = openAi?.choices?.[0]?.message?.reasoning_content || '';
+    usage.recordCompleted(
+      IDENTITY_OCR_MODEL,
+      estimateTokens(CAPTCHA_PROMPT),
+      estimateTokens(text),
+      estimateTokens(thoughts),
+    );
     return text;
   });
 
@@ -162,23 +167,19 @@ export async function ocrCaptcha(imageB64, mime, ocrImpl = null) {
 
 export function parseCaptchaText(text) {
   if (!text) return '';
-  const t = String(text).trim();
-  // JSON object with a captcha key.
+  const cleaned = String(text).trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
   try {
-    const obj = JSON.parse(t);
-    if (obj && typeof obj.captcha === 'string') return obj.captcha.trim();
-  } catch { /* not bare JSON */ }
-  const fenced = t.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-  if (fenced) {
-    try {
-      const obj = JSON.parse(fenced[1]);
-      if (obj && typeof obj.captcha === 'string') return obj.captcha.trim();
-    } catch { /* fall through */ }
-    return fenced[1].trim();
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object' && 'captcha' in parsed) {
+      return String(parsed.captcha).trim();
+    }
+    return cleaned.replace(/^"+|"+$/g, '').trim();
+  } catch {
+    return cleaned.replace(/^"+|"+$/g, '').trim();
   }
-  const inline = t.match(/"captcha"\s*:\s*"([^"]*)"/);
-  if (inline) return inline[1].trim();
-  return t.replace(/^["']|["']$/g, '').trim();
 }
 
 // Solve a maths captcha ("35 + 20 = ?", "84-16", "2+2", unicode minus/times).
@@ -286,8 +287,12 @@ export async function nidValidate(body) {
   const out = { result };
   // On SUCCESS with a template, fetch the partial view and parse its fields.
   if (result && result.status === 'SUCCESS' && result.success && result.success.template) {
+    const template = String(result.success.template);
+    const partialUrl = template.startsWith('/claim-account/')
+      ? `${NID_BASE_URL}/nid-pub${template}`
+      : `${NID_BASE_URL}${template}`;
     try {
-      const tplRes = await fetch(result.success.template, {
+      const tplRes = await fetch(partialUrl, {
         headers: { Cookie: nidCookiesHeader(payload) },
         signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),
       });
@@ -300,70 +305,25 @@ export async function nidValidate(body) {
   return out;
 }
 
-// Parse <input>/<select>/<textarea> elements into field descriptors.
+// Parse <input>/<select>/<textarea> elements into field descriptors
+// (geminiwebapi _FieldParser: document order, null for absent attrs).
 export function parseFormFields(html) {
   const fields = [];
-  const inputRe = /<input\b([^>]*?)>/gi;
+  const tagRe = /<(input|select|textarea)\b([^>]*?)>/gi;
   let m;
-  while ((m = inputRe.exec(html)) !== null) {
-    const attrs = m[1];
+  while ((m = tagRe.exec(html)) !== null) {
+    const attrs = m[2];
     const get = (name) => {
-      const mm = attrs.match(new RegExp(`${name}\\s*=\\s*"([^"]*)"`, 'i')) ||
-        attrs.match(new RegExp(`${name}\\s*=\\s*'([^']*)'`, 'i'));
-      return mm ? mm[1] : '';
+      const mm = attrs.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, 'i')) ||
+        attrs.match(new RegExp(`\\b${name}\\s*=\\s*'([^']*)'`, 'i'));
+      return mm ? mm[1] : null;
     };
     fields.push({
-      tag: 'input',
+      tag: m[1].toLowerCase(),
       name: get('name'),
       id: get('id'),
-      type: get('type') || 'text',
+      type: get('type'),
       value: get('value'),
-    });
-  }
-  const selectRe = /<select\b([^>]*?)>([\s\S]*?)<\/select>/gi;
-  while ((m = selectRe.exec(html)) !== null) {
-    const attrs = m[1];
-    const inner = m[2];
-    const get = (name) => {
-      const mm = attrs.match(new RegExp(`${name}\\s*=\\s*"([^"]*)"`, 'i'));
-      return mm ? mm[1] : '';
-    };
-    const selectedTag = inner.match(/<option\b[^>]*\bselected\b[^>]*>/i);
-    let value = '';
-    if (selectedTag) {
-      const vm = selectedTag[0].match(/value\s*=\s*"([^"]*)"/i) ||
-        selectedTag[0].match(/value\s*=\s*'([^']*)'/i);
-      if (vm) {
-        value = vm[1];
-      } else {
-        const tm = inner.match(/<option\b[^>]*\bselected\b[^>]*>([^<]*)<\/option>/i);
-        if (tm) value = (tm[1] || '').trim();
-      }
-    } else {
-      const first = inner.match(/<option\b[^>]*value\s*=\s*"([^"]*)"/i);
-      if (first) value = first[1];
-    }
-    fields.push({
-      tag: 'select',
-      name: get('name'),
-      id: get('id'),
-      type: 'select',
-      value,
-    });
-  }
-  const taRe = /<textarea\b([^>]*?)>([\s\S]*?)<\/textarea>/gi;
-  while ((m = taRe.exec(html)) !== null) {
-    const attrs = m[1];
-    const get = (name) => {
-      const mm = attrs.match(new RegExp(`${name}\\s*=\\s*"([^"]*)"`, 'i'));
-      return mm ? mm[1] : '';
-    };
-    fields.push({
-      tag: 'textarea',
-      name: get('name'),
-      id: get('id'),
-      type: 'textarea',
-      value: (m[2] || '').trim(),
     });
   }
   return fields;
@@ -380,29 +340,11 @@ function detectImageMime(buf) {
   return 'image/png';
 }
 
-// BDRIS only serves the real captcha to browser-like requests: without a
-// browser User-Agent/Referer the homepage sets a reduced cookie set, and the
-// captcha image request then gets BDRIS's placeholder GIF (black + red X,
-// HTTP 200, valid GIF — no error signal). Teal sends these headers; match it.
-const BRN_BROWSER_HEADERS = {
-  'User-Agent':
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36',
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
-  Origin: BRN_BASE_URL,
-  Referer: `${BRN_BASE_URL}/`,
-};
-
-// Real BDRIS captchas are multi-KB GIFs (measured 3.6–4.7 KB); the placeholder
-// BDRIS serves without the session cookies is 1237 bytes (md5
-// 7748ae3666d0361a89af8b50169b69ef, 2 colours, no digits).
-const BRN_CAPTCHA_MIN_BYTES = 2000;
-
-async function brnFetchPageAndCaptcha() {
+export async function brnStart() {
   const jar = newJar();
   let page;
   try {
-    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar, { headers: BRN_BROWSER_HEADERS });
+    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar);
     page = await res.text();
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
@@ -423,7 +365,7 @@ async function brnFetchPageAndCaptcha() {
   const imgUrl = imgSrc.startsWith('http') ? imgSrc : `${BRN_BASE_URL}${imgSrc.startsWith('/') ? '' : '/'}${imgSrc}`;
   let imageBuf;
   try {
-    const res = await upstreamGet(imgUrl, jar, { headers: BRN_BROWSER_HEADERS });
+    const res = await upstreamGet(imgUrl, jar);
     imageBuf = Buffer.from(await res.arrayBuffer());
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
@@ -441,21 +383,7 @@ async function brnFetchPageAndCaptcha() {
   return {
     session_id: sessionId,
     captcha_image: `data:${mime};base64,${imageBuf.toString('base64')}`,
-    image_bytes: imageBuf.length,
   };
-}
-
-export async function brnStart() {
-  // A placeholder image means the session cookies did not take; retry once
-  // with a fresh page load instead of handing the panel a useless image.
-  // If it persists, fail as brn_unreachable so the panel says "try again"
-  // rather than showing a black box with a red X.
-  let last = await brnFetchPageAndCaptcha();
-  if (last.image_bytes < BRN_CAPTCHA_MIN_BYTES) last = await brnFetchPageAndCaptcha();
-  if (last.image_bytes < BRN_CAPTCHA_MIN_BYTES) {
-    throw Object.assign(new Error('BDRIS site returned no usable captcha image.'), { status: 502, code: 'brn_unreachable' });
-  }
-  return { session_id: last.session_id, captcha_image: last.captcha_image };
 }
 
 export async function brnGuess(sessionId, ocrImpl = null) {
@@ -477,52 +405,36 @@ function titleCase(s) {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-const BRN_MONTHS = {
-  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
-  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
-};
-
 function normalizeBrnDate(s) {
   const t = String(s || '').trim();
   const m = t.match(/^(\d{4})-(\d{2})-(\d{2})/) || t.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
-  if (m) {
-    if (m[0].includes('-')) return `${m[3]}/${m[2]}/${m[1]}`;
-    return t;
-  }
-  // BDRIS header dates print as "25 November 2026".
-  const dm = t.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/);
-  if (dm) {
-    const mo = BRN_MONTHS[dm[2].slice(0, 3).toLowerCase()];
-    if (mo) return `${String(dm[1]).padStart(2, '0')}/${String(mo).padStart(2, '0')}/${dm[3]}`;
-  }
+  if (!m) return t;
+  if (m[0].includes('-')) return `${m[3]}/${m[2]}/${m[1]}`;
   return t;
 }
 
-// Extract the result page's tables as grids of plain-text cells, in
-// document order (stdlib only — no dependency). Rows are <tr>, cells
-// are <td> or <th>; nested markup inside a cell is stripped and
-// internal whitespace collapsed.
-function extractBrnTables(html) {
-  const tables = [];
-  const tableRe = /<table[^>]*>([\s\S]*?)<\/table>/gi;
-  let tm;
-  while ((tm = tableRe.exec(html)) !== null) {
-    const rows = [];
-    const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-    let rm;
-    while ((rm = rowRe.exec(tm[1])) !== null) {
-      const cells = [];
-      const cellRe = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
-      let cm;
-      while ((cm = cellRe.exec(rm[1])) !== null) {
-        cells.push(stripHtml(cm[1]).replace(/\s+/g, ' '));
-      }
-      rows.push(cells);
-    }
-    tables.push(rows);
-  }
-  return tables;
-}
+// Map a BDRIS result-table label to a data field key.
+const BRN_LABEL_MAP = [
+  [/birth\s*registration\s*(no|number)|brn/i, 'brn'],
+  [/date\s*of\s*registration/i, 'dor'],
+  [/date\s*of\s*issue/i, 'doi'],
+  [/date\s*of\s*birth/i, 'dob'],
+  [/sex|gender/i, 'sex'],
+  [/address.*1|present\s*address/i, 'address1'],
+  [/address.*2|permanent\s*address/i, 'address2'],
+  [/name.*bangla|name\s*\(bengali\)/i, 'name_bangla'],
+  [/name.*english/i, 'name_english'],
+  [/place\s*of\s*birth.*bangla/i, 'pob_bangla'],
+  [/place\s*of\s*birth.*english/i, 'pob_english'],
+  [/mother'?s?\s*name.*bangla/i, 'mother_bangla'],
+  [/mother'?s?\s*name.*english/i, 'mother_english'],
+  [/mother'?s?\s*nationality.*bangla/i, 'mother_n_bangla'],
+  [/mother'?s?\s*nationality.*english/i, 'mother_n_english'],
+  [/father'?s?\s*name.*bangla/i, 'father_bangla'],
+  [/father'?s?\s*name.*english/i, 'father_english'],
+  [/father'?s?\s*nationality.*bangla/i, 'father_n_bangla'],
+  [/father'?s?\s*nationality.*english/i, 'father_n_english'],
+];
 
 export function parseBrnResult(html) {
   const text = String(html || '');
@@ -533,65 +445,26 @@ export function parseBrnResult(html) {
   if (danger && stripHtml(danger[1])) {
     return { status: 'FAILED', error: stripHtml(danger[1]) };
   }
-  // BDRIS result pages carry TWO positional tables — labels are Bangla,
-  // so label matching cannot work. Table 0 is the header (row 2 =
-  // registration date / office / issuance date, row 4 = date of birth /
-  // BRN / sex) and table 1 is the names (row 0 = person, row 1 = place
-  // of birth, row 2 = mother, row 3 = mother nationality, row 4 =
-  // father, row 5 = father nationality; cell [1] = Bangla value,
-  // cell [3] = English value). The old label/value regex matched only
-  // garbage from the header table (e.g. dob: "Birth Registration
-  // Number / Sex") and still returned SUCCESS, so the panel marked the
-  // BRN correct with no portal names to compare. Mirror teal's
-  // positional parse instead.
-  const tables = extractBrnTables(text);
-  const shapeError = { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' };
-  if (tables.length < 2) return shapeError;
-  const t1 = tables[0];
-  const t2 = tables[1];
-  if (t1.length < 5 || (t1[2] || []).length < 3 || (t1[4] || []).length < 3) return shapeError;
-  if (t2.length < 6) return shapeError;
-  const rowPair = (rowIdx) => {
-    const row = t2[rowIdx] || [];
-    if (row.length < 4) return null;
-    return [row[1], row[3]];
-  };
-  const pairs = [0, 1, 2, 3, 4, 5].map(rowPair);
-  if (pairs.some((p) => p === null)) return shapeError;
-  const [nameBn, nameEn] = pairs[0];
-  const [pobBn, pobEn] = pairs[1];
-  const [motherBn, motherEn] = pairs[2];
-  const [motherNatBn, motherNatEn] = pairs[3];
-  const [fatherBn, fatherEn] = pairs[4];
-  const [fatherNatBn, fatherNatEn] = pairs[5];
-  // NEVER return SUCCESS without the names — a SUCCESS with no portal
-  // names makes the panel mark the BRN correct while the name check
-  // silently does nothing.
-  if (!nameBn || !fatherBn || !motherBn) return shapeError;
-  const emMatch = text.match(/<em[^>]*>([\s\S]*?)<\/em>/i);
-  const officeEm = emMatch ? stripHtml(emMatch[1]).trim().replace(/\.+$/, '') : '';
-  const sexRaw = titleCase(t1[4][2] || '');
-  const data = {
-    brn: t1[4][1],
-    dor: normalizeBrnDate(t1[2][0]),
-    doi: normalizeBrnDate(t1[2][2]),
-    dob: normalizeBrnDate(t1[4][0]),
-    sex: (sexRaw === 'Male' || sexRaw === 'Female') ? sexRaw : 'Male',
-    address1: titleCase(t1[2][1] || ''),
-    address2: titleCase(officeEm),
-    name_bangla: nameBn,
-    name_english: nameEn,
-    pob_bangla: pobBn && !pobBn.includes('বাংলাদেশ') ? `${pobBn}, বাংলাদেশ` : pobBn,
-    pob_english: pobEn && !pobEn.toLowerCase().includes('bangladesh') ? `${pobEn}, Bangladesh` : pobEn,
-    mother_bangla: motherBn,
-    mother_english: motherEn,
-    mother_n_bangla: motherNatBn || 'বাংলাদেশী',
-    mother_n_english: motherNatEn || 'Bangladeshi',
-    father_bangla: fatherBn,
-    father_english: fatherEn,
-    father_n_bangla: fatherNatBn || 'বাংলাদেশী',
-    father_n_english: fatherNatEn || 'Bangladeshi',
-  };
+  const data = {};
+  const rowRe = /<tr[^>]*>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>/gi;
+  let m;
+  while ((m = rowRe.exec(text)) !== null) {
+    const label = stripHtml(m[1]);
+    const value = stripHtml(m[2]);
+    if (!label || !value) continue;
+    for (const [re, key] of BRN_LABEL_MAP) {
+      if (re.test(label) && !(key in data)) {
+        data[key] = value;
+        break;
+      }
+    }
+  }
+  if (Object.keys(data).length === 0) {
+    return { status: 'FAILED', error: 'No Record Found' };
+  }
+  for (const d of ['dor', 'doi', 'dob']) {
+    if (data[d]) data[d] = normalizeBrnDate(data[d]);
+  }
   for (const k of Object.keys(data)) {
     if (k.endsWith('_english')) data[k] = titleCase(data[k]);
   }

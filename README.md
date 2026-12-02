@@ -13,7 +13,7 @@ whole point — the Python reimplementation's image path hangs.
 | Route | What it does |
 |---|---|
 | `GET /` | Playground dashboard (model picker, chat, photo attach, streaming, API key field, admin, docs) |
-| `GET /api/health` | `{status, maxUploadBytes, maxSingleFileBytes, backend}` |
+| `GET /api/health` | `{status, maxUploadBytes, maxSingleFileBytes}` |
 | `GET /api/models` | Model catalog (friendly IDs, live-discovered flag, usage) |
 | `POST /api/generate`, `POST /api/generate/fast` | Gateway generate — JSON, multipart, or raw image body. `"stream": true` returns SSE (unlike geminiwebapi, where the flag was ignored). |
 | `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible (stream supported) |
@@ -22,12 +22,16 @@ whole point — the Python reimplementation's image path hangs.
 | `POST /api/login`, `GET /api/auth/status`, `POST /api/logout` | Password login (12 h HMAC session cookie) |
 | `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
+| `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
 | `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
 | `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
 
-Auth: `Authorization: Bearer <APP_PASSWORD>`, `X-API-Key`, or `?key=`.
-When no `APP_PASSWORD` is set, no auth is required.
+Auth (same contract as geminiwebapi): `Authorization: Bearer
+<APP_PASSWORD>` or a session token, `X-Admin-Token: <session token>`,
+`X-API-Key` / `x-goog-api-key: <APP_PASSWORD>`, `?key=<APP_PASSWORD>`, or
+the `gateway_session` cookie from `POST /api/login`. When no
+`APP_PASSWORD` is set, no auth is required.
 
 ## e-Passport NID check
 
@@ -50,17 +54,22 @@ returns `200 {"ok": true, "result": {"status": "PASSED", "fullName": …,
 Configuration: in Railway, set only these variables for this route (see
 `.env.example`):
 
-- `MONGODB_URI` — **required**. Holds the panel configuration and the
-  session state (collection `epassport_session`, documents `config` and
-  `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted, as
+- `MONGODB_URI` — **required** for MongoDB storage. Holds ALL gateway
+  state: the Google cookie record (`cookie_sessions/active_session`),
+  usage counters + limits config (`usage_limits/gateway_usage_state`),
+  and the e-Passport panel configuration and session state
+  (`epassport_session`, documents `config` and `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted, as
   are Railway MongoDB's `MONGO_URL` (preferred) and `MONGO_PUBLIC_URL`,
   so referencing the Railway MongoDB service variables works as-is. The
   database name comes from `MONGODB_DB_NAME` / `MONGODB_DATABASE`, else
   the URI path, else `gemini_gateway`. The MongoDB URI itself cannot be
   stored in MongoDB, so it stays a Railway variable.
 - `EPASSPORT_STATE_SECRET` — optional but recommended. When set, the
-  panel config and session state in MongoDB are stored AES-256-GCM
-  encrypted; without it they are stored plain in your own MongoDB.
+  cookie record and the e-Passport panel config/session state in
+  MongoDB are stored AES-256-GCM encrypted (cookie encryption secret
+  chain: `COOKIE_ENCRYPTION_SECRET` / `SESSION_SECRET` /
+  `EPASSPORT_STATE_SECRET` / `APP_PASSWORD`); without any secret they
+  are stored plain in your own MongoDB.
 
 Everything else is set in the admin panel (Admin → e-Passport NID, or
 `GET/POST /api/admin/epassport` + `POST /api/admin/epassport/reset`,
@@ -74,8 +83,17 @@ Status responses never contain the refresh token or check key.
 still work as env fallback: a non-empty panel value wins per-field, and
 the env value applies when the panel field is empty.
 
-MongoDB is a cold-start load + write-back store for this route, not a
-per-check database hit: the panel config and token state are loaded once
+MongoDB is a cold-start load + write-back store for everything, not a
+per-request database hit: the cookie record and usage state are loaded
+once into memory at boot (the stored cookie is re-synced into the
+backend pool when the pool does not already hold it), reads and the
+generate hot path use the in-memory cache only, usage counters are
+written back debounced in the background, and admin cookie save/delete
+and usage config/reset await their write. An existing file store
+(`data/cookie-status.json` / `data/usage.json`) is migrated to MongoDB
+on first cold load; without MongoDB the file store remains the
+fallback, so the `/data` volume is no longer required when MongoDB is
+configured (it then only holds backend runtime files). For this route: the panel config and token state are loaded once
 into memory, a check with a still-valid cached access token makes zero
 MongoDB calls, and MongoDB is written back only when tokens rotate
 (persisted before use) or the panel config changes. The cached config is
@@ -106,7 +124,7 @@ the live-picker pins `gemini-everyday-help` → Hydrogen,
 ## Run locally
 
 ```bash
-npm install                # MongoDB driver (e-Passport session state)
+npm install                # MongoDB driver (cookie + usage + e-Passport storage)
 node server.mjs            # listens on :8080 (PORT env overrides)
 ```
 
@@ -124,14 +142,14 @@ sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
    - `GEMINIWEB_DATA_DIR=/data` — set when a volume is attached.
-   - For `POST /api/nid/epassport`: only `MONGODB_URI` (required for
-     that route, same value in both projects) plus optional
-     `EPASSPORT_STATE_SECRET` (same value in both projects). The refresh
-     token, phone and check key are set in Admin → e-Passport NID — see
-     the e-Passport section above.
-4. Optional but recommended: add a **Volume** mounted at `/data` so the
-   Google cookie survives redeploys. Without it, re-paste the cookie after
-   each deploy.
+   - `MONGODB_URI` — **required** for persistent storage (cookie, usage,
+     e-Passport); Railway MongoDB's `MONGO_URL` / `MONGO_PUBLIC_URL`
+     references also work. Optional `EPASSPORT_STATE_SECRET` encrypts
+     the cookie + e-Passport records at rest. The refresh token, phone
+     and check key are set in Admin → e-Passport NID — see above.
+4. Optional: a **Volume** mounted at `/data` is no longer required when
+   MongoDB is configured — cookie and usage survive redeploys via
+   MongoDB. Without MongoDB, the volume keeps the file fallback.
 5. Deploy, open the Railway domain, sign in, Admin → paste the Google
    cookie (private window, `gemini.google.com` request — must contain
    `OSID`) → Save & validate. Test with a photo in the Playground.
@@ -150,9 +168,10 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/config.mjs` — env, constants, pinned binary release
 - `src/models.mjs` — model catalog, friendly-ID resolution, thinking modes
 - `src/auth.mjs` — password + HMAC session auth
-- `src/usage.mjs` — rate limits + usage counters (file-backed)
+- `src/mongo.mjs` — shared MongoDB helper (env/DB resolution, AES-GCM blobs, doc store)
+- `src/usage.mjs` — rate limits + usage counters (MongoDB cold-load + debounced write-back, file fallback)
 - `src/binary.mjs` — download/verify/start the Go backend, admin API client
-- `src/cookies.mjs` — Google cookie parse/import/refresh
+- `src/cookies.mjs` — Google cookie parse/import/refresh (MongoDB record, cold-load + write-back, backend-pool re-sync)
 - `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
 - `src/images.mjs` — image input normalisation, multipart parsing
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs

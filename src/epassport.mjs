@@ -23,6 +23,14 @@
 // more if an exchange fails, before the seed-token retry.
 // Nothing here logs NIDs, DOBs, tokens or the phone number.
 import crypto from 'node:crypto';
+import {
+  decryptJsonBlob,
+  encryptJsonBlob,
+  getDocStore,
+  mongoUriFromEnv as sharedMongoUriFromEnv,
+  resolveMongoDbName as sharedResolveMongoDbName,
+  trimmedEnv,
+} from './mongo.mjs';
 
 const BASE = 'https://www.epassport.gov.bd';
 const API = `${BASE}/api/v1`;
@@ -42,7 +50,6 @@ const UPSTREAM_TIMEOUT_MS = 30_000;
 const STATE_COLLECTION = 'epassport_session';
 const STATE_ID = 'active_session';
 const CONFIG_ID = 'config';
-const DEFAULT_DB_NAME = 'gemini_gateway';
 // How long the panel config may be served from memory before the next
 // check reloads it from MongoDB once.
 const CONFIG_CACHE_TTL_MS = 60_000;
@@ -58,10 +65,6 @@ function errorPayload(status, code, message) {
 function envString(env, name) {
   const value = env ? env[name] : undefined;
   return typeof value === 'string' ? value : '';
-}
-
-function trimmedEnv(env, name) {
-  return envString(env, name).trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -158,34 +161,6 @@ export function normalizeConfig(config) {
   };
 }
 
-// AES-256-GCM blob shared by the state and config documents:
-// base64(iv12 | tag16 | ciphertext), key = SHA256(secret), plaintext is
-// the JSON encoding of the given object.
-function encryptJsonBlob(value, secret) {
-  const key = crypto.createHash('sha256').update(String(secret), 'utf8').digest();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([
-    cipher.update(JSON.stringify(value), 'utf8'),
-    cipher.final(),
-  ]);
-  const tag = cipher.getAuthTag();
-  return Buffer.concat([iv, tag, ciphertext]).toString('base64');
-}
-
-function decryptJsonBlob(blob, secret) {
-  const raw = Buffer.from(String(blob), 'base64');
-  if (raw.length < 12 + 16) throw new Error('blob too short');
-  const iv = raw.subarray(0, 12);
-  const tag = raw.subarray(12, 28);
-  const ciphertext = raw.subarray(28);
-  const key = crypto.createHash('sha256').update(String(secret), 'utf8').digest();
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return JSON.parse(plaintext.toString('utf8'));
-}
-
 export function encryptStateBlob(state, secret) {
   return encryptJsonBlob(normalizeState(state), secret);
 }
@@ -266,13 +241,7 @@ function docUpdatedAt(doc) {
 }
 
 export function mongoUriFromEnv(env) {
-  return trimmedEnv(env, 'MONGODB_URI')
-    || trimmedEnv(env, 'MONGO_URI')
-    || trimmedEnv(env, 'MONGODB_URL')
-    // Railway's MongoDB service exposes these names; prefer the private
-    // MONGO_URL over the public one.
-    || trimmedEnv(env, 'MONGO_URL')
-    || trimmedEnv(env, 'MONGO_PUBLIC_URL');
+  return sharedMongoUriFromEnv(env || {});
 }
 
 // Env fallback values (panel config wins per-field when non-empty).
@@ -296,49 +265,7 @@ function effectiveConfig(panelConfig, env) {
 }
 
 export function resolveMongoDbName(env, uri) {
-  const fromEnv = trimmedEnv(env, 'MONGODB_DB_NAME') || trimmedEnv(env, 'MONGODB_DATABASE');
-  if (fromEnv) return fromEnv;
-  const match = String(uri || '').match(/^mongodb(?:\+srv)?:\/\/[^/]+\/([^/?]+)/);
-  if (match) {
-    try {
-      const name = decodeURIComponent(match[1]).trim();
-      if (name) return name;
-    } catch { /* fall through to the default */ }
-  }
-  return DEFAULT_DB_NAME;
-}
-
-// Cached Mongo client; the driver is imported dynamically so unit tests
-// with an injected store never need the package installed.
-let mongoCache = null;
-
-async function mongoCollection(uri, dbName) {
-  if (mongoCache && mongoCache.uri === uri && mongoCache.dbName === dbName) {
-    return mongoCache.collection;
-  }
-  let MongoClient;
-  try {
-    ({ MongoClient } = await import('mongodb'));
-  } catch {
-    throw codedError(502, 'upstream_error', 'MongoDB state store is unavailable.');
-  }
-  const client = new MongoClient(uri, {
-    serverSelectionTimeoutMS: 10_000,
-    connectTimeoutMS: 10_000,
-  });
-  try {
-    await client.connect();
-  } catch (err) {
-    try { await client.close(); } catch { /* ignore */ }
-    throw err;
-  }
-  const collection = client.db(dbName).collection(STATE_COLLECTION);
-  const previous = mongoCache;
-  mongoCache = { uri, dbName, client, collection };
-  if (previous && previous.client !== client) {
-    try { await previous.client.close(); } catch { /* ignore */ }
-  }
-  return collection;
+  return sharedResolveMongoDbName(env || {}, uri || '');
 }
 
 // Document store over the epassport_session collection: loadDoc(id),
@@ -365,12 +292,16 @@ function resolveDocStore(env, options) {
   );
 
   async function mongoDocStore() {
-    const collection = await mongoCollection(uri, dbName);
-    return {
-      loadDoc: (id) => collection.findOne({ _id: id }),
-      saveDoc: (id, doc) => collection.replaceOne({ _id: id }, doc, { upsert: true }),
-      deleteDoc: (id) => collection.deleteOne({ _id: id }),
-    };
+    try {
+      const store = await getDocStore(STATE_COLLECTION, env, { uri, dbName });
+      if (!store) throw new Error('MongoDB is not configured.');
+      return store;
+    } catch (err) {
+      if (err && err.code === 'mongo_unavailable') {
+        throw codedError(502, 'upstream_error', 'MongoDB state store is unavailable.');
+      }
+      throw err;
+    }
   }
 
   async function injectedLoad(id) {

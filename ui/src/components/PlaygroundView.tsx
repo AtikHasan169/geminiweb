@@ -69,6 +69,8 @@ interface HttpResponseState {
   isJson: boolean;
   isSse: boolean;
   sseCombinedText?: string;
+  answerText?: string;
+  errorText?: string;
   thoughtsText?: string;
   resolvedThinkingMode?: string;
 }
@@ -459,6 +461,7 @@ function buildPresetConfig(
 interface SseAccumulator {
   combinedText: string;
   thoughtsText: string;
+  errorText?: string;
 }
 
 // Fold one SSE `data:` payload into the accumulator. Handles the
@@ -475,6 +478,8 @@ function applySseData(acc: SseAccumulator, data: string): boolean {
   } catch {
     return false;
   }
+  const sseError = extractErrorText(parsed);
+  if (sseError) acc.errorText = sseError;
   const choices = parsed.choices as
     | Array<{ delta?: { content?: string; reasoning_content?: string } }>
     | undefined;
@@ -515,9 +520,65 @@ function applySseData(acc: SseAccumulator, data: string): boolean {
   return false;
 }
 
+// Clean answer text out of any response shape, so the playground shows
+// the answer itself instead of raw JSON/SSE.
+function extractErrorText(parsed: Record<string, unknown>): string | undefined {
+  const err = parsed.error as { message?: string } | string | undefined;
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (err && typeof err === 'object' && typeof err.message === 'string' && err.message.trim()) {
+    return err.message.trim();
+  }
+  if (parsed.success === false) {
+    for (const key of ['detail', 'message', 'error_message']) {
+      const v = parsed[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return 'Request failed.';
+  }
+  return undefined;
+}
+
+function extractAnswerText(parsed: Record<string, unknown>): string | undefined {
+  for (const key of ['text', 'output', 'response', 'result', 'content']) {
+    const v = parsed[key];
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  const choices = parsed.choices as
+    | Array<{ message?: { content?: unknown }; text?: string }>
+    | undefined;
+  const msgContent = choices?.[0]?.message?.content;
+  if (typeof msgContent === 'string' && msgContent.trim()) return msgContent;
+  if (Array.isArray(msgContent)) {
+    const parts = (msgContent as Array<{ type?: string; text?: string }>)
+      .filter((part) => typeof part?.text === 'string' && part.text)
+      .map((part) => part.text!);
+    if (parts.length > 0) return parts.join('');
+  }
+  if (typeof choices?.[0]?.text === 'string' && choices[0].text.trim()) return choices[0].text;
+  if (Array.isArray(parsed.content)) {
+    const blocks = (parsed.content as Array<{ type?: string; text?: string }>)
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text)
+      .map((b) => b.text!);
+    if (blocks.length > 0) return blocks.join('\n\n');
+  }
+  if (Array.isArray(parsed.candidates)) {
+    const firstCand = (
+      parsed.candidates as Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>
+    )[0];
+    const parts = (firstCand?.content?.parts || [])
+      .filter((part) => !part?.thought && typeof part.text === 'string' && part.text)
+      .map((part) => part.text!);
+    if (parts.length > 0) return parts.join('');
+  }
+  return undefined;
+}
+
 function extractSseCombinedText(rawText: string): {
   combinedText?: string;
   thoughtsText?: string;
+  errorText?: string;
 } {
   const acc: SseAccumulator = { combinedText: '', thoughtsText: '' };
   for (const line of rawText.split('\n')) {
@@ -528,6 +589,7 @@ function extractSseCombinedText(rawText: string): {
   return {
     combinedText: acc.combinedText || undefined,
     thoughtsText: acc.thoughtsText || undefined,
+    errorText: acc.errorText,
   };
 }
 
@@ -1182,6 +1244,8 @@ export function PlaygroundView({
             isJson: false,
             isSse: true,
             sseCombinedText: acc.combinedText || undefined,
+            answerText: acc.combinedText || undefined,
+            errorText: acc.errorText,
             thoughtsText: acc.thoughtsText || undefined,
           });
         };
@@ -1226,12 +1290,16 @@ export function PlaygroundView({
       let prettyText = rawText;
       let isJson = false;
       let sseCombinedText: string | undefined;
+      let answerText: string | undefined;
+      let errorText: string | undefined;
       let thoughtsText: string | undefined;
       let resolvedThinkingMode: string | undefined;
 
       if (isSse) {
         const sseExtracted = extractSseCombinedText(rawText);
         sseCombinedText = sseExtracted.combinedText;
+        answerText = sseExtracted.combinedText;
+        errorText = sseExtracted.errorText;
         thoughtsText = sseExtracted.thoughtsText;
       } else {
         try {
@@ -1239,6 +1307,12 @@ export function PlaygroundView({
           prettyText = JSON.stringify(parsed, null, 2);
           isJson = true;
           if (parsed && typeof parsed === 'object') {
+            errorText = extractErrorText(parsed);
+            if (!errorText && res.status >= 400) {
+              const detail = parsed.detail ?? parsed.message;
+              if (typeof detail === 'string' && detail.trim()) errorText = detail.trim();
+            }
+            if (!errorText) answerText = extractAnswerText(parsed);
             const extracted = extractThoughtsFromJsonObject(parsed);
             thoughtsText = extracted.thoughtsText;
             resolvedThinkingMode = extracted.resolvedThinkingMode;
@@ -1259,6 +1333,8 @@ export function PlaygroundView({
         isJson,
         isSse,
         sseCombinedText,
+        answerText,
+        errorText,
         thoughtsText,
         resolvedThinkingMode,
       });
@@ -2422,7 +2498,7 @@ export function PlaygroundView({
             <div className="flex max-w-full items-center gap-1 overflow-x-auto">
               {(
                 [
-                  ['pretty', 'Pretty'],
+                  ['pretty', 'Output'],
                   ['raw', 'Raw'],
                   ['headers', `Headers${response ? ` (${response.headers.length})` : ''}`],
                 ] as Array<[typeof respTab, string]>
@@ -2487,7 +2563,12 @@ export function PlaygroundView({
                   )}
                   <button
                     type="button"
-                    onClick={() => void copyText('resp', response.prettyText || response.rawText)}
+                    onClick={() =>
+                      void copyText(
+                        'resp',
+                        response.answerText || response.errorText || response.prettyText || response.rawText,
+                      )
+                    }
                     className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200"
                   >
                     {copiedKey === 'resp' ? (
@@ -2497,6 +2578,20 @@ export function PlaygroundView({
                     )}
                     <span>{copiedKey === 'resp' ? 'Copied' : 'Copy'}</span>
                   </button>
+                  {(response.answerText || response.errorText) && (
+                    <button
+                      type="button"
+                      onClick={() => void copyText('resp-raw', response.rawText)}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-500 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-400"
+                    >
+                      {copiedKey === 'resp-raw' ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedKey === 'resp-raw' ? 'Copied' : 'Copy raw'}</span>
+                    </button>
+                  )}
                 </>
               ) : (
                 <span className="text-slate-500 dark:text-slate-400">Ready</span>
@@ -2621,23 +2716,48 @@ export function PlaygroundView({
                     )}
                   </div>
                 )}
-                {response.isSse && response.sseCombinedText && (
+                {response.errorText ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-700 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="whitespace-pre-wrap break-words">{response.errorText}</span>
+                  </div>
+                ) : response.answerText ? (
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/30">
                     <div className="mb-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
-                      Assembled Stream Output
+                      Output
                     </div>
-                    <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-slate-900 dark:text-slate-100">
-                      {response.sseCombinedText}
-                    </pre>
+                    <div className="max-h-[560px] overflow-y-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-900 dark:text-slate-100">
+                      {response.answerText}
+                    </div>
                   </div>
+                ) : null}
+                {response.answerText || response.errorText ? (
+                  <details className="group">
+                    <summary className="cursor-pointer select-none py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200">
+                      Raw response
+                    </summary>
+                    <div className="mt-2">
+                      <SyntaxCodeBlock
+                        code={response.prettyText}
+                        mode={response.isSse ? 'sse' : response.isJson ? 'json' : 'plain'}
+                        wrap={wrapLines}
+                        maxHeightClass="max-h-[560px]"
+                        ariaLabel="Raw response body"
+                      />
+                    </div>
+                  </details>
+                ) : (
+                  <SyntaxCodeBlock
+                    code={response.prettyText}
+                    mode={response.isSse ? 'sse' : response.isJson ? 'json' : 'plain'}
+                    wrap={wrapLines}
+                    maxHeightClass="max-h-[560px]"
+                    ariaLabel="Formatted response body"
+                  />
                 )}
-                <SyntaxCodeBlock
-                  code={response.prettyText}
-                  mode={response.isSse ? 'sse' : response.isJson ? 'json' : 'plain'}
-                  wrap={wrapLines}
-                  maxHeightClass="max-h-[560px]"
-                  ariaLabel="Formatted response body"
-                />
               </div>
             )}
           </div>

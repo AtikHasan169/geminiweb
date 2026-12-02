@@ -135,3 +135,22 @@ test('playground Stream + Temporary toggles are visible and wired', () => {
   assert.match(pg, /applySseData\(acc,/);
   assert.match(pg, /running && !response/);
 });
+
+test('playground output shows clean answer, raw collapsed', () => {
+  const pg = read('ui', 'src', 'components', 'PlaygroundView.tsx');
+  // Answer extraction for gateway + protocol shapes.
+  assert.match(pg, /function extractAnswerText/);
+  assert.match(pg, /choices\?\.\[0\]\?\.message\?\.content/);
+  assert.match(pg, /b\?\.type === 'text'/);
+  assert.match(pg, /!part\?\.thought/);
+  assert.match(pg, /answerText = extractAnswerText\(parsed\)/);
+  // Stream combined text is the answer; errors extracted cleanly.
+  assert.match(pg, /answerText: acc\.combinedText/);
+  assert.match(pg, /function extractErrorText/);
+  // Primary Output block, raw behind collapsed details, copy = clean text.
+  assert.match(pg, /\['pretty', 'Output'\]/);
+  assert.match(pg, /response\.answerText \|\| response\.errorText \|\| response\.prettyText/);
+  assert.match(pg, /<details className="group">/);
+  assert.match(pg, /Raw response/);
+  assert.match(pg, /Copy raw/);
+});
