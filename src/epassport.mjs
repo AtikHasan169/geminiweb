@@ -11,7 +11,16 @@
 // Admin-panel configuration (refresh-token seed, phone, check key) lives
 // in the same collection under _id "config" in the same plain/encrypted
 // shapes ({config:{refresh_token,phone,check_key}} or {blob}); a non-empty
-// panel value wins over the matching env fallback, read fresh per check.
+// panel value wins over the matching env fallback. MongoDB is a
+// cold-start load + write-back store, not a per-check database hit: the
+// config and token state are loaded once into an in-memory cache, a check
+// with a still-valid cached access token touches MongoDB zero times, the
+// cached config is reloaded after a 60-second TTL (so panel changes made
+// in the other project appear within a minute), and MongoDB is written
+// back only when tokens rotate or the panel config changes here. When the
+// cached access token has expired, the token state is re-read once before
+// any refresh exchange (the other project may have rotated it), and once
+// more if an exchange fails, before the seed-token retry.
 // Nothing here logs NIDs, DOBs, tokens or the phone number.
 import crypto from 'node:crypto';
 
@@ -34,6 +43,9 @@ const STATE_COLLECTION = 'epassport_session';
 const STATE_ID = 'active_session';
 const CONFIG_ID = 'config';
 const DEFAULT_DB_NAME = 'gemini_gateway';
+// How long the panel config may be served from memory before the next
+// check reloads it from MongoDB once.
+const CONFIG_CACHE_TTL_MS = 60_000;
 
 function codedError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -725,6 +737,192 @@ async function storeWriteOr502(write) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// In-memory cache over the MongoDB documents. Loaded lazily on first use
+// (cold start), then served from memory: the config entry is reloaded
+// after CONFIG_CACHE_TTL_MS, the token-state entry only when the cached
+// access token is no longer usable (re-read once before exchanging, so a
+// rotation saved by the other project is picked up) or after a failed
+// exchange. Writes (token rotation, admin save/reset) update the cache
+// immediately. All access happens inside the shared queue above, so no
+// locking beyond that serialization is needed.
+//
+// The cache is keyed by the store identity: in production that is the
+// MongoDB URI / database / state secret (one cache for the process); an
+// injected test store (or injected load/save functions) gets its own
+// cache, so separate stores never see each other's cached values. Env
+// fallback values are applied on top of the cached panel config on every
+// use, so they are not part of the identity.
+// ---------------------------------------------------------------------------
+let epassportCache = null;
+
+function cacheIdentity(env, options) {
+  const uri = mongoUriFromEnv(env);
+  return {
+    uri,
+    dbName: resolveMongoDbName(env, uri),
+    secret: envString(env, 'EPASSPORT_STATE_SECRET'),
+    injected: options.store || options.collection || null,
+    fns: [
+      options.loadConfig, options.saveConfig,
+      options.loadState, options.saveState,
+      options.deleteDocs, options.deleteDoc,
+      options.deleteConfig, options.deleteState,
+    ],
+  };
+}
+
+function sameCacheIdentity(a, b) {
+  return a.uri === b.uri
+    && a.dbName === b.dbName
+    && a.secret === b.secret
+    && a.injected === b.injected
+    && a.fns.every((fn, index) => fn === b.fns[index]);
+}
+
+function getEpassportCache(env, options) {
+  const identity = cacheIdentity(env, options);
+  if (!epassportCache || !sameCacheIdentity(epassportCache.identity, identity)) {
+    epassportCache = { identity, config: null, state: null };
+  }
+  return epassportCache;
+}
+
+function configEntry(panel, updatedAt, error = null) {
+  return { panel, updatedAt, error, loadedAtMs: Date.now() };
+}
+
+function stateEntry(value, present, updatedAt, error = null) {
+  return { value, present, updatedAt, error, loadedAtMs: Date.now() };
+}
+
+function emptyConfigEntry() {
+  return configEntry(normalizeConfig(null), null);
+}
+
+function emptyStateEntry() {
+  return stateEntry(normalizeState(null), false, null);
+}
+
+// One MongoDB read of the config document. A transport failure throws
+// (502); an undecryptable stored blob is returned as an entry carrying
+// the coded error, so callers can cache/report it without losing the
+// document timestamp.
+async function fetchConfigEntry(store, stateSecret) {
+  const doc = await loadDocOr502(store, CONFIG_ID);
+  try {
+    return configEntry(decodeConfigDoc(doc, stateSecret), docUpdatedAt(doc));
+  } catch (err) {
+    return configEntry(null, docUpdatedAt(doc), err);
+  }
+}
+
+async function fetchStateEntry(store, stateSecret) {
+  const doc = await loadDocOr502(store, STATE_ID);
+  try {
+    return stateEntry(decodeStateDoc(doc, stateSecret), Boolean(doc), docUpdatedAt(doc));
+  } catch (err) {
+    return stateEntry(normalizeState(null), Boolean(doc), docUpdatedAt(doc), err);
+  }
+}
+
+function configEntryStale(entry) {
+  return !entry || Date.now() - entry.loadedAtMs >= CONFIG_CACHE_TTL_MS;
+}
+
+// Panel config for a check: from memory within the TTL (zero MongoDB
+// calls), reloaded once after it. A reload failure keeps serving the
+// previously loaded config (the check-key gate still applies to it, so
+// nothing is bypassed) and retries on the next check; only a cold-load
+// failure fails the check, exactly as before caching.
+async function cachedPanelConfig(cache, store, stateSecret) {
+  const entry = cache.config;
+  if (entry && !configEntryStale(entry)) {
+    if (entry.error) throw entry.error;
+    return entry.panel;
+  }
+  let fresh;
+  try {
+    fresh = await fetchConfigEntry(store, stateSecret);
+  } catch (err) {
+    if (entry && !entry.error) return entry.panel;
+    throw err;
+  }
+  if (fresh.error && entry && !entry.error) return entry.panel;
+  cache.config = fresh;
+  if (fresh.error) throw fresh.error;
+  return fresh.panel;
+}
+
+function hasUsableAccessToken(state) {
+  return Boolean(state && state.access_token
+    && Date.now() / 1000 < state.access_expires_at - 60);
+}
+
+// Refresh exchange when no usable access token is cached. Exchanges the
+// freshest stored refresh token (or the configured seed when nothing is
+// stored), persists the rotated state to MongoDB before the access token
+// is used, and updates the cache. If an exchange fails, the token state
+// is re-read from MongoDB once and retried with whatever is there now
+// (the other project may have rotated between our read and the exchange:
+// a fresh access token is used as-is, a different refresh token is
+// exchanged), then the existing seed-retry path runs. A token that
+// already failed is never exchanged twice.
+async function exchangeForAccessToken({
+  fetchImpl, store, stateSecret, cache, storedRefreshToken, seedRefreshToken,
+}) {
+  const firstCandidate = storedRefreshToken || seedRefreshToken;
+  if (!firstCandidate) {
+    throw codedError(
+      500,
+      'not_configured',
+      'e-Passport check not configured (no stored session and no refresh token configured).',
+    );
+  }
+  const tried = new Set();
+  let lastError = null;
+
+  // Returns the new access token, or '' when the exchange itself failed.
+  // A failure to persist the rotated state throws instead of retrying:
+  // the rotation must not be lost by exchanging again.
+  async function attempt(refreshToken) {
+    tried.add(refreshToken);
+    let exchanged;
+    try {
+      exchanged = await exchangeRefreshToken(fetchImpl, refreshToken);
+    } catch (err) {
+      lastError = err;
+      return '';
+    }
+    const nextState = {
+      refresh_token: exchanged.refreshToken,
+      access_token: exchanged.accessToken,
+      access_expires_at: Date.now() / 1000 + exchanged.expiresIn,
+    };
+    const doc = encodeStateDoc(nextState, stateSecret);
+    await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
+    cache.state = stateEntry(nextState, true, docUpdatedAt(doc));
+    return exchanged.accessToken;
+  }
+
+  let accessToken = await attempt(firstCandidate);
+  if (!accessToken) {
+    cache.state = await fetchStateEntry(store, stateSecret);
+    if (cache.state.error) throw cache.state.error;
+    if (hasUsableAccessToken(cache.state.value)) {
+      accessToken = cache.state.value.access_token;
+    } else if (cache.state.value.refresh_token
+      && !tried.has(cache.state.value.refresh_token)) {
+      accessToken = await attempt(cache.state.value.refresh_token);
+    }
+  }
+  if (!accessToken && seedRefreshToken && !tried.has(seedRefreshToken)) {
+    accessToken = await attempt(seedRefreshToken);
+  }
+  if (!accessToken) throw lastError || upstreamFailure('token refresh', 0);
+  return accessToken;
+}
+
 export async function epassportNidCheck(body, options = {}) {
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
@@ -754,16 +952,19 @@ export async function epassportNidCheck(body, options = {}) {
   const stateSecret = envString(env, 'EPASSPORT_STATE_SECRET');
   const store = resolveDocStore(env, options);
 
-  // Serialized: panel config is read fresh inside the queue so an admin
-  // save cannot land between reading the config and using the session.
+  // Serialized, and the cache is only touched inside the queue, so an
+  // admin save cannot land between reading the config and using the
+  // session.
   return enqueueCheck(async () => {
     try {
-      // Panel config first: the check-key gate uses the effective key, so
-      // a config load failure must fail the check (502, or 500 when the
-      // stored blob cannot be decrypted) rather than bypass a possible
-      // panel check key.
-      const configDoc = await loadDocOr502(store, CONFIG_ID);
-      const panelConfig = decodeConfigDoc(configDoc, stateSecret);
+      const cache = getEpassportCache(env, options);
+      // Panel config first (from memory within its TTL, reloaded once
+      // after it): the check-key gate uses the effective key, so a
+      // cold-load config failure must fail the check (502, or 500 when
+      // the stored blob cannot be decrypted) rather than bypass a
+      // possible panel check key. A previously loaded cached config is
+      // fine to gate on.
+      const panelConfig = await cachedPanelConfig(cache, store, stateSecret);
       const effective = effectiveConfig(panelConfig, env);
 
       const gate = checkKeyGate(effective.check_key, options);
@@ -786,49 +987,40 @@ export async function epassportNidCheck(body, options = {}) {
       }
       const seedRefreshToken = effective.refresh_token;
 
-      const doc = await loadDocOr502(store, STATE_ID);
-      const state = decodeStateDoc(doc, stateSecret);
+      // Token state: cold-loaded once, then served from memory. A
+      // still-valid cached access token means this check makes zero
+      // MongoDB calls.
+      let stateJustLoaded = false;
+      if (!cache.state) {
+        cache.state = await fetchStateEntry(store, stateSecret);
+        stateJustLoaded = true;
+        if (cache.state.error) throw cache.state.error;
+      }
 
       let accessToken = '';
-      const nowSeconds = Date.now() / 1000;
-      if (state.access_token && nowSeconds < state.access_expires_at - 60) {
-        accessToken = state.access_token;
+      if (hasUsableAccessToken(cache.state.value)) {
+        accessToken = cache.state.value.access_token;
       } else {
-        const candidates = [];
-        if (state.refresh_token) candidates.push(state.refresh_token);
-        if (seedRefreshToken && seedRefreshToken !== state.refresh_token) {
-          candidates.push(seedRefreshToken);
+        // Refresh needed. Unless the state was just cold-loaded above,
+        // re-read it from MongoDB once first: the other project may
+        // have rotated and saved a fresh access token, which is then
+        // used with no exchange at all.
+        if (!stateJustLoaded) {
+          cache.state = await fetchStateEntry(store, stateSecret);
+          if (cache.state.error) throw cache.state.error;
         }
-        if (!candidates.length) {
-          throw codedError(
-            500,
-            'not_configured',
-            'e-Passport check not configured (no stored session and no refresh token configured).',
-          );
+        if (hasUsableAccessToken(cache.state.value)) {
+          accessToken = cache.state.value.access_token;
+        } else {
+          accessToken = await exchangeForAccessToken({
+            fetchImpl,
+            store,
+            stateSecret,
+            cache,
+            storedRefreshToken: cache.state.value.refresh_token,
+            seedRefreshToken,
+          });
         }
-        let lastError = null;
-        for (const candidate of candidates) {
-          let exchanged;
-          try {
-            exchanged = await exchangeRefreshToken(fetchImpl, candidate);
-          } catch (err) {
-            lastError = err;
-            continue;
-          }
-          // Persist the rotated tokens BEFORE using the access token.
-          const nextState = {
-            refresh_token: exchanged.refreshToken,
-            access_token: exchanged.accessToken,
-            access_expires_at: Date.now() / 1000 + exchanged.expiresIn,
-          };
-          await storeWriteOr502(
-            () => store.saveDoc(STATE_ID, encodeStateDoc(nextState, stateSecret)),
-          );
-          accessToken = exchanged.accessToken;
-          lastError = null;
-          break;
-        }
-        if (!accessToken) throw lastError || upstreamFailure('token refresh', 0);
       }
 
       return await runPortalCheck(fetchImpl, accessToken, input.nid, input.dob, phone);
@@ -851,40 +1043,67 @@ async function buildAdminStatus(env, options) {
   const fallback = envConfig(env);
   let panelConfig = normalizeConfig(null);
   let state = normalizeState(null);
-  let configDoc = null;
-  let stateDoc = null;
+  let configUpdatedAt = null;
+  let statePresent = false;
+  let stateUpdatedAt = null;
   let mongoReachable = null;
   let error = null;
 
   if (mongoUri) {
+    // Served from the in-memory cache within the config TTL; after it
+    // (or on cold start) both documents are reloaded once. A reload
+    // transport failure reports unreachable but keeps showing the
+    // previously loaded values; a cold-load failure shows env fallback
+    // only, as before caching.
+    const cache = getEpassportCache(env, options);
     const store = resolveDocStore(env, options);
+    const configStale = configEntryStale(cache.config);
+    const stateStale = !cache.state || configStale;
     let transportFailed = false;
-    try {
-      configDoc = await store.loadDoc(CONFIG_ID);
-    } catch {
-      transportFailed = true;
-    }
-    try {
-      stateDoc = await store.loadDoc(STATE_ID);
-    } catch {
-      transportFailed = true;
+    if (configStale || stateStale) {
+      const hadCache = Boolean(cache.config || cache.state);
+      let freshConfig = null;
+      let freshState = null;
+      if (configStale) {
+        try {
+          freshConfig = await fetchConfigEntry(store, stateSecret);
+        } catch {
+          transportFailed = true;
+        }
+      }
+      if (stateStale) {
+        try {
+          freshState = await fetchStateEntry(store, stateSecret);
+        } catch {
+          transportFailed = true;
+        }
+      }
+      if (!transportFailed || hadCache) {
+        if (freshConfig) cache.config = freshConfig;
+        if (freshState) cache.state = freshState;
+      }
     }
     mongoReachable = !transportFailed;
     if (transportFailed) {
       error = 'MongoDB state store is unreachable.';
-      configDoc = null;
-      stateDoc = null;
-    } else {
-      try {
-        panelConfig = decodeConfigDoc(configDoc, stateSecret);
-      } catch (err) {
-        error = err.message;
-      }
-      try {
-        state = decodeStateDoc(stateDoc, stateSecret);
-      } catch (err) {
-        if (!error) error = err.message;
-      }
+    }
+    if (cache.config) {
+      if (cache.config.panel) panelConfig = cache.config.panel;
+      configUpdatedAt = cache.config.updatedAt;
+      if (!error && cache.config.error) error = cache.config.error.message;
+    }
+    if (cache.state) {
+      state = cache.state.value;
+      statePresent = cache.state.present;
+      stateUpdatedAt = cache.state.updatedAt;
+      if (!error && cache.state.error) error = cache.state.error.message;
+    }
+    if (transportFailed && !cache.config && !cache.state) {
+      panelConfig = normalizeConfig(null);
+      state = normalizeState(null);
+      configUpdatedAt = null;
+      statePresent = false;
+      stateUpdatedAt = null;
     }
   }
 
@@ -897,10 +1116,7 @@ async function buildAdminStatus(env, options) {
   const checkKeySource = panelConfig.check_key ? 'panel'
     : fallback.check_key ? 'env'
     : null;
-  const nowSeconds = Date.now() / 1000;
-  const hasUsableAccess = Boolean(
-    state.access_token && nowSeconds < state.access_expires_at - 60,
-  );
+  const hasUsableAccess = hasUsableAccessToken(state);
   const configured = Boolean(
     mongoUri
     && mongoReachable
@@ -922,10 +1138,10 @@ async function buildAdminStatus(env, options) {
     phone_source: phoneSource,
     has_check_key: Boolean(checkKeySource),
     check_key_source: checkKeySource,
-    token_state_present: Boolean(stateDoc),
-    token_state_updated_at: docUpdatedAt(stateDoc),
+    token_state_present: statePresent,
+    token_state_updated_at: stateUpdatedAt,
     access_expires_at: state.access_expires_at > 0 ? state.access_expires_at : null,
-    config_updated_at: docUpdatedAt(configDoc),
+    config_updated_at: configUpdatedAt,
   };
   if (error) payload.error = error;
   return { status: 200, payload };
@@ -1005,21 +1221,28 @@ export async function epassportAdminSave(body, options = {}) {
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
     try {
-      const configDoc = await loadDocOr502(store, CONFIG_ID);
-      // An undecryptable stored config cannot be merged with omitted
-      // fields; decodeConfigDoc throws 500 not_configured (fix the secret
-      // or reset) instead of silently discarding panel values.
-      const current = decodeConfigDoc(configDoc, stateSecret);
-      const next = { ...current, ...updates };
+      const cache = getEpassportCache(env, options);
+      // Read the stored config fresh for the merge (admin saves are
+      // rare, and merging onto a within-TTL cached copy could revert a
+      // panel change just made in the other project). An undecryptable
+      // stored config cannot be merged with omitted fields: it throws
+      // 500 not_configured (fix the secret or reset) instead of silently
+      // discarding panel values.
+      const currentEntry = await fetchConfigEntry(store, stateSecret);
+      cache.config = currentEntry;
+      if (currentEntry.error) throw currentEntry.error;
+      const next = { ...currentEntry.panel, ...updates };
       // Saving or clearing the refresh token invalidates the stored
       // session: delete it first so a failed config save still leaves the
       // previous seed able to re-exchange.
       if (Object.prototype.hasOwnProperty.call(updates, 'refresh_token')) {
         await storeWriteOr502(() => store.deleteDoc(STATE_ID));
+        cache.state = emptyStateEntry();
       }
-      await storeWriteOr502(
-        () => store.saveDoc(CONFIG_ID, encodeConfigDoc(next, stateSecret)),
-      );
+      const configDoc = encodeConfigDoc(next, stateSecret);
+      await storeWriteOr502(() => store.saveDoc(CONFIG_ID, configDoc));
+      // This project's own panel change applies immediately, no TTL wait.
+      cache.config = configEntry(next, docUpdatedAt(configDoc));
       return await buildAdminStatus(env, options);
     } catch (err) {
       if (err && Number.isInteger(err.status) && err.code) {
@@ -1037,11 +1260,20 @@ export async function epassportAdminReset(options = {}) {
   }
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
+    const cache = getEpassportCache(env, options);
     try {
       await storeWriteOr502(() => store.deleteDoc(CONFIG_ID));
       await storeWriteOr502(() => store.deleteDoc(STATE_ID));
+      // Both documents are gone; the cache now holds the empty values,
+      // so the next check/status needs no MongoDB read to learn that.
+      cache.config = emptyConfigEntry();
+      cache.state = emptyStateEntry();
       return await buildAdminStatus(env, options);
     } catch (err) {
+      // A half-finished reset may have deleted one document; drop the
+      // cache so the next use cold-loads whatever actually remains.
+      cache.config = null;
+      cache.state = null;
       if (err && Number.isInteger(err.status) && err.code) {
         return errorPayload(err.status, err.code, err.message);
       }

@@ -69,9 +69,20 @@ the stored session; Reset clears the panel config and the session.
 Status responses never contain the refresh token or check key.
 
 `EPASSPORT_REFRESH_TOKEN`, `EPASSPORT_PHONE` and `EPASSPORT_CHECK_KEY`
-still work as env fallback: a non-empty panel value wins per-field, read
-fresh on every check, and the env value applies when the panel field is
-empty. Rotated tokens are persisted back to MongoDB before use.
+still work as env fallback: a non-empty panel value wins per-field, and
+the env value applies when the panel field is empty.
+
+MongoDB is a cold-start load + write-back store for this route, not a
+per-check database hit: the panel config and token state are loaded once
+into memory, a check with a still-valid cached access token makes zero
+MongoDB calls, and MongoDB is written back only when tokens rotate
+(persisted before use) or the panel config changes. The cached config is
+reloaded after a 60-second TTL, so panel changes made in the other
+project appear within a minute; saving in this project's panel updates
+its cache immediately. When the cached access token has expired, the
+token state is re-read from MongoDB once before any refresh exchange (the
+other project may have rotated it), and once more if an exchange fails,
+before the seed-token retry.
 
 Use the **same `MONGODB_URI`** (and, when set, the **same
 `EPASSPORT_STATE_SECRET`**) in this project and in the Python project —

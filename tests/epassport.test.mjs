@@ -522,11 +522,19 @@ const MONGO_ENV = { MONGODB_URI: 'mongodb://localhost:27017/gemini_gateway' };
 
 function makeStore(initial = {}) {
   const docs = new Map(Object.entries(initial));
+  const counts = { load: {}, save: {}, delete: {} };
+  const bump = (kind, id) => { counts[kind][id] = (counts[kind][id] || 0) + 1; };
   return {
     docs,
-    loadDoc: async (id) => docs.get(id) ?? null,
-    saveDoc: async (id, doc) => { docs.set(id, doc); },
-    deleteDoc: async (id) => { docs.delete(id); },
+    counts,
+    resetCounts() {
+      for (const kind of Object.values(counts)) {
+        for (const id of Object.keys(kind)) delete kind[id];
+      }
+    },
+    loadDoc: async (id) => { bump('load', id); return docs.get(id) ?? null; },
+    saveDoc: async (id, doc) => { bump('save', id); docs.set(id, doc); },
+    deleteDoc: async (id) => { bump('delete', id); docs.delete(id); },
   };
 }
 
@@ -882,4 +890,275 @@ test('status refresh source falls back to the stored session', async () => {
   assert.equal(status.payload.refresh_token_source, 'state');
   assert.equal(status.payload.configured, true);
   assert.equal(status.payload.token_state_present, true);
+});
+
+// ---------------------------------------------------------------------------
+// In-memory cache: MongoDB is cold-start load + write-back, not per-check
+// ---------------------------------------------------------------------------
+const NO_MONGO_CALLS = { load: {}, save: {}, delete: {} };
+
+test('cache: second check within the TTL makes no MongoDB calls', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: validAccessDoc() });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+
+  const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(first.status, 200);
+  // Cold start loads the config and the token state once each.
+  assert.deepEqual(store.counts.load, { config: 1, active_session: 1 });
+  assert.deepEqual(store.counts.save, {});
+  assert.deepEqual(store.counts.delete, {});
+
+  store.resetCounts();
+  const second = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(second.status, 200);
+  assert.equal(second.payload.ok, true);
+  assert.deepEqual(store.counts, NO_MONGO_CALLS);
+  assert.equal(h.tokenCalls().length, 0);
+});
+
+test('cache: config reloads once after the 60s TTL, picking up other-project changes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  try {
+    const h = makeHarness();
+    const store = makeStore({
+      config: encodeConfigDoc(
+        { refresh_token: '', phone: '8801711111111', check_key: '' }, '',
+      ),
+      active_session: validAccessDoc(),
+    });
+    const options = { fetchImpl: h.options.fetchImpl, env: { ...MONGO_ENV }, store };
+    const lastPhone = () => h.portalCalls().filter((c) => c.method === 'PUT').at(-1).body.phoneNumber;
+
+    const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(first.status, 200);
+    assert.equal(lastPhone(), '8801711111111');
+
+    // The other project changes the panel phone in MongoDB.
+    store.docs.set('config', encodeConfigDoc(
+      { refresh_token: '', phone: '8801722222222', check_key: '' }, '',
+    ));
+
+    // Within the TTL the cached config is still served, zero MongoDB calls.
+    store.resetCounts();
+    const second = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(second.status, 200);
+    assert.equal(lastPhone(), '8801711111111');
+    assert.deepEqual(store.counts, NO_MONGO_CALLS);
+
+    // After the TTL the next check reloads the config exactly once (the
+    // still-valid cached access token needs no state read or write).
+    t.mock.timers.tick(61_000);
+    store.resetCounts();
+    const third = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(third.status, 200);
+    assert.equal(lastPhone(), '8801722222222');
+    assert.deepEqual(store.counts, {
+      load: { config: 1 },
+      save: {},
+      delete: {},
+    });
+    assert.equal(h.tokenCalls().length, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('cache: expired cached access re-reads MongoDB once and uses a fresher state, no exchange', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  try {
+    const h = makeHarness();
+    const store = makeStore({
+      active_session: {
+        _id: 'active_session',
+        state: {
+          refresh_token: 'refresh-stored',
+          access_token: 'access-stored',
+          access_expires_at: Date.now() / 1000 + 70,
+        },
+        updated_at: Date.now() / 1000,
+      },
+    });
+    const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+
+    const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(first.status, 200);
+    assert.equal(h.portalCalls()[0].headers.Authorization, 'Bearer access-stored');
+
+    // Cached access token ages past the usable window (config still
+    // within its TTL); meanwhile the other project rotated and saved a
+    // fresh access token to MongoDB.
+    t.mock.timers.tick(20_000);
+    store.docs.set('active_session', {
+      _id: 'active_session',
+      state: {
+        refresh_token: 'refresh-fresher',
+        access_token: 'access-fresher',
+        access_expires_at: Date.now() / 1000 + 600,
+      },
+      updated_at: Date.now() / 1000,
+    });
+
+    store.resetCounts();
+    const callsBefore = h.calls.length;
+    const second = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(second.status, 200);
+    assert.deepEqual(store.counts, {
+      load: { active_session: 1 },
+      save: {},
+      delete: {},
+    });
+    assert.equal(h.tokenCalls().length, 0);
+    assert.equal(h.calls[callsBefore].headers.Authorization, 'Bearer access-fresher');
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('cache: exchange persists the rotation and caches it for the next check', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc() });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+
+  const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(first.status, 200);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.deepEqual(store.counts.save, { active_session: 1 });
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
+  assert.equal(store.docs.get('active_session').state.access_token, 'access-new');
+
+  store.resetCounts();
+  const callsBefore = h.calls.length;
+  const second = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(second.status, 200);
+  assert.deepEqual(store.counts, NO_MONGO_CALLS);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.equal(h.calls[callsBefore].headers.Authorization, 'Bearer access-new');
+});
+
+test('cache: failed exchange re-reads MongoDB once and uses the state rotated meanwhile', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-bad') });
+  // While our exchange is in flight, the other project rotates and saves
+  // a fresh access token; our stored refresh token is now invalid.
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('/auth/v1/oauth/token')) {
+      store.docs.set('active_session', {
+        _id: 'active_session',
+        state: {
+          refresh_token: 'refresh-fresher',
+          access_token: 'access-fresher',
+          access_expires_at: Date.now() / 1000 + 600,
+        },
+        updated_at: Date.now() / 1000,
+      });
+    }
+    return h.options.fetchImpl(url, init);
+  };
+  const options = { fetchImpl, env: { ...BASE_ENV }, store };
+
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  // One failed exchange, then the re-read state is used: no seed retry,
+  // nothing written back.
+  assert.equal(h.tokenCalls().length, 1);
+  assert.deepEqual(store.counts.save, {});
+  assert.equal(store.counts.load.active_session, 2);
+  assert.equal(h.portalCalls()[0].headers.Authorization, 'Bearer access-fresher');
+});
+
+test('cache: admin save updates the cache immediately for the next check', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: validAccessDoc() });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+
+  const warm = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(warm.status, 200);
+
+  const saved = await epassportAdminSave(
+    { phone: '01711111111', check_key: 'panel-check-key' }, options,
+  );
+  assert.equal(saved.status, 200);
+
+  // The new phone and check key apply at once, with no MongoDB read to
+  // learn about them and no token exchange.
+  store.resetCounts();
+  const noKey = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(noKey.status, 401);
+  const good = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+  );
+  assert.equal(good.status, 200);
+  assert.deepEqual(store.counts, NO_MONGO_CALLS);
+  assert.equal(h.tokenCalls().length, 0);
+  assert.equal(
+    h.portalCalls().filter((c) => c.method === 'PUT').at(-1).body.phoneNumber,
+    '8801711111111',
+  );
+});
+
+test('cache: admin reset invalidates the cache immediately', async () => {
+  const h = makeHarness();
+  const store = makeStore({
+    config: encodeConfigDoc(
+      { refresh_token: 'panel-refresh-token', phone: '8801711111111', check_key: 'panel-check-key' },
+      '',
+    ),
+    active_session: validAccessDoc(),
+  });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...MONGO_ENV }, store };
+
+  const warm = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+  );
+  assert.equal(warm.status, 200);
+
+  const reset = await epassportAdminReset(options);
+  assert.equal(reset.status, 200);
+  assert.equal(store.docs.size, 0);
+
+  store.resetCounts();
+  const callsBefore = h.calls.length;
+  const check = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(check.status, 500);
+  assert.equal(check.payload.code, 'not_configured');
+  assert.deepEqual(store.counts, NO_MONGO_CALLS);
+  assert.equal(h.calls.length, callsBefore);
+});
+
+test('cache: config reload failure after the TTL keeps serving the cached config', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  try {
+    const h = makeHarness();
+    const store = makeStore({
+      config: encodeConfigDoc(
+        { refresh_token: '', phone: '8801711111111', check_key: 'panel-check-key' }, '',
+      ),
+      active_session: validAccessDoc(),
+    });
+    const options = { fetchImpl: h.options.fetchImpl, env: { ...MONGO_ENV }, store };
+
+    const warm = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+    );
+    assert.equal(warm.status, 200);
+
+    // MongoDB becomes unreachable and the config TTL expires: the gate
+    // still applies to the previously loaded config (no bypass), and a
+    // correctly keyed check still runs on the cached access token.
+    t.mock.timers.tick(61_000);
+    store.loadDoc = async () => { throw new Error('connect failed'); };
+    const noKey = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(noKey.status, 401);
+    const good = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+    );
+    assert.equal(good.status, 200);
+    assert.equal(h.tokenCalls().length, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
