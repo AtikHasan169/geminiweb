@@ -157,6 +157,12 @@ test('playground output shows clean answer, raw collapsed', () => {
   assert.match(pg, /<details className="group">/);
   assert.match(pg, /Raw response/);
   assert.match(pg, /Copy raw/);
+  // Send Request box sits directly above Output (top of the response
+  // pane), with exactly one send control.
+  const sendAt = pg.indexOf('Send Request box, directly above Output');
+  const outputAt = pg.indexOf("['pretty', 'Output']");
+  assert.ok(sendAt > 0 && outputAt > sendAt);
+  assert.equal(pg.match(/onClick=\{\(\) => void handleSendRequest\(\)\}/g).length, 1);
 });
 
 test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () => {
