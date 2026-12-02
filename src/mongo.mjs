@@ -152,6 +152,12 @@ export async function getMongoClient(env = process.env, options = {}) {
   if (!uri) return null;
   const dbName = options.dbName || resolveMongoDbName(env, uri);
   if (clientCache && clientCache.uri === uri && clientCache.dbName === dbName) {
+    // A concurrent caller may arrive while the first connect is still
+    // in flight: the cache then holds only {uri, dbName, pending} with
+    // no db yet. Await that same connect instead of returning the
+    // half-built entry (which crashed callers on resolved.db.collection
+    // at boot when cookie + usage cold loads raced).
+    if (clientCache.pending) return clientCache.pending;
     return clientCache;
   }
   const pending = (async () => {

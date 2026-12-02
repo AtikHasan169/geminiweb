@@ -248,6 +248,62 @@ test('usage cold load from MongoDB + debounced background write-back', async () 
   assert.equal(store.state.saves[0].doc.state.global.requestsToday, 4);
 });
 
+test('concurrent cold loads share one in-flight Mongo connect (boot race)', async () => {
+  // Regression: at boot, cookie sync and usage cold load call into the
+  // shared Mongo client concurrently. The second caller used to receive
+  // the half-built cache entry ({uri, dbName, pending}, no db) and crash
+  // with "Cannot read properties of undefined (reading 'collection')",
+  // silently dropping usage to the file store.
+  await mongo.resetMongoClientCache();
+  const docs = new Map([
+    ['usage_limits:gateway_usage_state', { _id: 'gateway_usage_state', state: usageState(7) }],
+  ]);
+  let connects = 0;
+  class FakeMongoClient {
+    async connect() {
+      connects += 1;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    db() {
+      return {
+        collection: (name) => ({
+          findOne: async ({ _id }) => docs.get(`${name}:${_id}`) || null,
+          replaceOne: async ({ _id }, doc) => { docs.set(`${name}:${_id}`, doc); },
+          deleteOne: async ({ _id }) => { docs.delete(`${name}:${_id}`); },
+        }),
+      };
+    }
+    async close() {}
+  }
+  const env = { MONGODB_URI: 'mongodb://fake/gemini_gateway' };
+  const usage = new Usage({
+    file: path.join(tmpDir, 'usage-race.json'),
+    env,
+    MongoClient: FakeMongoClient,
+    debounceMs: 5,
+  });
+  // Cookie-style collection fetch and usage init race the first connect.
+  const [cookieCollection, snap] = await Promise.all([
+    mongo.getMongoCollection('cookie_sessions', env, { MongoClient: FakeMongoClient }),
+    usage.init(),
+  ]);
+  assert.equal(cookieCollection.findOne.length >= 0, true);
+  assert.equal(snap.storageBackend, 'mongodb');
+  assert.equal(snap.mongoConnected, true);
+  assert.equal(snap.mongoError, null);
+  assert.equal(snap.config.rpmLimit, 7);
+  assert.equal(snap.global.requestsToday, 3);
+  assert.equal(connects, 1);
+  // Write-back through the same shared client works after the race.
+  usage.recordCompleted('gemini-3.6-flash', 10, 5, 0);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    docs.get('usage_limits:gateway_usage_state').state.global.requestsToday,
+    4,
+  );
+  await mongo.resetMongoClientCache();
+});
+
 test('usage admin config/reset await the MongoDB write', async () => {
   const file = path.join(tmpDir, 'usage-admin.json');
   const store = mockStore(null);
