@@ -23,7 +23,8 @@ whole point — the Python reimplementation's image path hangs.
 | `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
 | `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
-| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; session state in MongoDB, optional `x-epassport-key` gate) |
+| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
+| `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
 
 Auth: `Authorization: Bearer <APP_PASSWORD>`, `X-API-Key`, or `?key=`.
 When no `APP_PASSWORD` is set, no auth is required.
@@ -46,28 +47,36 @@ returns `200 {"ok": true, "result": {"status": "PASSED", "fullName": …,
 `{"ok": false, "error": …, "code": …}` with `400 bad_request`,
 `401 unauthorized`, `500 not_configured` or `502 upstream_error`.
 
-Configuration (Railway variables; see `.env.example`):
+Configuration: in Railway, set only these variables for this route (see
+`.env.example`):
 
-- `MONGODB_URI` — **required** for this route. Holds the e-Passport
-  session state (collection `epassport_session`, document
+- `MONGODB_URI` — **required**. Holds the panel configuration and the
+  session state (collection `epassport_session`, documents `config` and
   `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted. The
   database name comes from `MONGODB_DB_NAME` / `MONGODB_DATABASE`, else
-  the URI path, else `gemini_gateway`.
-- `EPASSPORT_PHONE` — **required** for this route. Mobile number saved
-  on the check draft (`01…`, `+8801…` and `8801…` forms accepted).
-- `EPASSPORT_REFRESH_TOKEN` — seed refresh token, used when MongoDB has
-  no usable session yet (and retried once if the stored token stops
-  working). Rotated tokens are persisted back to MongoDB before use, so
-  this is normally set once.
+  the URI path, else `gemini_gateway`. The MongoDB URI itself cannot be
+  stored in MongoDB, so it stays a Railway variable.
 - `EPASSPORT_STATE_SECRET` — optional but recommended. When set, the
-  session state in MongoDB is stored AES-256-GCM encrypted instead of
-  plain.
-- `EPASSPORT_CHECK_KEY` — optional. When set, requests must send it in
-  the `x-epassport-key` header.
+  panel config and session state in MongoDB are stored AES-256-GCM
+  encrypted; without it they are stored plain in your own MongoDB.
 
-Use the **same `MONGODB_URI` and the same `EPASSPORT_STATE_SECRET`** in
-this project and in the Python project — the stored session format is
-shared byte-compatibly, so both projects use (and rotate) one session.
+Everything else is set in the admin panel (Admin → e-Passport NID, or
+`GET/POST /api/admin/epassport` + `POST /api/admin/epassport/reset`,
+admin only): the refresh-token seed, the phone number saved on the check
+draft, and the optional check key requests must send in the
+`x-epassport-key` header. Saving or clearing the refresh token deletes
+the stored session; Reset clears the panel config and the session.
+Status responses never contain the refresh token or check key.
+
+`EPASSPORT_REFRESH_TOKEN`, `EPASSPORT_PHONE` and `EPASSPORT_CHECK_KEY`
+still work as env fallback: a non-empty panel value wins per-field, read
+fresh on every check, and the env value applies when the panel field is
+empty. Rotated tokens are persisted back to MongoDB before use.
+
+Use the **same `MONGODB_URI`** (and, when set, the **same
+`EPASSPORT_STATE_SECRET`**) in this project and in the Python project —
+the stored config/session format is shared byte-compatibly, so both
+projects use (and rotate) one session and one panel configuration.
 Never commit real values for any of these.
 
 ## Models
@@ -102,10 +111,11 @@ sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
    - `GEMINIWEB_DATA_DIR=/data` — set when a volume is attached.
-   - For `POST /api/nid/epassport`: `MONGODB_URI` and `EPASSPORT_PHONE`
-     (required for that route), plus `EPASSPORT_REFRESH_TOKEN` (seed),
-     `EPASSPORT_STATE_SECRET` and `EPASSPORT_CHECK_KEY` (optional) —
-     see the e-Passport section above.
+   - For `POST /api/nid/epassport`: only `MONGODB_URI` (required for
+     that route, same value in both projects) plus optional
+     `EPASSPORT_STATE_SECRET` (same value in both projects). The refresh
+     token, phone and check key are set in Admin → e-Passport NID — see
+     the e-Passport section above.
 4. Optional but recommended: add a **Volume** mounted at `/data` so the
    Google cookie survives redeploys. Without it, re-paste the cookie after
    each deploy.
@@ -133,7 +143,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
 - `src/images.mjs` — image input normalisation, multipart parsing
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
-- `src/epassport.mjs` — e-Passport NID check, MongoDB session state (plain or AES-256-GCM encrypted)
+- `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
 - `src/http.mjs` — small HTTP helpers
 - `public/` — playground SPA (vanilla JS, no build step)
 - `scripts/download-binary.mjs` — binary download (build-time + fallback)

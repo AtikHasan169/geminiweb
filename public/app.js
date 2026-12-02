@@ -29,7 +29,11 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = JSON.parse(text); } catch { data = { _raw: text }; }
   if (!res.ok) {
-    const err = new Error(data?.detail || data?.error?.message || `HTTP ${res.status}`);
+    const err = new Error(
+      data?.detail
+      || (typeof data?.error === 'string' ? data.error : data?.error?.message)
+      || `HTTP ${res.status}`,
+    );
     err.status = res.status;
     err.data = data;
     throw err;
@@ -421,12 +425,61 @@ $('cookieMode').addEventListener('change', () => {
   $('cookieHeaderLabel').classList.toggle('hidden', pair);
 });
 
+function renderEpassportStatus(s) {
+  const mongo = !s.mongo_configured ? 'MongoDB not configured'
+    : s.mongo_reachable === false ? 'MongoDB unreachable'
+    : 'MongoDB connected';
+  const refresh = s.has_refresh_token
+    ? `refresh token saved (${s.refresh_token_source})`
+    : 'refresh token not saved';
+  const phone = s.phone ? `phone ${s.phone} (${s.phone_source})` : 'phone not set';
+  const checkKey = s.has_check_key
+    ? `check key saved (${s.check_key_source})`
+    : 'no check key';
+  const session = s.token_state_present ? 'session stored' : 'no stored session';
+  const expiry = s.access_expires_at
+    ? ` · access token expires ${new Date(s.access_expires_at * 1000).toLocaleString()}`
+    : '';
+  $('epassportStatus').textContent =
+    `${s.configured ? 'Configured' : 'Not configured'} · ${mongo} · ${refresh} · ${phone} · ${checkKey} · ${session}${expiry}`;
+  const warning = !s.mongo_configured
+    ? 'MongoDB is not configured: set the same MONGODB_URI in Railway in both projects, then save the refresh token, phone and check key here.'
+    : s.error || '';
+  $('epassportWarning').textContent = warning;
+  $('epassportWarning').classList.toggle('hidden', !warning);
+  $('epassportEncryption').textContent = s.encryption_on
+    ? 'Encryption on: the panel config and session are stored AES-256-GCM encrypted in MongoDB.'
+    : 'Encryption off: the panel config and session are stored plain in your MongoDB; set EPASSPORT_STATE_SECRET (same value in both projects) to encrypt them.';
+  // Secret inputs are never prefilled; the placeholder says whether a
+  // value is already saved. The phone is prefilled with the effective one.
+  $('epassportRefreshToken').placeholder = s.has_refresh_token
+    ? `Saved (${s.refresh_token_source}) — leave blank to keep`
+    : 'Not saved — paste refresh token';
+  $('epassportCheckKey').placeholder = s.has_check_key
+    ? `Saved (${s.check_key_source}) — leave blank to keep`
+    : 'Not saved — optional check key';
+  $('epassportPhone').value = s.phone || '';
+  $('saveEpassportBtn').disabled = !s.mongo_configured;
+  $('resetEpassportBtn').disabled = !s.mongo_configured;
+}
+
+async function loadEpassportStatus() {
+  const s = await api('/api/admin/epassport');
+  renderEpassportStatus(s);
+  return s;
+}
+
 async function loadAdmin() {
   try {
     const s = await api('/api/admin/cookies');
     $('cookieStatus').textContent = JSON.stringify(s, null, 2);
   } catch (err) {
     $('cookieStatus').textContent = `Error: ${err.message}`;
+  }
+  try {
+    await loadEpassportStatus();
+  } catch (err) {
+    $('epassportStatus').textContent = `Error: ${err.message}`;
   }
   try {
     const b = await api('/api/backend/status');
@@ -484,6 +537,44 @@ $('deleteCookieBtn').addEventListener('click', async () => {
     await loadAdmin();
   } catch (err) {
     $('cookieMsg').textContent = `Failed: ${err.message}`;
+  }
+});
+
+$('saveEpassportBtn').addEventListener('click', async () => {
+  // Phone is always sent; secrets only when typed (blank keeps the saved
+  // value on the server).
+  const body = { phone: $('epassportPhone').value.trim() };
+  const refreshToken = $('epassportRefreshToken').value.trim();
+  if (refreshToken) body.refresh_token = refreshToken;
+  const checkKey = $('epassportCheckKey').value.trim();
+  if (checkKey) body.check_key = checkKey;
+  $('epassportMsg').textContent = 'Saving…';
+  try {
+    await api('/api/admin/epassport', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    $('epassportRefreshToken').value = '';
+    $('epassportCheckKey').value = '';
+    await loadEpassportStatus();
+    $('epassportMsg').textContent = 'Saved.';
+  } catch (err) {
+    $('epassportMsg').textContent = `Failed: ${err.message}`;
+  }
+});
+
+$('resetEpassportBtn').addEventListener('click', async () => {
+  if (!confirm('Reset the e-Passport panel config and stored session? Env fallback values will apply again.')) return;
+  $('epassportMsg').textContent = 'Resetting…';
+  try {
+    await api('/api/admin/epassport/reset', { method: 'POST' });
+    $('epassportRefreshToken').value = '';
+    $('epassportCheckKey').value = '';
+    await loadEpassportStatus();
+    $('epassportMsg').textContent = 'Reset.';
+  } catch (err) {
+    $('epassportMsg').textContent = `Failed: ${err.message}`;
   }
 });
 

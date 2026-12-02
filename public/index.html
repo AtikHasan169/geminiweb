@@ -149,7 +149,10 @@ POST /api/admin/usage/config | /api/admin/usage/reset
 GET  /api/admin/cookies              cookie status (admin only)
 POST /api/admin/cookies              {mode: "header"|"pair", cookie_header | secure_1psid + secure_1psidts, auth_user}
 POST /api/admin/cookies/refresh
-DELETE /api/admin/cookies</pre>
+DELETE /api/admin/cookies
+GET  /api/admin/epassport            e-Passport panel config status (admin only, no secret values)
+POST /api/admin/epassport            {refresh_token?, phone?, check_key?} — omitted keeps, empty clears
+POST /api/admin/epassport/reset      clear panel config + stored session</pre>
         <h3>Identity check (no auth — OCR calls are usage-counted)</h3>
         <pre>GET  /api/nid/health | /api/brn/health
 POST /api/nid/start   → {session_id, captcha_image}
@@ -193,6 +196,27 @@ POST /api/brn/start | /api/brn/guess | /api/brn/validate (brn instead of nid)</p
           <pre id="cookieStatus" class="response">—</pre>
         </div>
         <div class="card">
+          <h2>e-Passport NID</h2>
+          <p class="muted">Refresh token, phone and optional check key for <code>POST /api/nid/epassport</code>, stored in MongoDB and shared with the Python project. Panel values win over the env fallback (<code>EPASSPORT_REFRESH_TOKEN</code> / <code>EPASSPORT_PHONE</code> / <code>EPASSPORT_CHECK_KEY</code>).</p>
+          <p id="epassportStatus" class="muted">—</p>
+          <p id="epassportWarning" class="error hidden"></p>
+          <label>Refresh token
+            <input id="epassportRefreshToken" type="password" autocomplete="off" placeholder="Not saved — paste refresh token">
+          </label>
+          <label>Phone
+            <input id="epassportPhone" type="text" inputmode="tel" autocomplete="off" placeholder="01… or 8801…">
+          </label>
+          <label>Check key <span class="muted">(optional, sent as x-epassport-key)</span>
+            <input id="epassportCheckKey" type="password" autocomplete="off" placeholder="Not saved — optional check key">
+          </label>
+          <p class="muted">Leave the refresh token / check key blank to keep the saved values. The phone shows the effective value and is always saved; clearing it removes the panel phone (an env phone may still apply). Reset clears the panel config and the stored session. <span id="epassportEncryption"></span></p>
+          <div class="row">
+            <button id="saveEpassportBtn" class="btn primary">Save</button>
+            <button id="resetEpassportBtn" class="btn danger">Reset</button>
+          </div>
+          <p id="epassportMsg" class="muted"></p>
+        </div>
+        <div class="card">
           <h2>Backend &amp; usage</h2>
           <p class="muted">Backend: gemini-web2api-go <span id="backendVersion">…</span> — <span id="backendStatus">…</span></p>
           <pre id="usageBox" class="response">—</pre>
@@ -213,7 +237,10 @@ POST /api/brn/start | /api/brn/guess | /api/brn/validate (brn instead of nid)</p
           <li>Set variables (Variables tab):
             <pre>APP_PASSWORD=your-strong-password
 IDENTITY_SESSION_SECRET=another-random-secret   (optional, falls back to APP_PASSWORD)
-GEMINIWEB_DATA_DIR=/data</pre>
+GEMINIWEB_DATA_DIR=/data
+MONGODB_URI=…                                   (e-Passport NID only; same value in both projects)
+EPASSPORT_STATE_SECRET=…                        (optional; same value in both projects)</pre>
+            For e-Passport NID those are the only Railway variables — set the refresh token, phone and check key in Admin → e-Passport NID.
           </li>
           <li>Optional but recommended: add a <strong>Volume</strong> mounted at <code>/data</code> so the Google cookie survives redeploys. Without it, re-paste the cookie after each deploy.</li>
           <li>Deploy. Open the Railway domain — the playground loads. Sign in with <code>APP_PASSWORD</code>.</li>

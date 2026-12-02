@@ -3,8 +3,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  decodeConfigDoc,
   decodeStateDoc,
+  encodeConfigDoc,
   encodeStateDoc,
+  epassportAdminReset,
+  epassportAdminSave,
+  epassportAdminStatus,
   epassportNidCheck,
   normalizePhone,
   resolveMongoDbName,
@@ -508,4 +513,373 @@ test('phone normalization and Mongo DB name resolution', () => {
   );
   assert.equal(resolveMongoDbName({}, 'mongodb://localhost:27017'), 'gemini_gateway');
   assert.equal(resolveMongoDbName({}, 'mongodb+srv://host.example.net/?retryWrites=true'), 'gemini_gateway');
+});
+
+// ---------------------------------------------------------------------------
+// Admin-panel configuration (config document beside active_session)
+// ---------------------------------------------------------------------------
+const MONGO_ENV = { MONGODB_URI: 'mongodb://localhost:27017/gemini_gateway' };
+
+function makeStore(initial = {}) {
+  const docs = new Map(Object.entries(initial));
+  return {
+    docs,
+    loadDoc: async (id) => docs.get(id) ?? null,
+    saveDoc: async (id, doc) => { docs.set(id, doc); },
+    deleteDoc: async (id) => { docs.delete(id); },
+  };
+}
+
+test('admin save -> check uses panel refresh token, phone and check key', async () => {
+  const h = makeHarness();
+  const store = makeStore();
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...MONGO_ENV }, store };
+
+  const saved = await epassportAdminSave(
+    {
+      refresh_token: 'panel-refresh-token',
+      phone: '01711111111',
+      check_key: 'panel-check-key',
+    },
+    options,
+  );
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.configured, true);
+  assert.equal(saved.payload.mongo_configured, true);
+  assert.equal(saved.payload.mongo_reachable, true);
+  assert.equal(saved.payload.encryption_on, false);
+  assert.equal(saved.payload.has_refresh_token, true);
+  assert.equal(saved.payload.refresh_token_source, 'panel');
+  assert.equal(saved.payload.phone, '8801711111111');
+  assert.equal(saved.payload.phone_source, 'panel');
+  assert.equal(saved.payload.has_check_key, true);
+  assert.equal(saved.payload.check_key_source, 'panel');
+  assert.equal(saved.payload.token_state_present, false);
+  assert.equal(typeof saved.payload.config_updated_at, 'number');
+
+  const configDoc = store.docs.get('config');
+  assert.equal(configDoc._id, 'config');
+  assert.deepEqual(configDoc.config, {
+    refresh_token: 'panel-refresh-token',
+    phone: '8801711111111',
+    check_key: 'panel-check-key',
+  });
+  assert.equal(typeof configDoc.updated_at, 'number');
+
+  // The panel check key gates the check.
+  const noKey = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(noKey.status, 401);
+  const wrongKey = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'wrong-key' },
+  );
+  assert.equal(wrongKey.status, 401);
+  assert.equal(h.calls.length, 0);
+
+  const good = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+  );
+  assert.equal(good.status, 200);
+  assert.equal(good.payload.ok, true);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.ok(String(h.tokenCalls()[0].body).includes('refresh_token=panel-refresh-token'));
+  assert.equal(
+    h.portalCalls().find((c) => c.method === 'PUT').body.phoneNumber,
+    '8801711111111',
+  );
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
+});
+
+test('admin status and save responses never leak the refresh token or check key', async () => {
+  const store = makeStore();
+  const options = { env: { ...MONGO_ENV }, store };
+  const saved = await epassportAdminSave(
+    {
+      refresh_token: 'panel-refresh-token',
+      phone: '01711111111',
+      check_key: 'panel-check-key',
+    },
+    options,
+  );
+  const status = await epassportAdminStatus(options);
+  for (const payload of [saved.payload, status.payload]) {
+    const text = JSON.stringify(payload);
+    assert.ok(!text.includes('panel-refresh-token'));
+    assert.ok(!text.includes('panel-check-key'));
+  }
+});
+
+test('admin reset clears panel config and stored session', async () => {
+  const h = makeHarness();
+  const store = makeStore({
+    config: encodeConfigDoc(
+      { refresh_token: 'panel-refresh-token', phone: '8801711111111', check_key: 'panel-check-key' },
+      '',
+    ),
+    active_session: validAccessDoc(),
+  });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...MONGO_ENV }, store };
+  const reset = await epassportAdminReset(options);
+  assert.equal(reset.status, 200);
+  assert.equal(store.docs.size, 0);
+  assert.equal(reset.payload.configured, false);
+  assert.equal(reset.payload.has_refresh_token, false);
+  assert.equal(reset.payload.refresh_token_source, null);
+  assert.equal(reset.payload.phone, '');
+  assert.equal(reset.payload.phone_source, null);
+  assert.equal(reset.payload.has_check_key, false);
+  assert.equal(reset.payload.token_state_present, false);
+  assert.equal(reset.payload.config_updated_at, null);
+
+  const check = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+  assert.equal(check.status, 500);
+  assert.equal(check.payload.code, 'not_configured');
+  assert.equal(h.calls.length, 0);
+});
+
+test('env fallback applies per-field when panel values are empty', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-bad') });
+  const env = { ...BASE_ENV, EPASSPORT_CHECK_KEY: 'env-check-key' };
+  const options = { fetchImpl: h.options.fetchImpl, env, store };
+
+  const status = await epassportAdminStatus(options);
+  assert.equal(status.payload.configured, true);
+  assert.equal(status.payload.refresh_token_source, 'env');
+  assert.equal(status.payload.phone, '01700000000');
+  assert.equal(status.payload.phone_source, 'env');
+  assert.equal(status.payload.check_key_source, 'env');
+  assert.equal(status.payload.token_state_present, true);
+  assert.equal(typeof status.payload.token_state_updated_at, 'number');
+  assert.equal(typeof status.payload.access_expires_at, 'number');
+
+  // Saving only the phone keeps the env refresh seed / check key and does
+  // not delete the stored session.
+  const saved = await epassportAdminSave({ phone: '01722222222' }, options);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.phone, '8801722222222');
+  assert.equal(saved.payload.phone_source, 'panel');
+  assert.equal(saved.payload.refresh_token_source, 'env');
+  assert.equal(saved.payload.check_key_source, 'env');
+  assert.ok(store.docs.has('active_session'));
+
+  // Stored refresh fails, env seed is retried, panel phone is used.
+  const check = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'env-check-key' },
+  );
+  assert.equal(check.status, 200);
+  assert.equal(h.tokenCalls().length, 2);
+  assert.equal(
+    h.portalCalls().find((c) => c.method === 'PUT').body.phoneNumber,
+    '8801722222222',
+  );
+});
+
+test('admin save/reset without MongoDB is 500; status reports env info', async () => {
+  const env = {
+    EPASSPORT_PHONE: '01700000000',
+    EPASSPORT_REFRESH_TOKEN: 'env-refresh-seed',
+    EPASSPORT_CHECK_KEY: 'env-check-key',
+  };
+  const saved = await epassportAdminSave({ phone: '01711111111' }, { env });
+  assert.equal(saved.status, 500);
+  assert.equal(saved.payload.code, 'not_configured');
+  assert.ok(saved.payload.error.includes('MONGODB_URI'));
+
+  const reset = await epassportAdminReset({ env });
+  assert.equal(reset.status, 500);
+  assert.equal(reset.payload.code, 'not_configured');
+  assert.ok(reset.payload.error.includes('MONGODB_URI'));
+
+  const status = await epassportAdminStatus({ env });
+  assert.equal(status.status, 200);
+  assert.equal(status.payload.configured, false);
+  assert.equal(status.payload.mongo_configured, false);
+  assert.equal(status.payload.mongo_reachable, null);
+  assert.equal(status.payload.refresh_token_source, 'env');
+  assert.equal(status.payload.phone, '01700000000');
+  assert.equal(status.payload.phone_source, 'env');
+  assert.equal(status.payload.check_key_source, 'env');
+  assert.equal(status.payload.token_state_present, false);
+  assert.ok(!JSON.stringify(status.payload).includes('env-refresh-seed'));
+  assert.ok(!JSON.stringify(status.payload).includes('env-check-key'));
+});
+
+test('saving or clearing the refresh token deletes the old session; omitted fields are unchanged', async () => {
+  const store = makeStore({ active_session: validAccessDoc() });
+  const options = { env: { ...MONGO_ENV }, store };
+  await epassportAdminSave(
+    { refresh_token: 'first-panel-token', phone: '01711111111', check_key: 'panel-check-key' },
+    options,
+  );
+  assert.equal(store.docs.has('active_session'), false);
+
+  // Omitted refresh_token/check_key stay; session is left alone.
+  store.docs.set('active_session', validAccessDoc());
+  const phoneOnly = await epassportAdminSave({ phone: '01733333333' }, options);
+  assert.equal(phoneOnly.payload.refresh_token_source, 'panel');
+  assert.equal(phoneOnly.payload.check_key_source, 'panel');
+  assert.equal(store.docs.get('config').config.refresh_token, 'first-panel-token');
+  assert.equal(store.docs.get('config').config.check_key, 'panel-check-key');
+  assert.ok(store.docs.has('active_session'));
+
+  // A new refresh token clears the old session again.
+  const replaced = await epassportAdminSave({ refresh_token: 'second-panel-token' }, options);
+  assert.equal(replaced.payload.token_state_present, false);
+  assert.equal(store.docs.has('active_session'), false);
+  assert.equal(store.docs.get('config').config.refresh_token, 'second-panel-token');
+
+  // Empty/null clears a field; clearing the refresh token also deletes
+  // the session.
+  store.docs.set('active_session', validAccessDoc());
+  const cleared = await epassportAdminSave(
+    { refresh_token: '', phone: null, check_key: '' },
+    options,
+  );
+  assert.equal(cleared.payload.has_refresh_token, false);
+  assert.equal(cleared.payload.phone, '');
+  assert.equal(cleared.payload.has_check_key, false);
+  assert.equal(store.docs.has('active_session'), false);
+  assert.deepEqual(store.docs.get('config').config, {
+    refresh_token: '',
+    phone: '',
+    check_key: '',
+  });
+});
+
+test('admin save validation errors are 400 and change nothing', async () => {
+  const store = makeStore();
+  const options = { env: { ...MONGO_ENV }, store };
+  for (const body of [
+    { refresh_token: 'short' },
+    { refresh_token: 'has space in token' },
+    { refresh_token: ' trailing-space ' },
+    { refresh_token: 12345678 },
+    { phone: '12345' },
+    { phone: '+441234567890' },
+    { phone: '88017abc11111' },
+    { phone: 8801711111111 },
+    { check_key: 'x'.repeat(201) },
+    { check_key: 42 },
+    null,
+    [],
+    'nope',
+  ]) {
+    const { status, payload } = await epassportAdminSave(body, options);
+    assert.equal(status, 400, JSON.stringify(body));
+    assert.equal(payload.ok, false);
+    assert.equal(payload.code, 'bad_request');
+  }
+  assert.equal(store.docs.size, 0);
+
+  // Boundary values are accepted.
+  const ok = await epassportAdminSave(
+    {
+      refresh_token: '12345678',
+      phone: '+880 1711-111111',
+      check_key: 'x'.repeat(200),
+    },
+    options,
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(store.docs.get('config').config.phone, '8801711111111');
+});
+
+test('encrypted panel config round-trips and the check uses it', async () => {
+  const h = makeHarness();
+  const store = makeStore();
+  const env = { ...MONGO_ENV, EPASSPORT_STATE_SECRET: 'fake-state-secret' };
+  const options = { fetchImpl: h.options.fetchImpl, env, store };
+  const saved = await epassportAdminSave(
+    {
+      refresh_token: 'panel-refresh-token',
+      phone: '01711111111',
+      check_key: 'panel-check-key',
+    },
+    options,
+  );
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.encryption_on, true);
+  const configDoc = store.docs.get('config');
+  assert.equal(typeof configDoc.blob, 'string');
+  assert.equal(configDoc.config, undefined);
+  assert.deepEqual(decodeConfigDoc(configDoc, 'fake-state-secret'), {
+    refresh_token: 'panel-refresh-token',
+    phone: '8801711111111',
+    check_key: 'panel-check-key',
+  });
+  assert.ok(!JSON.stringify(saved.payload).includes('panel-refresh-token'));
+
+  const check = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+  );
+  assert.equal(check.status, 200);
+  assert.equal(typeof store.docs.get('active_session').blob, 'string');
+});
+
+test('undecryptable config blob: status reports error, check is 500, reset recovers', async () => {
+  const h = makeHarness();
+  const store = makeStore({
+    config: encodeConfigDoc(
+      { refresh_token: 'panel-refresh-token', phone: '8801711111111', check_key: 'panel-check-key' },
+      'other-secret',
+    ),
+  });
+  const env = { ...MONGO_ENV, EPASSPORT_STATE_SECRET: 'fake-state-secret' };
+  const options = { fetchImpl: h.options.fetchImpl, env, store };
+
+  const status = await epassportAdminStatus(options);
+  assert.equal(status.status, 200);
+  assert.equal(status.payload.configured, false);
+  assert.equal(status.payload.mongo_reachable, true);
+  assert.equal(typeof status.payload.error, 'string');
+  assert.equal(typeof status.payload.config_updated_at, 'number');
+  assert.ok(!JSON.stringify(status.payload).includes('panel-refresh-token'));
+
+  const check = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'panel-check-key' },
+  );
+  assert.equal(check.status, 500);
+  assert.equal(check.payload.code, 'not_configured');
+  assert.equal(h.calls.length, 0);
+
+  const reset = await epassportAdminReset(options);
+  assert.equal(reset.status, 200);
+  assert.equal(store.docs.size, 0);
+});
+
+test('config load failure is 502 before the check; status stays 200 unreachable', async () => {
+  const h = makeHarness();
+  const store = {
+    loadDoc: async () => { throw new Error('connect failed'); },
+    saveDoc: async () => { throw new Error('connect failed'); },
+    deleteDoc: async () => { throw new Error('connect failed'); },
+  };
+  const env = { ...BASE_ENV, EPASSPORT_CHECK_KEY: 'env-check-key' };
+  const options = { fetchImpl: h.options.fetchImpl, env, store };
+
+  // Even with the correct env key, a possible panel key must not be
+  // bypassed when the config cannot be loaded.
+  const check = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'env-check-key' },
+  );
+  assert.equal(check.status, 502);
+  assert.equal(check.payload.code, 'upstream_error');
+  assert.equal(h.calls.length, 0);
+
+  const status = await epassportAdminStatus(options);
+  assert.equal(status.status, 200);
+  assert.equal(status.payload.mongo_configured, true);
+  assert.equal(status.payload.mongo_reachable, false);
+  assert.equal(status.payload.configured, false);
+  assert.equal(status.payload.phone, '01700000000');
+});
+
+test('status refresh source falls back to the stored session', async () => {
+  const store = makeStore({ active_session: expiredAccessDoc() });
+  const env = { ...MONGO_ENV, EPASSPORT_PHONE: '01700000000' };
+  const status = await epassportAdminStatus({ env, store });
+  assert.equal(status.payload.has_refresh_token, true);
+  assert.equal(status.payload.refresh_token_source, 'state');
+  assert.equal(status.payload.configured, true);
+  assert.equal(status.payload.token_state_present, true);
 });

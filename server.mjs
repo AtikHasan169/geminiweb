@@ -39,7 +39,12 @@ import {
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
 import { corsHeaders, errorDetail, errorStatus, parseJsonBody, rateLimitHeaders, readBody, relaySse, sendError, sendJson } from './src/http.mjs';
-import { epassportNidCheck } from './src/epassport.mjs';
+import {
+  epassportAdminReset,
+  epassportAdminSave,
+  epassportAdminStatus,
+  epassportNidCheck,
+} from './src/epassport.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -373,6 +378,35 @@ async function route(req, res) {
     sendJson(res, 200, result, cors);
     return;
   }
+
+  // -- e-Passport NID admin (panel config in MongoDB; status never
+  //    contains secret values) --------------------------------------------
+  if (method === 'GET' && pathname === '/api/admin/epassport') {
+    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    const { status, payload } = await epassportAdminStatus();
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'POST' && pathname === '/api/admin/epassport') {
+    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await epassportAdminSave(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'POST' && pathname === '/api/admin/epassport/reset') {
+    if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
+    const { status, payload } = await epassportAdminReset();
+    sendJson(res, status, payload, cors);
+    return;
+  }
   if (method === 'GET' && pathname === '/api/backend/status') {
     if (!adminOnly(req, url)) { unauthorized(res, cors); return; }
     const backend = await backendStatus();
@@ -598,7 +632,8 @@ async function route(req, res) {
     return;
   }
   // e-Passport NID check: {nid, dob} or {nid, day, month, year}. Optional
-  // x-epassport-key gate (EPASSPORT_CHECK_KEY); session state in MongoDB.
+  // x-epassport-key gate (panel check key, else EPASSPORT_CHECK_KEY);
+  // panel config + session state in MongoDB.
   if (pathname === '/api/nid/epassport' && method === 'POST') {
     let body;
     try {
