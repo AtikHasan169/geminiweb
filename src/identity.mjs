@@ -340,11 +340,26 @@ function detectImageMime(buf) {
   return 'image/png';
 }
 
-export async function brnStart() {
+// BDRIS (behind F5) only serves the real captcha to browser-like requests
+// carrying the homepage session cookies; a bare Node fetch gets a reduced
+// cookie set and the image endpoint answers a 1,237-byte black/red-X
+// placeholder GIF with HTTP 200. Browser headers on BOTH requests + the
+// full cookie jar are required, and a placeholder-sized image must never
+// be returned as a successful captcha.
+const BRN_BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Origin: BRN_BASE_URL,
+  Referer: `${BRN_BASE_URL}/`,
+};
+const BRN_CAPTCHA_MIN_BYTES = 2000;
+
+async function brnStartAttempt() {
   const jar = newJar();
   let page;
   try {
-    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar);
+    const res = await upstreamGet(`${BRN_BASE_URL}/`, jar, { headers: BRN_BROWSER_HEADERS });
     page = await res.text();
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
@@ -365,10 +380,26 @@ export async function brnStart() {
   const imgUrl = imgSrc.startsWith('http') ? imgSrc : `${BRN_BASE_URL}${imgSrc.startsWith('/') ? '' : '/'}${imgSrc}`;
   let imageBuf;
   try {
-    const res = await upstreamGet(imgUrl, jar);
+    const res = await upstreamGet(imgUrl, jar, { headers: BRN_BROWSER_HEADERS });
     imageBuf = Buffer.from(await res.arrayBuffer());
   } catch (err) {
     throw Object.assign(new Error(`BDRIS site unreachable: ${err.message}`), { status: 502, code: 'brn_unreachable' });
+  }
+  return { jar, token, captchaDe, imageBuf };
+}
+
+export async function brnStart() {
+  let attempt = await brnStartAttempt();
+  if (attempt.imageBuf.length < BRN_CAPTCHA_MIN_BYTES) {
+    // Placeholder image — retry once with a fresh session/cookie jar.
+    attempt = await brnStartAttempt();
+  }
+  const { jar, token, captchaDe, imageBuf } = attempt;
+  if (imageBuf.length < BRN_CAPTCHA_MIN_BYTES) {
+    throw Object.assign(
+      new Error('BDRIS site returned a placeholder captcha image.'),
+      { status: 502, code: 'brn_unreachable' },
+    );
   }
   const mime = detectImageMime(imageBuf);
   const cookies = jar.map((c) => ({ ...c, domain: 'everify.bdris.gov.bd', path: '/', secure: true, expires: 0 }));
@@ -438,12 +469,29 @@ const BRN_LABEL_MAP = [
 
 export function parseBrnResult(html) {
   const text = String(html || '');
+  // A wrong/unread captcha must surface as a captcha error (panel:
+  // unverifiable), never as mismatch/not-found. BDRIS redisplays the form
+  // with <p class="text-danger">Captcha is not valid</p> — but an earlier
+  // static BirthDate validation span ("Expected format: yyyy-MM-dd only")
+  // also carries text-danger, so captcha failure is checked FIRST, before
+  // the generic danger extraction and before "No Record Found" (the
+  // "Record not found or wrong Captcha answer." variant also fires on a
+  // misread captcha).
+  if (/captcha\s+is\s+not\s+valid|wrong\s+captcha|captcha[^<]{0,40}(invalid|incorrect|wrong|not\s+valid)/i.test(text)) {
+    return { status: 'FAILED', error: 'Captcha is not valid' };
+  }
   if (/no\s*record\s*found/i.test(text)) {
     return { status: 'FAILED', error: 'No Record Found' };
   }
-  const danger = text.match(/class="[^"]*text-danger[^"]*"[^>]*>([^<]+)</i);
-  if (danger && stripHtml(danger[1])) {
-    return { status: 'FAILED', error: stripHtml(danger[1]) };
+  const dangerMessages = [...text.matchAll(/class="[^"]*text-danger[^"]*"[^>]*>([^<]+)</gi)]
+    .map((mm) => stripHtml(mm[1]))
+    .filter((msg) => msg
+      && !/^expected format:/i.test(msg)
+      && !/^\d+\s+digits only$/i.test(msg)
+      && !/^required$/i.test(msg)
+      && !/must be a date/i.test(msg));
+  if (dangerMessages.length) {
+    return { status: 'FAILED', error: dangerMessages[0] };
   }
   const data = {};
   const rowRe = /<tr[^>]*>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>/gi;

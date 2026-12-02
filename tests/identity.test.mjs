@@ -14,7 +14,12 @@ process.env.GEMINIWEB_BACKEND_PORT = '18085';
 
 const SECRET = 'test-secret-123';
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-const GIF_BYTES = Buffer.from('GIF89a', 'ascii');
+// Real BDRIS captchas are ~3.6 KB; the placeholder is 1,237 bytes.
+const GIF_BYTES = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(3600)]);
+const PLACEHOLDER_GIF_BYTES = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(1231)]);
+let brnCaptchaMode = 'real'; // 'real' | 'placeholder-then-real' | 'placeholder'
+let brnImageHits = 0;
+const brnRequests = [];
 
 // --- Mock upstream fetch (NID + BDRIS) ------------------------------------
 const realFetch = globalThis.fetch;
@@ -53,14 +58,24 @@ globalThis.fetch = async (url, init = {}) => {
       + '<tr><td>Sex</td><td>Male</td></tr></table>');
   }
   if (u.includes('/captcha.gif')) {
-    return new Response(GIF_BYTES, { status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }) });
+    brnRequests.push({ url: u, headers: init.headers || {} });
+    brnImageHits += 1;
+    const placeholder = brnCaptchaMode === 'placeholder'
+      || (brnCaptchaMode === 'placeholder-then-real' && brnImageHits === 1);
+    return new Response(placeholder ? PLACEHOLDER_GIF_BYTES : GIF_BYTES, {
+      status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }),
+    });
   }
   if (u === 'https://everify.bdris.gov.bd/') {
-    return ok('<html><body><form>'
+    brnRequests.push({ url: u, headers: init.headers || {} });
+    const h = new Headers({ 'Content-Type': 'text/html' });
+    h.append('set-cookie', 'ASP.NET_SessionId=mock-brn-session; Path=/; HttpOnly');
+    h.append('set-cookie', 'TS01mock=f5-session-cookie; Path=/');
+    return new Response('<html><body><form>'
       + '<input type="hidden" name="__RequestVerificationToken" value="TOKEN-XYZ">'
       + '<input type="hidden" name="CaptchaDeText" value="DE-123">'
       + '<img id="CaptchaImage" src="/captcha.gif">'
-      + '</form></body></html>');
+      + '</form></body></html>', { status: 200, headers: h });
   }
   throw new Error(`unexpected upstream URL in test: ${u}`);
 };
@@ -133,6 +148,22 @@ test('parseBrnResult maps tables, normalises dates, title-cases English names', 
   assert.deepEqual(identity.parseBrnResult('<p>No Record Found</p>'), { status: 'FAILED', error: 'No Record Found' });
 });
 
+test('parseBrnResult: wrong captcha is a captcha error, never mismatch/not-found', () => {
+  // Real BDRIS form-redisplay shape: static BirthDate text-danger span
+  // appears BEFORE the actual captcha failure message.
+  const wrongCaptcha = identity.parseBrnResult(
+    '<span class="field-validation-error text-danger" data-valmsg-for="BirthDate">Expected format: yyyy-MM-dd only</span>'
+    + '<p class="text-danger">Captcha is not valid</p>',
+  );
+  assert.equal(wrongCaptcha.status, 'FAILED');
+  assert.match(wrongCaptcha.error, /captcha/i);
+  assert.doesNotMatch(wrongCaptcha.error, /no record found/i);
+  // Ambiguous BDRIS wording also fires on a misread captcha.
+  const ambiguous = identity.parseBrnResult('<p class="text-danger">Record not found or wrong Captcha answer.</p>');
+  assert.match(ambiguous.error, /captcha/i);
+  assert.doesNotMatch(ambiguous.error, /^no record found$/i);
+});
+
 test('NID start → guess → validate round trip (mocked upstream + OCR)', async () => {
   const start = await identity.nidStart();
   assert.ok(start.session_id);
@@ -187,6 +218,47 @@ test('BRN start → guess (math solve) → validate round trip', async () => {
   assert.equal(validated.result.data.brn, '20001234567890123');
   assert.equal(validated.result.data.dob, '15/01/1990');
   assert.equal(validated.result.data.name_english, 'Atik Hasan');
+});
+
+test('BRN start sends browser headers and carries homepage cookies to the image', async () => {
+  brnCaptchaMode = 'real';
+  brnImageHits = 0;
+  brnRequests.length = 0;
+  await identity.brnStart();
+  assert.equal(brnRequests.length, 2);
+  for (const req of brnRequests) {
+    assert.match(req.headers['User-Agent'], /Chrome\/157/);
+    assert.ok(req.headers.Accept);
+    assert.ok(req.headers['Accept-Language']);
+    assert.equal(req.headers.Origin, 'https://everify.bdris.gov.bd');
+    assert.equal(req.headers.Referer, 'https://everify.bdris.gov.bd/');
+  }
+  const imageReq = brnRequests.find((r) => r.url.includes('/captcha.gif'));
+  assert.match(imageReq.headers.Cookie, /ASP\.NET_SessionId=mock-brn-session/);
+  assert.match(imageReq.headers.Cookie, /TS01mock=f5-session-cookie/);
+});
+
+test('BRN start retries once when BDRIS returns the placeholder captcha', async () => {
+  brnCaptchaMode = 'placeholder-then-real';
+  brnImageHits = 0;
+  brnRequests.length = 0;
+  const start = await identity.brnStart();
+  const bytes = Buffer.from(start.captcha_image.split(',')[1], 'base64').length;
+  assert.ok(bytes >= 2000);
+  assert.equal(brnImageHits, 2);
+  assert.equal(brnRequests.filter((r) => r.url === 'https://everify.bdris.gov.bd/').length, 2);
+  brnCaptchaMode = 'real';
+});
+
+test('BRN start never returns the placeholder captcha as success', async () => {
+  brnCaptchaMode = 'placeholder';
+  brnImageHits = 0;
+  await assert.rejects(
+    () => identity.brnStart(),
+    (err) => err.code === 'brn_unreachable' && err.status === 502,
+  );
+  assert.equal(brnImageHits, 2); // initial attempt + exactly one retry
+  brnCaptchaMode = 'real';
 });
 
 test('BRN validate rejects non-numeric dates', async () => {
