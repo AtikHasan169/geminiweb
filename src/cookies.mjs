@@ -635,6 +635,7 @@ export function importCookie(body, options = {}) {
 }
 
 async function importCookieInner(body, options = {}) {
+  // Magpie-style: authuser field as typed; blank means slot 0.
   const authUserRaw = sanitizeAuthUser(body.auth_user ?? '');
   const authUser = authUserRaw ? Number.parseInt(authUserRaw, 10) : 0;
   let rawHeader = String(body.cookie_header || '').trim();

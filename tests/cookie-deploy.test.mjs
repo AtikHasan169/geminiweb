@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminiweb-deploy-'));
-const PORT = 18085;
+const PORT = 18088;
 process.env.GEMINIWEB_DATA_DIR = tmpDir;
 process.env.GEMINIWEB_BACKEND_PORT = String(PORT);
 for (const k of ['MONGODB_URI', 'MONGO_URI', 'MONGODB_URL', 'MONGO_URL', 'MONGO_PUBLIC_URL']) delete process.env[k];
