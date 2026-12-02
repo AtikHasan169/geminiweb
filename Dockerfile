@@ -3,8 +3,10 @@ FROM node:22-slim
 
 WORKDIR /app
 
-# No runtime dependencies — only the Node standard library is used.
-COPY package.json ./
+# Runtime dependencies: the MongoDB driver (e-Passport session state).
+# package*.json also picks up package-lock.json when one exists.
+COPY package*.json ./
+RUN npm install --omit=dev --no-audit --no-fund
 COPY server.mjs ./
 COPY src ./src
 COPY public ./public

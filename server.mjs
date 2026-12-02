@@ -1,6 +1,8 @@
 // geminiweb HTTP server — routing for the Gateway API, the OpenAI /
 // Claude / Gemini-native protocol endpoints, the NID/BRN identity check,
-// the cookie admin, and the playground SPA. Pure node:http, no deps.
+// the e-Passport NID check, the cookie admin, and the playground SPA.
+// Pure node:http; the only runtime dependency is the MongoDB driver
+// (e-Passport session state).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,6 +39,7 @@ import {
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
 import { corsHeaders, errorDetail, errorStatus, parseJsonBody, rateLimitHeaders, readBody, relaySse, sendError, sendJson } from './src/http.mjs';
+import { epassportNidCheck } from './src/epassport.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -592,6 +595,23 @@ async function route(req, res) {
     } catch (err) {
       sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'bad_request' }, cors);
     }
+    return;
+  }
+  // e-Passport NID check: {nid, dob} or {nid, day, month, year}. Optional
+  // x-epassport-key gate (EPASSPORT_CHECK_KEY); session state in MongoDB.
+  if (pathname === '/api/nid/epassport' && method === 'POST') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await epassportNidCheck(body, {
+      checkKey: req.headers['x-epassport-key'],
+    });
+    sendJson(res, status, payload, cors);
     return;
   }
 

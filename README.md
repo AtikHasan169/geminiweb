@@ -23,9 +23,52 @@ whole point — the Python reimplementation's image path hangs.
 | `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
 | `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
+| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; session state in MongoDB, optional `x-epassport-key` gate) |
 
 Auth: `Authorization: Bearer <APP_PASSWORD>`, `X-API-Key`, or `?key=`.
 When no `APP_PASSWORD` is set, no auth is required.
+
+## e-Passport NID check
+
+`POST /api/nid/epassport` checks an NID against the e-Passport portal
+(`www.epassport.gov.bd`): it deletes all existing drafts on the account,
+creates a fresh draft, saves the holder name + date of birth, runs the
+portal's NID check, and deletes the check draft afterwards. Checks are
+serialized in-process because the portal account and session are shared.
+
+Request body: `{"nid": "...", "dob": "DD/MM/YYYY"}` (`DD-MM-YYYY` and
+`YYYY-MM-DD` also accepted) or `{"nid": "...", "day": 15, "month": 1,
+"year": 1990}`. The NID must be 10, 13 or 17 digits. A passed check
+returns `200 {"ok": true, "result": {"status": "PASSED", "fullName": …,
+"fatherFullName": …, "motherFullName": …, "dateOfBirth": …,
+"placeOfBirth": …}}`; a non-passed check returns `200` with
+`"ok": false` and the same result shape. Errors are
+`{"ok": false, "error": …, "code": …}` with `400 bad_request`,
+`401 unauthorized`, `500 not_configured` or `502 upstream_error`.
+
+Configuration (Railway variables; see `.env.example`):
+
+- `MONGODB_URI` — **required** for this route. Holds the e-Passport
+  session state (collection `epassport_session`, document
+  `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted. The
+  database name comes from `MONGODB_DB_NAME` / `MONGODB_DATABASE`, else
+  the URI path, else `gemini_gateway`.
+- `EPASSPORT_PHONE` — **required** for this route. Mobile number saved
+  on the check draft (`01…`, `+8801…` and `8801…` forms accepted).
+- `EPASSPORT_REFRESH_TOKEN` — seed refresh token, used when MongoDB has
+  no usable session yet (and retried once if the stored token stops
+  working). Rotated tokens are persisted back to MongoDB before use, so
+  this is normally set once.
+- `EPASSPORT_STATE_SECRET` — optional but recommended. When set, the
+  session state in MongoDB is stored AES-256-GCM encrypted instead of
+  plain.
+- `EPASSPORT_CHECK_KEY` — optional. When set, requests must send it in
+  the `x-epassport-key` header.
+
+Use the **same `MONGODB_URI` and the same `EPASSPORT_STATE_SECRET`** in
+this project and in the Python project — the stored session format is
+shared byte-compatibly, so both projects use (and rotate) one session.
+Never commit real values for any of these.
 
 ## Models
 
@@ -41,6 +84,7 @@ the live-picker pins `gemini-everyday-help` → Hydrogen,
 ## Run locally
 
 ```bash
+npm install                # MongoDB driver (e-Passport session state)
 node server.mjs            # listens on :8080 (PORT env overrides)
 ```
 
@@ -58,6 +102,10 @@ sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
    - `GEMINIWEB_DATA_DIR=/data` — set when a volume is attached.
+   - For `POST /api/nid/epassport`: `MONGODB_URI` and `EPASSPORT_PHONE`
+     (required for that route), plus `EPASSPORT_REFRESH_TOKEN` (seed),
+     `EPASSPORT_STATE_SECRET` and `EPASSPORT_CHECK_KEY` (optional) —
+     see the e-Passport section above.
 4. Optional but recommended: add a **Volume** mounted at `/data` so the
    Google cookie survives redeploys. Without it, re-paste the cookie after
    each deploy.
@@ -85,6 +133,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
 - `src/images.mjs` — image input normalisation, multipart parsing
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
+- `src/epassport.mjs` — e-Passport NID check, MongoDB session state (plain or AES-256-GCM encrypted)
 - `src/http.mjs` — small HTTP helpers
 - `public/` — playground SPA (vanilla JS, no build step)
 - `scripts/download-binary.mjs` — binary download (build-time + fallback)
