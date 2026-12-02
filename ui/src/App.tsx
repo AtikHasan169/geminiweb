@@ -470,8 +470,6 @@ export default function App() {
         return;
       }
       setCookieHeader('');
-      setPsid('');
-      setPsidts('');
       setCookieStatus(body);
       void fetchModels(true);
       const count = body.availableModels?.length || 0;
@@ -643,8 +641,6 @@ export default function App() {
     updateAdminToken(null);
     setCookieStatus(null);
     setCookieHeader('');
-    setPsid('');
-    setPsidts('');
     setFeedback(null);
     setAuthState({ authRequired: true, authenticated: false });
   }
