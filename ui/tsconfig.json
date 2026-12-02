@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "allowJs": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleDetection": "force",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "skipLibCheck": true,
+    "target": "ES2022",
+    "types": [
+      "vite/client",
+      "node"
+    ],
+    "useDefineForClassFields": false
+  },
+  "exclude": [
+    "../dist"
+  ],
+  "include": [
+    "src",
+    "vite.config.ts"
+  ]
+}

@@ -1,54 +1,119 @@
-// Static interface tests: public/ carries the geminiwebapi interface
-// (Playground + Cookie Admin) adapted to geminiweb's API/auth.
+// Interface tests: ui/ carries geminiwebapi's React studio interface
+// (the one actually used) adapted to geminiweb's API/auth; server.mjs
+// serves the built dist/ with SPA fallback, and falls back to the static
+// public/ interface when dist/ has not been built.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
-const html = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
-const js = fs.readFileSync(path.join(PUBLIC, 'app.js'), 'utf8');
-const css = fs.readFileSync(path.join(PUBLIC, 'styles.css'), 'utf8');
+const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
 
-test('interface is the geminiwebapi Studio & Cookie Admin layout', () => {
-  assert.match(html, /Gemini Gateway · Studio &amp; Cookie Admin/);
-  assert.match(html, /id="test-view"/);
-  assert.match(html, /id="admin-view"/);
-  assert.match(html, /Extraction Output/);
-  assert.match(css, /\.topbar/);
-});
-
-test('asset references resolve to files server.mjs serves from public/', () => {
-  assert.match(html, /href="\/styles\.css"/);
-  assert.match(html, /src="\/app\.js"/);
-  assert.ok(fs.existsSync(path.join(PUBLIC, 'styles.css')));
-  assert.ok(fs.existsSync(path.join(PUBLIC, 'app.js')));
-});
-
-test('playground keeps model, thinking, JSON, stream, temporary and uploads', () => {
-  for (const id of ['test-model', 'test-thinking', 'test-json-mode', 'test-stream',
-    'test-temporary', 'test-dropzone', 'test-file-input', 'run-test-btn']) {
-    assert.ok(html.includes(`id="${id}"`), id);
+test('ui/ is the React studio interface from geminiwebapi', () => {
+  const html = read('ui', 'index.html');
+  assert.match(html, /id="root"/);
+  assert.match(html, /src="\.\/src\/main\.tsx"/);
+  const app = read('ui', 'src', 'App.tsx');
+  for (const view of ['PlaygroundView', 'ModelsView', 'DocsView', 'DeployGuideView', 'LoginGate', 'TopBar', 'MobileNavBar']) {
+    assert.ok(app.includes(view), view);
   }
-  assert.match(js, /\/api\/generate/);
-  assert.match(js, /\/api\/models/);
+  assert.match(read('ui', 'src', 'main.tsx'), /createRoot/);
 });
 
-test('admin keeps login, cookie admin and e-Passport NID section', () => {
-  for (const id of ['login-form', 'cookie-form', 'refresh-cookies-btn',
-    'epassport-form', 'epassport-refresh-token', 'epassport-phone',
-    'epassport-check-key', 'epassport-reset-btn', 'reset-usage-btn']) {
-    assert.ok(html.includes(`id="${id}"`), id);
-  }
-  assert.match(js, /\/api\/admin\/epassport/);
-  assert.match(js, /\/api\/admin\/epassport\/reset/);
-  assert.match(js, /\/api\/admin\/cookies\/refresh/);
+test('admin keeps cookie admin and e-Passport NID card', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /EpassportAdminCard/);
+  assert.match(app, /\/api\/admin\/cookies/);
+  const card = read('ui', 'src', 'components', 'EpassportAdminCard.tsx');
+  assert.match(card, /\/api\/admin\/epassport/);
+  assert.match(card, /\/api\/admin\/epassport\/reset/);
+  assert.match(card, /type="password"/);
+  assert.match(card, /leave blank to keep/);
 });
 
 test('auth uses geminiweb Bearer session token, not X-Admin-Token', () => {
-  assert.match(js, /Authorization: `Bearer \$\{state\.adminToken\}`/);
-  assert.doesNotMatch(js, /X-Admin-Token/);
-  assert.match(js, /\/api\/login/);
-  assert.match(js, /\/api\/auth\/status/);
+  for (const file of ['App.tsx', 'components/PlaygroundView.tsx', 'components/DeployGuideView.tsx', 'components/EpassportAdminCard.tsx']) {
+    const src = read('ui', 'src', file);
+    assert.doesNotMatch(src, /X-Admin-Token/, file);
+    assert.doesNotMatch(src, /python-bundle/, file);
+  }
+  assert.match(read('ui', 'src', 'App.tsx'), /Authorization: `Bearer \$\{t\}`/);
+});
+
+test('Dockerfile builds the UI and prunes dev dependencies', () => {
+  const dockerfile = read('Dockerfile');
+  assert.match(dockerfile, /COPY ui \.\/ui/);
+  assert.match(dockerfile, /npm run build:ui/);
+  assert.match(dockerfile, /npm prune --omit=dev/);
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(pkg.scripts['build:ui'], 'vite build --config ui/vite.config.ts');
+});
+
+async function withServer(env, fn) {
+  const port = 18700 + Math.floor(Math.random() * 500);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminiweb-test-'));
+  const child = spawn(process.execPath, ['server.mjs'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      APP_PASSWORD: 'test-password',
+      GEMINIWEB_DATA_DIR: dataDir,
+      GEMINIWEB_BACKEND_PORT: String(port + 1000),
+      ...env,
+    },
+    stdio: 'ignore',
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    for (let i = 0; i < 50; i++) {
+      try {
+        const res = await fetch(`${base}/api/nid/health`);
+        if (res.ok) break;
+      } catch { /* not up yet */ }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await fn(base);
+  } finally {
+    child.kill('SIGKILL');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+test('server serves built dist/ with SPA fallback', async () => {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), 'geminiweb-dist-'));
+  fs.mkdirSync(path.join(dist, 'assets'));
+  fs.writeFileSync(path.join(dist, 'index.html'), '<div id="root">REACT-UI</div><script src="/assets/app.js"></script>');
+  fs.writeFileSync(path.join(dist, 'assets', 'app.js'), 'console.log(1)');
+  try {
+    await withServer({ GEMINIWEB_DIST_DIR: dist }, async (base) => {
+      const root = await fetch(`${base}/`);
+      assert.equal(root.status, 200);
+      assert.match(await root.text(), /REACT-UI/);
+      const asset = await fetch(`${base}/assets/app.js`);
+      assert.equal(asset.status, 200);
+      const spa = await fetch(`${base}/some/ui/route`);
+      assert.equal(spa.status, 200);
+      assert.match(await spa.text(), /REACT-UI/);
+      const api404 = await fetch(`${base}/api/nope`);
+      assert.equal(api404.status, 404);
+      const admin = await fetch(`${base}/api/admin/epassport`);
+      assert.equal(admin.status, 401);
+    });
+  } finally {
+    fs.rmSync(dist, { recursive: true, force: true });
+  }
+});
+
+test('server falls back to public/ when dist/ is absent', async () => {
+  const missing = path.join(os.tmpdir(), `geminiweb-no-dist-${Date.now()}`);
+  await withServer({ GEMINIWEB_DIST_DIR: missing }, async (base) => {
+    const root = await fetch(`${base}/`);
+    assert.equal(root.status, 200);
+    assert.match(await root.text(), /Studio &amp; Cookie Admin/);
+  });
 });

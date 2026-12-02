@@ -1,1 +1,32 @@
-{"dependencies":{"mongodb":"^6.0.0"},"description":"Gemini Gateway — Gemini Web wrapper API + playground dashboard, backed by gemini-web2api-go. Railway only.","engines":{"node":">=22"},"license":"MIT","name":"geminiweb","scripts":{"download-binary":"node scripts/download-binary.mjs","start":"node server.mjs","test":"node --test tests/*.test.mjs"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "mongodb": "^6.0.0"
+  },
+  "description": "Gemini Gateway — Gemini Web wrapper API + playground dashboard, backed by gemini-web2api-go. Railway only.",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "name": "geminiweb",
+  "scripts": {
+    "build:ui": "vite build --config ui/vite.config.ts",
+    "download-binary": "node scripts/download-binary.mjs",
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0",
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "lucide-react": "^0.546.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
+  }
+}

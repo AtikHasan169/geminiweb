@@ -3,10 +3,14 @@ FROM node:22-slim
 
 WORKDIR /app
 
-# Runtime dependencies: the MongoDB driver (e-Passport session state).
+# Install all dependencies (runtime: MongoDB driver for e-Passport state;
+# dev: Vite/React/Tailwind to build the studio UI), build the UI into
+# dist/, then prune dev dependencies so the runtime image stays slim.
 # package*.json also picks up package-lock.json when one exists.
 COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
+COPY ui ./ui
+RUN npm run build:ui && npm prune --omit=dev --no-audit --no-fund
 COPY server.mjs ./
 COPY src ./src
 COPY public ./public

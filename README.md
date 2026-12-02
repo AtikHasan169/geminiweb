@@ -156,5 +156,6 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
 - `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
 - `src/http.mjs` — small HTTP helpers
-- `public/` — playground SPA (vanilla JS, no build step)
+- `ui/` — React studio interface (Vite + Tailwind; `npm run build:ui` → `dist/`, built in the Dockerfile and served at `/`)
+- `public/` — static fallback interface, served only when `dist/` has not been built
 - `scripts/download-binary.mjs` — binary download (build-time + fallback)

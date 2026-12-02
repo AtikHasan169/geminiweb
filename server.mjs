@@ -47,7 +47,15 @@ import {
 } from './src/epassport.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = process.env.GEMINIWEB_PUBLIC_DIR || path.join(__dirname, 'public');
+// React studio build output (ui/ -> dist/ at image build time). When dist/
+// is absent (local dev without `npm run build:ui`), the static public/
+// interface is served instead so nothing breaks.
+const DIST_DIR = process.env.GEMINIWEB_DIST_DIR || path.join(__dirname, 'dist');
+
+function staticDir() {
+  return fs.existsSync(path.join(DIST_DIR, 'index.html')) ? DIST_DIR : PUBLIC_DIR;
+}
 
 // ---------------------------------------------------------------------------
 // Backend readiness (lazy; the playground + /health stay up even if the
@@ -197,9 +205,11 @@ const MIME = {
 };
 
 function serveStatic(req, res, cors, pathname) {
+  const dir = staticDir();
   let file = pathname === '/' || pathname.startsWith('/admin') ? 'index.html' : pathname.slice(1);
   if (file.includes('..')) { sendError(res, 400, 'Bad path.', cors); return; }
-  const full = path.join(PUBLIC_DIR, file);
+  const full = path.join(dir, file);
+  if (!full.startsWith(dir + path.sep) && full !== dir) { sendError(res, 400, 'Bad path.', cors); return; }
   fs.readFile(full, (err, data) => {
     if (err) {
       if (pathname.startsWith('/api/') || pathname.startsWith('/v1') || pathname.startsWith('/claude/') || pathname.startsWith('/gemini/')) {
@@ -207,7 +217,7 @@ function serveStatic(req, res, cors, pathname) {
         return;
       }
       // SPA fallback: unknown UI paths serve index.html.
-      fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (err2, indexData) => {
+      fs.readFile(path.join(dir, 'index.html'), (err2, indexData) => {
         if (err2) { sendError(res, 404, 'Not found.', cors); return; }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...cors });
         res.end(indexData);
