@@ -157,11 +157,11 @@ test('login issues original-format token; X-Admin-Token accepted', async () => {
   assert.equal(adminViaGoog.status, 200);
 });
 
-test('models: magpie-exact live list, accountSlot string, thinking catalog', async () => {
+test('models: ALL backend models shown, nothing hidden, accountSlot string, thinking catalog', async () => {
   const res = await fetch(`${BASE}/api/models`);
   const body = await res.json();
   assert.deepEqual(body.models.map((m) => m.id),
-    ['gemini-3.6-flash', 'gemini-4-hydrogen']);
+    ['gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen']);
   assert.equal(body.liveDiscovered, true);
   assert.equal(body.accountSlot, '');
   assert.equal(body.defaultModel, 'gemini-3.6-flash');
@@ -171,7 +171,7 @@ test('models: magpie-exact live list, accountSlot string, thinking catalog', asy
 
   const openai = await (await fetch(`${BASE}/v1/models`, { headers: auth })).json();
   assert.deepEqual(openai.data.map((m) => m.id),
-    ['gemini-3.6-flash', 'gemini-4-hydrogen']);
+    ['gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen']);
   assert.equal(openai.data[0].owned_by, 'google-gemini-web');
 
   const claude = await (await fetch(`${BASE}/claude/v1/models`, { headers: auth })).json();

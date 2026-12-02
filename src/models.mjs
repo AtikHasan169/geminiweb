@@ -279,12 +279,16 @@ export function binaryModelFor(model, thinkingMode, binaryModelIds = null, think
   else if (effective === 'low') reasoningEffort = 'low';
   else if (effective === 'medium') {
     reasoningEffort = 'medium';
-    const twin = `${id}-thinking-medium`;
-    if (!binaryModelIds || binaryModelIds.includes(twin)) id = twin;
+    if (!id.endsWith('-thinking-medium')) {
+      const twin = `${id}-thinking-medium`;
+      if (!binaryModelIds || binaryModelIds.includes(twin)) id = twin;
+    }
   } else if (effective === 'high') {
     reasoningEffort = 'high';
-    const twin = `${id}-thinking`;
-    if (!binaryModelIds || binaryModelIds.includes(twin)) id = twin;
+    if (!id.endsWith('-thinking') && !id.endsWith('-thinking-medium')) {
+      const twin = `${id}-thinking`;
+      if (!binaryModelIds || binaryModelIds.includes(twin)) id = twin;
+    }
   }
   return { id, reasoningEffort };
 }
@@ -311,26 +315,20 @@ export function publicModel(model, usage = undefined) {
   return out;
 }
 
-// Magpie listModels parity: exactly the backend ids, media-special models
-// excluded, thinking twins hidden only when their base exists, name = id,
-// no invented auto/alias entries. Aliases still resolve in selectModel.
-const MEDIA_SPECIAL = /(?:^|[-_])(image|music|canvas|video|research)(?:[-_]|$)/i;
+// Show ALL backend models exactly as returned: media-special
+// (image/canvas/music/video/research), thinking twins, everything.
+// No filtering or hiding. Name = id, no invented auto/alias entries.
+// Aliases still resolve in selectModel.
 export function buildPublicModels(binaryIds) {
   const ids = [];
   const seen = new Set();
   for (const rawId of binaryIds || []) {
-    if (typeof rawId !== 'string' || !rawId.startsWith('gemini-')) continue;
-    if (MEDIA_SPECIAL.test(rawId) || seen.has(rawId)) continue;
+    if (typeof rawId !== 'string' || !rawId || seen.has(rawId)) continue;
     seen.add(rawId);
     ids.push(rawId);
   }
   if (!ids.length) return CATALOG.map((m) => ({ ...m }));
-  return ids
-    .filter((id) => !(
-      (id.endsWith('-thinking') && seen.has(id.slice(0, -9))) ||
-      (id.endsWith('-thinking-medium') && seen.has(id.slice(0, -16)))
-    ))
-    .map((id) => ({ ...liveEntry(id), displayName: id }));
+  return ids.map((id) => ({ ...liveEntry(id), displayName: id }));
 }
 
 export const mergeLiveModels = buildPublicModels;

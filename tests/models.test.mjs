@@ -109,16 +109,27 @@ test('binaryModelFor: auto, aliases and picker pins translate to the canonical m
   assert.deepEqual(binaryModelFor(liveOnly, 'off'), { id: 'gemini-video', reasoningEffort: 'none' });
 });
 
-test('mergeLiveModels: magpie-exact live list, twins/media hidden, no auto', () => {
+test('mergeLiveModels: ALL backend models shown, nothing hidden', () => {
   const merged = mergeLiveModels([
     'gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen',
-    'gemini-4-hydrogen-thinking-medium', 'gemini-video',
+    'gemini-4-hydrogen-thinking-medium', 'gemini-video', 'gemini-image',
+    'gemini-canvas', 'gemini-music', 'gemini-deep-research',
   ]);
   assert.deepEqual(merged.map((m) => m.id), [
-    'gemini-3.6-flash', 'gemini-4-hydrogen',
+    'gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen',
+    'gemini-4-hydrogen-thinking-medium', 'gemini-video', 'gemini-image',
+    'gemini-canvas', 'gemini-music', 'gemini-deep-research',
   ]);
   assert.equal(merged[0].liveDiscovered, true);
   assert.equal(merged[0].displayName, 'gemini-3.6-flash');
+  // Media/twin ids route to the binary exactly as listed.
+  for (const id of ['gemini-video', 'gemini-image', 'gemini-canvas']) {
+    const live = selectModel(id, [{ id }]);
+    assert.equal(live.id, id);
+    assert.deepEqual(binaryModelFor(live, 'off'), { id, reasoningEffort: 'none' });
+  }
+  const twin = selectModel('gemini-3.6-flash-thinking', [{ id: 'gemini-3.6-flash-thinking' }]);
+  assert.deepEqual(binaryModelFor(twin, 'high'), { id: 'gemini-3.6-flash-thinking', reasoningEffort: 'high' });
   const catalog = mergeLiveModels([]);
   assert.equal(catalog.length, 13);
   assert.equal(catalog[0].id, 'gemini-3.6-flash');
