@@ -117,3 +117,21 @@ test('server falls back to public/ when dist/ is absent', async () => {
     assert.match(await root.text(), /Studio &amp; Cookie Admin/);
   });
 });
+
+test('playground Stream + Temporary toggles are visible and wired', () => {
+  const pg = read('ui', 'src', 'components', 'PlaygroundView.tsx');
+  // Both toggles visible in the gateway (multipart) section, stream off /
+  // temporary on by default (same defaults as the static interface).
+  assert.match(pg, /<span>Temporary Chat<\/span>/);
+  assert.match(pg, /<span>Stream \(SSE\)<\/span>/);
+  assert.match(pg, /useState\(true\);[\s\S]{0,400}temporaryChat|temporaryChat, setTemporaryChat\] = useState\(true\)/);
+  assert.match(pg, /streamSse, setStreamSse\] = useState\(false\)/);
+  // Wired into every gateway request path.
+  assert.match(pg, /temporary: temporaryChat,\s*stream: streamSse,/);
+  assert.match(pg, /form\.append\('temporary', temporaryChat \? 'true' : 'false'\);\s*form\.append\('stream', streamSse \? 'true' : 'false'\);/);
+  // Live SSE display: incremental reader, not await res.text() for streams.
+  assert.match(pg, /res\.body\.getReader\(\)/);
+  assert.match(pg, /new TextDecoder\(\)/);
+  assert.match(pg, /applySseData\(acc,/);
+  assert.match(pg, /running && !response/);
+});

@@ -456,52 +456,78 @@ function buildPresetConfig(
   };
 }
 
+interface SseAccumulator {
+  combinedText: string;
+  thoughtsText: string;
+}
+
+// Fold one SSE `data:` payload into the accumulator. Handles the
+// OpenAI-style chunks geminiweb relays (choices[].delta.content), Claude
+// and Gemini-native deltas, and gateway {delta, reset, done} events
+// (reset replaces instead of appending; a done event carrying text sets
+// the final result). Returns true on [DONE].
+function applySseData(acc: SseAccumulator, data: string): boolean {
+  if (!data) return false;
+  if (data === '[DONE]') return true;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(data) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  const choices = parsed.choices as
+    | Array<{ delta?: { content?: string; reasoning_content?: string } }>
+    | undefined;
+  if (choices?.[0]?.delta?.reasoning_content) {
+    acc.thoughtsText += choices[0].delta.reasoning_content;
+  }
+  if (choices?.[0]?.delta?.content) acc.combinedText += choices[0].delta.content;
+  const delta = parsed.delta as
+    | { type?: string; text?: string; thinking?: string }
+    | string
+    | undefined;
+  if (typeof delta === 'string') {
+    acc.combinedText = parsed.reset ? delta : acc.combinedText + delta;
+  } else {
+    if (delta?.type === 'thinking_delta' && delta.thinking) {
+      acc.thoughtsText += delta.thinking;
+    }
+    if (delta?.type === 'text_delta' && delta.text) acc.combinedText += delta.text;
+  }
+  const candidates = parsed.candidates as
+    | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+    | undefined;
+  for (const part of candidates?.[0]?.content?.parts || []) {
+    if (part?.thought && part.text) {
+      acc.thoughtsText += part.text;
+    } else if (part?.text) {
+      acc.combinedText += part.text;
+    }
+  }
+  if (typeof parsed.thoughts === 'string' && parsed.thoughts) {
+    acc.thoughtsText = parsed.thoughts;
+  }
+  if (parsed.done === true && typeof parsed.text === 'string') {
+    acc.combinedText = parsed.text;
+  } else if (parsed.reset === true && typeof parsed.text === 'string' && typeof delta !== 'string') {
+    acc.combinedText = parsed.text;
+  }
+  return false;
+}
+
 function extractSseCombinedText(rawText: string): {
   combinedText?: string;
   thoughtsText?: string;
 } {
-  const parts: string[] = [];
-  const thoughts: string[] = [];
+  const acc: SseAccumulator = { combinedText: '', thoughtsText: '' };
   for (const line of rawText.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    try {
-      const parsed = JSON.parse(data) as Record<string, unknown>;
-      // OpenAI delta
-      const choices = parsed.choices as
-        | Array<{ delta?: { content?: string; reasoning_content?: string } }>
-        | undefined;
-      if (choices?.[0]?.delta?.reasoning_content) {
-        thoughts.push(choices[0].delta.reasoning_content);
-      }
-      if (choices?.[0]?.delta?.content) parts.push(choices[0].delta.content);
-      // Claude delta
-      const delta = parsed.delta as { type?: string; text?: string; thinking?: string } | undefined;
-      if (delta?.type === 'thinking_delta' && delta.thinking) {
-        thoughts.push(delta.thinking);
-      }
-      if (delta?.type === 'text_delta' && delta.text) parts.push(delta.text);
-      // Gemini candidate
-      const candidates = parsed.candidates as
-        | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
-        | undefined;
-      const candParts = candidates?.[0]?.content?.parts || [];
-      for (const p of candParts) {
-        if (p?.thought && p.text) {
-          thoughts.push(p.text);
-        } else if (p?.text) {
-          parts.push(p.text);
-        }
-      }
-    } catch {
-      // Ignore partial frame
-    }
+    if (applySseData(acc, trimmed.slice(5).trim())) break;
   }
   return {
-    combinedText: parts.length > 0 ? parts.join('') : undefined,
-    thoughtsText: thoughts.length > 0 ? thoughts.join('') : undefined,
+    combinedText: acc.combinedText || undefined,
+    thoughtsText: acc.thoughtsText || undefined,
   };
 }
 
@@ -1012,6 +1038,7 @@ export function PlaygroundView({
         thinking: thinkingMode !== 'off' && thinkingMode !== 'auto',
         json_mode: jsonMode,
         temporary: temporaryChat,
+        stream: streamSse,
       };
       if (imgList.length > 0) {
         payload.images = imgList.map((img) => {
@@ -1021,7 +1048,7 @@ export function PlaygroundView({
       }
       return JSON.stringify(payload, null, 2);
     },
-    [prompt, selectedModel, thinkingMode, jsonMode, temporaryChat, base64Format],
+    [prompt, selectedModel, thinkingMode, jsonMode, temporaryChat, streamSse, base64Format],
   );
 
   const generateJsonPayload = useMemo(
@@ -1091,6 +1118,7 @@ export function PlaygroundView({
           form.append('thinking', thinkingMode !== 'off' && thinkingMode !== 'auto' ? 'true' : 'false');
           form.append('json_mode', jsonMode ? 'true' : 'false');
           form.append('temporary', temporaryChat ? 'true' : 'false');
+          form.append('stream', streamSse ? 'true' : 'false');
           images.forEach((img) => {
             form.append('files', img.file, img.name);
           });
@@ -1116,6 +1144,8 @@ export function PlaygroundView({
     }
 
     setRunning(true);
+    setResponse(null);
+    if (streamSse) setRespTab('pretty');
     const startedAt = performance.now();
 
     try {
@@ -1125,15 +1155,72 @@ export function PlaygroundView({
         headers: requestHeaders,
         body: fetchBody,
       });
-      const rawText = await res.text();
-      const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
-      const sizeBytes = new Blob([rawText]).size;
       const respHeaders: Array<[string, string]> = [];
       res.headers.forEach((val, key) => {
         respHeaders.push([key, val]);
       });
-
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+      let rawText: string;
+      if (res.body && contentType.includes('text/event-stream')) {
+        // Live stream: fold each SSE event into the response view as it
+        // arrives instead of waiting for the whole body.
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        const acc: SseAccumulator = { combinedText: '', thoughtsText: '' };
+        let buffer = '';
+        rawText = '';
+        const publishLive = () => {
+          setResponse({
+            status: res.status,
+            statusText: res.statusText || (res.ok ? 'OK' : 'Streaming'),
+            durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            sizeBytes: new Blob([rawText]).size,
+            headers: respHeaders,
+            rawText,
+            prettyText: rawText,
+            isJson: false,
+            isSse: true,
+            sseCombinedText: acc.combinedText || undefined,
+            thoughtsText: acc.thoughtsText || undefined,
+          });
+        };
+        publishLive();
+        let sawDone = false;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          rawText += chunk;
+          buffer += chunk;
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() || '';
+          for (const block of blocks) {
+            for (const line of block.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith('data:')) continue;
+              if (applySseData(acc, trimmed.slice(5).trim())) sawDone = true;
+            }
+          }
+          publishLive();
+          if (sawDone) break;
+        }
+        const tail = decoder.decode();
+        if (tail) {
+          rawText += tail;
+          buffer += tail;
+        }
+        for (const line of buffer.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('data:')) applySseData(acc, trimmed.slice(5).trim());
+        }
+        publishLive();
+      } else {
+        rawText = await res.text();
+      }
+      const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
+      const sizeBytes = new Blob([rawText]).size;
+
       const isSse = contentType.includes('text/event-stream') || rawText.startsWith('data:') || rawText.startsWith('event:');
 
       let prettyText = rawText;
@@ -1269,6 +1356,7 @@ export function PlaygroundView({
           `  -F "thinking_mode=${thinkingMode}"`,
           `  -F "json_mode=${jsonMode}"`,
           `  -F "temporary=${temporaryChat}"`,
+          `  -F "stream=${streamSse}"`,
           `  -F "prompt=${prompt.slice(0, 120).replace(/"/g, '\\"')}${prompt.length > 120 ? '...' : ''}"`,
         ];
         if (images.length > 0) lines.push(`  -F "files=@photo.jpg"`);
@@ -1299,9 +1387,9 @@ export function PlaygroundView({
             base64Format === 'data-uri'
               ? `f"data:image/jpeg;base64,{base64.b64encode(open('image.jpg', 'rb').read()).decode('utf-8')}"`
               : `base64.b64encode(open("image.jpg", "rb").read()).decode("utf-8")`;
-          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "temporary": ${temporaryChat ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "temporary": ${temporaryChat ? 'True' : 'False'},\n        "stream": ${streamSse ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
         }
-        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": "${jsonMode}",\n        "temporary": "${temporaryChat ? 'true' : 'false'}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": "${jsonMode}",\n        "temporary": "${temporaryChat ? 'true' : 'false'}",\n        "stream": "${streamSse ? 'true' : 'false'}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
       }
       return `import requests\n\npayload = ${maskBase64InJsonPreview(rawBody || '{}')}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
     }
@@ -1327,11 +1415,11 @@ export function PlaygroundView({
           hdrObj,
           null,
           2,
-        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking_mode: "${thinkingMode}",\n    json_mode: ${jsonMode},\n    temporary: ${temporaryChat},\n    prompt: ${JSON.stringify(
+        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking_mode: "${thinkingMode}",\n    json_mode: ${jsonMode},\n    temporary: ${temporaryChat},\n    stream: ${streamSse},\n    prompt: ${JSON.stringify(
           prompt,
         )},\n    images: [base64Image],\n  }),\n});\nconsole.log(await res.json());`;
       }
-      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking_mode", "${thinkingMode}");\nform.append("json_mode", "${jsonMode}");\nform.append("temporary", "${temporaryChat}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
+      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking_mode", "${thinkingMode}");\nform.append("json_mode", "${jsonMode}");\nform.append("temporary", "${temporaryChat}");\nform.append("stream", "${streamSse}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
     }
     return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${maskBase64InJsonPreview(rawBody || '{}')}),\n});\nconsole.log(res.status, await res.text());`;
   }, [
@@ -1345,6 +1433,7 @@ export function PlaygroundView({
     thinkingMode,
     jsonMode,
     temporaryChat,
+    streamSse,
     prompt,
     images.length,
     generateWireMode,
@@ -1645,6 +1734,15 @@ export function PlaygroundView({
                           className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
                         />
                         <span>Temporary Chat</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={streamSse}
+                          onChange={(e) => handleStreamToggle(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
+                        />
+                        <span>Stream (SSE)</span>
                       </label>
                       <label className="inline-flex cursor-pointer items-center gap-1.5">
                         <input
@@ -2417,7 +2515,7 @@ export function PlaygroundView({
               </div>
             )}
 
-            {running ? (
+            {running && !response ? (
               <div className="space-y-3 py-4">
                 <div className="h-4 w-1/2 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
                 <div className="h-4 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
