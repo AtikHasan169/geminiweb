@@ -370,3 +370,21 @@ test('inner[31] twice gives guidance; other errors not retried', async () => {
   assert.equal(calls, 1);
   assert.equal(isUpstreamFailureReply(new Error('x (inner[31] set) failure reply')), false);
 });
+
+test('inner[31] twice falls back to default model once', async () => {
+  let calls = 0;
+  const out = await withUpstreamRetry(
+    async () => { calls += 1; throw new Error('upstream returned a failure reply (inner[31] set)'); },
+    async () => { calls += 1; return 'fallback-ok'; },
+  );
+  assert.equal(out, 'fallback-ok');
+  assert.equal(calls, 3);
+  // Fallback also failing: guidance names fallback + authuser.
+  await assert.rejects(
+    withUpstreamRetry(
+      async () => { throw new Error('upstream returned a failure reply (inner[31] set)'); },
+      async () => { throw new Error('upstream returned a failure reply (inner[31] set)'); },
+    ),
+    /fallback gemini-3\.6-flash.*authuser/s,
+  );
+});

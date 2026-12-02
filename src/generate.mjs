@@ -281,7 +281,9 @@ export function isUpstreamFailureReply(err) {
   return /failure reply \(inner\[31\] set\)/.test(String(err?.message || ''));
 }
 
-export async function withUpstreamRetry(fn) {
+export const FALLBACK_BINARY_MODEL = 'gemini-3.6-flash';
+
+export async function withUpstreamRetry(fn, fallbackFn = null) {
   try {
     return await fn();
   } catch (err) {
@@ -289,22 +291,46 @@ export async function withUpstreamRetry(fn) {
     try {
       return await fn();
     } catch (err2) {
-      if (isUpstreamFailureReply(err2)) {
-        err2.message += ' — Gemini returned a failure reply twice. The pooled Google cookie may be expired/invalid or this model is unavailable for the account; check Admin cookie Pool status or try another model.';
-        err2.code = 'UPSTREAM_FAILURE_REPLY';
+      if (!isUpstreamFailureReply(err2)) throw err2;
+      // Same model failed twice: a validated cookie + discovered models
+      // with StreamGenerate failure frames usually means this model/mode
+      // is unavailable for the account (paid mode on free account, quota)
+      // rather than a dead session. One attempt on the canonical default
+      // Flash model separates model failure from cookie failure.
+      if (fallbackFn) {
+        try {
+          return await fallbackFn();
+        } catch (err3) {
+          if (isUpstreamFailureReply(err3)) {
+            err3.message += ` — Gemini returned a failure reply on this model and on fallback ${FALLBACK_BINARY_MODEL}. The pooled Google cookie may be expired/invalid, its authuser may not match the account slot (/u/N), or the account/IP is blocked; check Admin cookie Pool status and authuser.`;
+            err3.code = 'UPSTREAM_FAILURE_REPLY';
+          }
+          throw err3;
+        }
       }
+      err2.message += ' — Gemini returned a failure reply twice. The pooled Google cookie may be expired/invalid, its authuser may not match the account slot (/u/N), or this model is unavailable for the account; check Admin cookie Pool status and authuser, or try another model.';
+      err2.code = 'UPSTREAM_FAILURE_REPLY';
       throw err2;
     }
   }
 }
 
 export async function binaryChat({ modelId, reasoningEffort, messages, timeoutMs }) {
-  const body = { model: modelId, messages, stream: false };
-  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
-  return withUpstreamRetry(async () => {
+  const attempt = async (id, effort) => {
+    const body = { model: id, messages, stream: false };
+    if (effort && effort !== 'none') body.reasoning_effort = effort;
     const res = await binaryRequest(body, { timeoutMs });
     return res.json();
-  });
+  };
+  const baseId = String(modelId || '').replace(/-thinking(-medium)?$/, '');
+  const fallbackFn = baseId && baseId !== FALLBACK_BINARY_MODEL
+    ? async () => {
+      const out = await attempt(FALLBACK_BINARY_MODEL, 'none');
+      if (out && typeof out === 'object') out.__fallbackModel = FALLBACK_BINARY_MODEL;
+      return out;
+    }
+    : null;
+  return withUpstreamRetry(() => attempt(modelId, reasoningEffort), fallbackFn);
 }
 
 export async function binaryChatStream({ modelId, reasoningEffort, messages }) {
@@ -353,6 +379,7 @@ export async function runStatelessGenerate({
   const isTemporary = temporary !== null && temporary !== undefined
     ? Boolean(temporary) : DEFAULT_TEMPORARY;
 
+  let fallbackModel = null;
   const call = async (text) => {
     const openAi = await binaryChat({
       modelId: binaryModelId,
@@ -360,6 +387,7 @@ export async function runStatelessGenerate({
       messages: openAIMessages(text, images),
       timeoutMs,
     });
+    if (openAi?.__fallbackModel) fallbackModel = openAi.__fallbackModel;
     return messageTextAndThoughts(openAi);
   };
 
@@ -384,9 +412,9 @@ export async function runStatelessGenerate({
   return {
     text,
     thoughts,
-    model: target.activeModel,
+    model: fallbackModel || target.activeModel,
     thinking_mode: target.mode,
-    thinking_enabled: target.thinkingEnabled,
+    thinking_enabled: fallbackModel ? false : target.thinkingEnabled,
     temporary: isTemporary,
   };
 }
