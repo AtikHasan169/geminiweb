@@ -11,6 +11,7 @@ import {
   epassportAdminSave,
   epassportAdminStatus,
   epassportNidCheck,
+  mongoUriFromEnv,
   normalizePhone,
   resolveMongoDbName,
 } from '../src/epassport.mjs';
@@ -679,6 +680,34 @@ test('env fallback applies per-field when panel values are empty', async () => {
   assert.equal(
     h.portalCalls().find((c) => c.method === 'PUT').body.phoneNumber,
     '8801722222222',
+  );
+});
+
+test('mongoUriFromEnv accepts Railway MONGO_URL / MONGO_PUBLIC_URL', () => {
+  assert.equal(mongoUriFromEnv({}), '');
+  assert.equal(
+    mongoUriFromEnv({ MONGO_PUBLIC_URL: 'mongodb://public.example/db' }),
+    'mongodb://public.example/db',
+  );
+  // Private Railway URL wins over the public one.
+  assert.equal(
+    mongoUriFromEnv({
+      MONGO_URL: 'mongodb://private.example/db',
+      MONGO_PUBLIC_URL: 'mongodb://public.example/db',
+    }),
+    'mongodb://private.example/db',
+  );
+  // Existing names keep priority over the Railway names.
+  assert.equal(
+    mongoUriFromEnv({
+      MONGODB_URI: 'mongodb://primary.example/db',
+      MONGO_URL: 'mongodb://private.example/db',
+    }),
+    'mongodb://primary.example/db',
+  );
+  assert.equal(
+    mongoUriFromEnv({ MONGO_URL: '  mongodb://private.example/db  ' }),
+    'mongodb://private.example/db',
   );
 });
 

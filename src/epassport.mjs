@@ -265,10 +265,14 @@ function docUpdatedAt(doc) {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function mongoUriFromEnv(env) {
+export function mongoUriFromEnv(env) {
   return trimmedEnv(env, 'MONGODB_URI')
     || trimmedEnv(env, 'MONGO_URI')
-    || trimmedEnv(env, 'MONGODB_URL');
+    || trimmedEnv(env, 'MONGODB_URL')
+    // Railway's MongoDB service exposes these names; prefer the private
+    // MONGO_URL over the public one.
+    || trimmedEnv(env, 'MONGO_URL')
+    || trimmedEnv(env, 'MONGO_PUBLIC_URL');
 }
 
 // Env fallback values (panel config wins per-field when non-empty).
@@ -940,7 +944,7 @@ export async function epassportNidCheck(body, options = {}) {
       return errorPayload(err.status || 400, err.code || 'bad_request', err.message);
     }
     const phone = trimmedEnv(env, 'EPASSPORT_PHONE');
-    const missing = ['MONGODB_URI'];
+    const missing = ['MONGODB_URI (or Railway MONGO_URL)'];
     if (!phone || !normalizePhone(phone)) missing.push('EPASSPORT_PHONE');
     return errorPayload(
       500,
@@ -1208,7 +1212,8 @@ function parseAdminSaveBody(body) {
 }
 
 const MONGO_NOT_CONFIGURED_MESSAGE = 'e-Passport admin panel not configured '
-  + '(MONGODB_URI is required; set the same MONGODB_URI in Railway in both projects).';
+  + '(MONGODB_URI is required — Railway MongoDB MONGO_URL / MONGO_PUBLIC_URL '
+  + 'also work; set the same MongoDB URI in Railway in both projects).';
 
 export async function epassportAdminSave(body, options = {}) {
   const env = options.env || process.env;

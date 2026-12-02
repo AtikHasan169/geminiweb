@@ -145,7 +145,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   const warning = !status
     ? ''
     : !status.mongo_configured
-      ? 'MONGODB_URI is not set. Set MONGODB_URI in Railway, then save the e-Passport config here.'
+      ? 'MongoDB is not set. Set MONGODB_URI in Railway (Railway MongoDB MONGO_URL also works), then save the e-Passport config here.'
       : status.mongo_reachable === false
         ? 'MongoDB is unreachable, so e-Passport config cannot be loaded or saved right now.'
         : status.error || '';

@@ -52,7 +52,9 @@ Configuration: in Railway, set only these variables for this route (see
 
 - `MONGODB_URI` — **required**. Holds the panel configuration and the
   session state (collection `epassport_session`, documents `config` and
-  `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted. The
+  `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted, as
+  are Railway MongoDB's `MONGO_URL` (preferred) and `MONGO_PUBLIC_URL`,
+  so referencing the Railway MongoDB service variables works as-is. The
   database name comes from `MONGODB_DB_NAME` / `MONGODB_DATABASE`, else
   the URI path, else `gemini_gateway`. The MongoDB URI itself cannot be
   stored in MongoDB, so it stays a Railway variable.
