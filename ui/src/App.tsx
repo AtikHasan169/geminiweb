@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Activity,
@@ -34,6 +34,25 @@ import type {
 } from './types.ts';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'gemini_gateway_admin_token';
+
+// Flicker guard: refreshed data that is identical to what is on screen must
+// keep the previous reference, otherwise every refresh/poll re-renders the
+// model list, selector and schema block even though nothing changed.
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function stableModels(
+  prev: PublicModelInfo[],
+  next: PublicModelInfo[],
+): PublicModelInfo[] {
+  if (sameJson(prev, next)) return prev;
+  const byId = new Map(prev.map((m) => [m.id, m]));
+  return next.map((m) => {
+    const old = byId.get(m.id);
+    return old && sameJson(old, m) ? old : m;
+  });
+}
 
 function readStoredAdminToken(): string | null {
   try {
@@ -240,23 +259,29 @@ export default function App() {
   );
 
   const syncUsageFormFromSnapshot = useCallback((snap: UsageSnapshot) => {
-    setUsageSnapshot(snap);
+    setUsageSnapshot((prev) => (prev && sameJson(prev, snap) ? prev : snap));
     setLimitsEnabled(Boolean(snap.config.enabled));
     setRpmLimitInput(snap.config.rpmLimit);
     setRpdLimitInput(snap.config.rpdLimit);
     setTpmLimitInput(snap.config.tpmLimit);
     setTpdLimitInput(snap.config.tpdLimit);
-    setModelLimitsInput(snap.config.modelLimits || {});
+    setModelLimitsInput((prev) =>
+      sameJson(prev, snap.config.modelLimits || {}) ? prev : snap.config.modelLimits || {},
+    );
   }, []);
 
   const mergeLiveUsageIntoModels = useCallback((snap: UsageSnapshot) => {
-    setUsageSnapshot(snap);
-    setModels((prev) =>
-      prev.map((m) => {
+    setUsageSnapshot((prev) => (prev && sameJson(prev, snap) ? prev : snap));
+    setModels((prev) => {
+      let changed = false;
+      const next = prev.map((m) => {
         const nextUsage = snap.models?.[m.id];
-        return nextUsage ? { ...m, usage: nextUsage } : m;
-      }),
-    );
+        if (!nextUsage || sameJson(m.usage, nextUsage)) return m;
+        changed = true;
+        return { ...m, usage: nextUsage };
+      });
+      return changed ? next : prev;
+    });
   }, []);
 
   const fetchUsageSnapshot = useCallback(
@@ -278,26 +303,36 @@ export default function App() {
     [mergeLiveUsageIntoModels, syncUsageFormFromSnapshot],
   );
 
+  const modelsFetchInFlight = useRef<Promise<void> | null>(null);
   const fetchModels = useCallback(
-    async (forceRefresh = false) => {
-      setLoadingModels(true);
-      try {
-        const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
-        if (!res.ok) return;
-        const data = (await res.json()) as ModelsResponse;
-        if (Array.isArray(data.models) && data.models.length > 0) {
-          setModels(data.models);
-          setLiveDiscovered(Boolean(data.liveDiscovered));
-          setAccountSlot(data.accountSlot || '');
+    (forceRefresh = false): Promise<void> => {
+      // Dedupe concurrent refreshes (button + usage callback + mount):
+      // overlapping fetches toggled the spinner and swapped the list twice.
+      if (modelsFetchInFlight.current) return modelsFetchInFlight.current;
+      const run = (async () => {
+        if (forceRefresh) setLoadingModels(true);
+        try {
+          const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
+          if (!res.ok) return;
+          const data = (await res.json()) as ModelsResponse;
+          if (Array.isArray(data.models) && data.models.length > 0) {
+            // Keep previous list visible; swap only if actually changed.
+            setModels((prev) => stableModels(prev, data.models));
+            setLiveDiscovered(Boolean(data.liveDiscovered));
+            setAccountSlot(data.accountSlot || '');
+          }
+          if (data.usage && data.usage.config) {
+            syncUsageFormFromSnapshot(data.usage);
+          }
+        } catch {
+          // Retain existing models list
+        } finally {
+          if (forceRefresh) setLoadingModels(false);
+          modelsFetchInFlight.current = null;
         }
-        if (data.usage && data.usage.config) {
-          syncUsageFormFromSnapshot(data.usage);
-        }
-      } catch {
-        // Retain existing models list
-      } finally {
-        setLoadingModels(false);
-      }
+      })();
+      modelsFetchInFlight.current = run;
+      return run;
     },
     [syncUsageFormFromSnapshot],
   );
@@ -748,7 +783,7 @@ for block in msg.content:
         primaryActionDisabled={
           activeView === 'admin'
             ? isAdminLocked || cookieStatus?.source !== 'admin_store'
-            : loadingModels
+            : false
         }
       />
 
@@ -798,8 +833,9 @@ for block in msg.content:
             loadingModels={loadingModels}
             onRefreshModels={() => void fetchModels(true)}
             onUsageUpdated={() => {
+              // Usage snapshot already merges per-model usage; a second
+              // models fetch here swapped the list twice (flicker).
               void fetchUsageSnapshot();
-              void fetchModels(false);
             }}
             launchSpec={launchSpec}
             clearSignal={0}
