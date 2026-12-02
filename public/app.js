@@ -1,600 +1,739 @@
-// geminiweb playground — vanilla JS, no build step.
-const $ = (id) => document.getElementById(id);
-const TOKEN_KEY = 'gemini_gateway_admin_token';
+(() => {
+  const DEFAULT_PROMPT = `Extract all visible text and structured fields from the provided image(s) into clean JSON.
 
-const state = {
-  models: [],
-  photos: [], // {name, mime, base64}
-  authed: false,
-  authRequired: false,
-  tab: 'json',
-};
+Rules:
+- Preserve exact Bengali and English names from printed fields (ignore handwritten signatures).
+- Convert all ID numbers and dates to English digits (0-9), with spaces removed from ID numbers.
+- Format all dates as DD-MM-YYYY.
+- Return ONLY valid JSON with no markdown explanation.`;
 
-function apiKey() {
-  return $('apiKeyInput').value.trim() ||
-    sessionStorage.getItem(TOKEN_KEY) || '';
-}
+  const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
-function authHeaders(extra = {}) {
-  const key = apiKey();
-  return key ? { Authorization: `Bearer ${key}`, ...extra } : { ...extra };
-}
-
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { ...(opts.headers || {}), ...(opts.noAuth ? {} : authHeaders()) },
-  });
-  const text = await res.text();
-  let data = null;
-  try { data = JSON.parse(text); } catch { data = { _raw: text }; }
-  if (!res.ok) {
-    const err = new Error(
-      data?.detail
-      || (typeof data?.error === 'string' ? data.error : data?.error?.message)
-      || `HTTP ${res.status}`,
-    );
-    err.status = res.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
-}
-
-function maskBase64(obj) {
-  if (typeof obj === 'string') {
-    return obj.length > 80 && /^[A-Za-z0-9+/=]{80,}$/.test(obj.slice(0, 80))
-      ? `<base64 ${obj.length} chars>` : obj;
-  }
-  if (Array.isArray(obj)) return obj.map(maskBase64);
-  if (obj && typeof obj === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(obj)) out[k] = maskBase64(v);
-    return out;
-  }
-  return obj;
-}
-
-// ---------------------------------------------------------------------------
-// Views / login
-// ---------------------------------------------------------------------------
-function showView(name) {
-  document.querySelectorAll('.nav button').forEach((b) =>
-    b.classList.toggle('active', b.dataset.view === name));
-  document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
-  $(`view-${name}`).classList.remove('hidden');
-  if (name === 'models') renderModels();
-  if (name === 'admin') loadAdmin();
-}
-
-document.querySelectorAll('.nav button').forEach((b) =>
-  b.addEventListener('click', () => showView(b.dataset.view)));
-
-async function refreshAuth() {
-  try {
-    const s = await api('/api/auth/status', { noAuth: true });
-    state.authRequired = s.authRequired;
-    state.authed = s.authenticated;
-  } catch {
-    state.authed = false;
-  }
-  $('authBadge').textContent = !state.authRequired ? 'no password set'
-    : state.authed ? 'signed in' : 'signed out';
-  $('logoutBtn').classList.toggle('hidden', !state.authed);
-  $('loginGate').classList.toggle('hidden', state.authed || !state.authRequired);
-}
-
-async function refreshHealth() {
-  try {
-    const h = await api('/api/health', { noAuth: true });
-    $('healthBadge').textContent = h.status === 'ok'
-      ? `ok · backend ${h.backend}` : 'unhealthy';
-  } catch {
-    $('healthBadge').textContent = 'unreachable';
-  }
-}
-
-$('loginBtn').addEventListener('click', async () => {
-  const password = $('loginPassword').value;
-  $('loginError').classList.add('hidden');
-  try {
-    const res = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || 'Login failed.');
-    if (data.adminToken) sessionStorage.setItem(TOKEN_KEY, data.adminToken);
-    if (!$('apiKeyInput').value) $('apiKeyInput').value = password;
-    await refreshAuth();
-    await loadModels();
-  } catch (err) {
-    $('loginError').textContent = err.message;
-    $('loginError').classList.remove('hidden');
-  }
-});
-
-$('logoutBtn').addEventListener('click', async () => {
-  try { await fetch('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
-  sessionStorage.removeItem(TOKEN_KEY);
-  await refreshAuth();
-});
-
-// ---------------------------------------------------------------------------
-// Models
-// ---------------------------------------------------------------------------
-async function loadModels() {
-  try {
-    const data = await api('/api/models', { noAuth: true });
-    state.models = data.models || [];
-    const sel = $('modelSelect');
-    sel.innerHTML = '';
-    for (const m of state.models) {
-      const opt = document.createElement('option');
-      opt.value = m.id;
-      opt.textContent = `${m.displayName}${m.isAlias ? ' (alias)' : ''}`;
-      sel.appendChild(opt);
+  function formatByteCount(bytes) {
+    if (bytes >= 1_000_000) {
+      const mb = bytes / 1_000_000;
+      return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
     }
-    sel.value = data.defaultModel || 'gemini-3.6-flash';
-    $('modelsMeta').textContent =
-      `${state.models.length} models · live discovered: ${data.liveDiscovered ? 'yes' : 'no (curated catalog)'} · account slot: ${data.accountSlot ?? '—'}`;
-    renderModels();
-  } catch (err) {
-    $('modelSelect').innerHTML = `<option value="">failed to load models: ${err.message}</option>`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
-}
 
-function renderModels() {
-  const list = $('modelsList');
-  if (!state.models.length) { list.innerHTML = '<p class="muted">No models loaded yet.</p>'; return; }
-  list.innerHTML = '';
-  for (const m of state.models) {
-    const div = document.createElement('div');
-    div.className = 'model-row';
-    const u = m.usage;
-    div.innerHTML = `
-      <div><strong>${m.displayName}</strong> <code>${m.id}</code>
-      <span class="muted">${m.category} · ${m.isAlias ? 'alias' : 'native'} · ${m.supportsVision ? 'vision' : ''}</span></div>
-      <div class="muted">${u ? `today: ${u.requestsToday} req · ${u.totalTokensToday} tokens` : 'no usage yet'}</div>`;
-    list.appendChild(div);
+  const state = {
+    view: "test",
+    authRequired: false,
+    authenticated: true,
+    adminToken: null,
+    activeTab: "python",
+    cookieMode: "header",
+    maxUploadBytes: 20_000_000,
+    maxSingleFileBytes: 20_000_000,
+    files: [],
+    running: false,
+  };
+
+  function adminHeaders(extra = {}) {
+    return state.adminToken ? { ...extra, Authorization: `Bearer ${state.adminToken}` } : extra;
   }
-}
 
-$('refreshModelsBtn').addEventListener('click', loadModels);
+  const els = {
+    navTestBtn: document.getElementById("nav-test-btn"),
+    navAdminBtn: document.getElementById("nav-admin-btn"),
+    themeBtn: document.getElementById("theme-btn"),
+    logoutBtn: document.getElementById("logout-btn"),
+    primaryActionBtn: document.getElementById("primary-action-btn"),
+    testView: document.getElementById("test-view"),
+    adminView: document.getElementById("admin-view"),
+    testModel: document.getElementById("test-model"),
+    refreshModelsBtn: document.getElementById("refresh-models-btn"),
+    testThinking: document.getElementById("test-thinking"),
+    testJsonMode: document.getElementById("test-json-mode"),
+    testStream: document.getElementById("test-stream"),
+    testTemporary: document.getElementById("test-temporary"),
+    testPrompt: document.getElementById("test-prompt"),
+    resetPromptBtn: document.getElementById("reset-prompt-btn"),
+    testDropzone: document.getElementById("test-dropzone"),
+    testFileInput: document.getElementById("test-file-input"),
+    testPreviewGrid: document.getElementById("test-preview-grid"),
+    testPayloadMeta: document.getElementById("test-payload-meta"),
+    testApiKeyWrap: document.getElementById("test-api-key-wrap"),
+    testApiKey: document.getElementById("test-api-key"),
+    runTestBtn: document.getElementById("run-test-btn"),
+    testError: document.getElementById("test-error"),
+    testOutputMeta: document.getElementById("test-output-meta"),
+    testOutputPre: document.getElementById("test-output-pre"),
+    testEmpty: document.getElementById("test-empty"),
+    copyOutputBtn: document.getElementById("copy-output-btn"),
+    loginGate: document.getElementById("login-gate"),
+    loginForm: document.getElementById("login-form"),
+    loginPassword: document.getElementById("login-password"),
+    loginError: document.getElementById("login-error"),
+    adminShell: document.getElementById("admin-shell"),
+    cookieStatusText: document.getElementById("cookie-status-text"),
+    modeHeaderBtn: document.getElementById("mode-header-btn"),
+    modePairBtn: document.getElementById("mode-pair-btn"),
+    headerFields: document.getElementById("header-fields"),
+    pairFields: document.getElementById("pair-fields"),
+    cookieHeaderInput: document.getElementById("cookie-header-input"),
+    cookieForm: document.getElementById("cookie-form"),
+    psidInput: document.getElementById("psid-input"),
+    psidtsInput: document.getElementById("psidts-input"),
+    authUserInput: document.getElementById("auth-user-input"),
+    cookieFeedback: document.getElementById("cookie-feedback"),
+    epassportStatusText: document.getElementById("epassport-status-text"),
+    epassportWarning: document.getElementById("epassport-warning"),
+    epassportForm: document.getElementById("epassport-form"),
+    epassportRefreshToken: document.getElementById("epassport-refresh-token"),
+    epassportPhone: document.getElementById("epassport-phone"),
+    epassportCheckKey: document.getElementById("epassport-check-key"),
+    epassportNote: document.getElementById("epassport-note"),
+    epassportFeedback: document.getElementById("epassport-feedback"),
+    epassportResetBtn: document.getElementById("epassport-reset-btn"),
+    refreshCookiesBtn: document.getElementById("refresh-cookies-btn"),
+    backendVersion: document.getElementById("backend-version"),
+    backendStatus: document.getElementById("backend-status"),
+    usagePre: document.getElementById("usage-pre"),
+    usageFeedback: document.getElementById("usage-feedback"),
+    resetUsageBtn: document.getElementById("reset-usage-btn"),
+    snippetPre: document.getElementById("snippet-pre"),
+    copySnippetBtn: document.getElementById("copy-snippet-btn"),
+  };
 
-// ---------------------------------------------------------------------------
-// Photos
-// ---------------------------------------------------------------------------
-$('photoInput').addEventListener('change', async (e) => {
-  for (const file of e.target.files) {
-    const buf = await file.arrayBuffer();
-    const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
-    state.photos.push({ name: file.name, mime: file.type || 'image/jpeg', base64: b64 });
+  function stageOriginalImage(file) {
+    if (!ALLOWED_TYPES.has(file.type)) {
+      throw new Error(`Unsupported image type: ${file.type || "unknown"}`);
+    }
+    if (file.size > state.maxSingleFileBytes) {
+      throw new Error(
+        `"${file.name || "image"}" (${formatByteCount(file.size)}) exceeds the ${formatByteCount(state.maxSingleFileBytes)} limit.`
+      );
+    }
+    return {
+      file,
+      name: file.name || "image.jpg",
+      previewUrl: URL.createObjectURL(file),
+      size: file.size,
+    };
   }
-  renderPhotos();
-  updatePreview();
-});
 
-function renderPhotos() {
-  const box = $('photoPreview');
-  box.innerHTML = '';
-  state.photos.forEach((p, i) => {
-    const wrap = document.createElement('span');
-    wrap.className = 'photo';
-    wrap.innerHTML = `<img src="data:${p.mime};base64,${p.base64}" alt=""><span>${p.name}</span><button data-i="${i}">✕</button>`;
-    wrap.querySelector('button').addEventListener('click', () => {
-      state.photos.splice(i, 1);
-      renderPhotos();
-      updatePreview();
-    });
-    box.appendChild(wrap);
-  });
-}
+  async function addFiles(fileList) {
+    els.testError.classList.add("hidden");
+    for (const file of Array.from(fileList || [])) {
+      try {
+        state.files.push(stageOriginalImage(file));
+      } catch (err) {
+        els.testError.textContent = err.message || "Failed to process image.";
+        els.testError.classList.remove("hidden");
+      }
+    }
+    renderPreviews();
+  }
 
-// ---------------------------------------------------------------------------
-// Payload builders (mirror the backend's shapes)
-// ---------------------------------------------------------------------------
-function currentModel() {
-  return $('modelSelect').value || 'gemini-3.6-flash';
-}
-
-function buildPayload() {
-  const preset = $('presetSelect').value;
-  const model = currentModel();
-  const prompt = $('promptInput').value;
-  const system = $('systemInput').value.trim();
-  const thinking = $('thinkingSelect').value;
-  const jsonMode = $('jsonToggle').checked;
-  const stream = $('streamToggle').checked;
-  const temporary = $('tempToggle').checked;
-  const images = state.photos.map((p) => `data:${p.mime};base64,${p.base64}`);
-
-  switch (preset) {
-    case 'fast-binary':
-      return {
-        method: 'POST', path: '/api/generate/fast',
-        body: { prompt, model, thinking_mode: thinking, json_mode: jsonMode, temporary, images, stream },
+  function renderPreviews() {
+    els.testPreviewGrid.innerHTML = "";
+    state.files.forEach((item, idx) => {
+      const card = document.createElement("div");
+      card.className = "preview-card";
+      const img = document.createElement("img");
+      img.src = item.previewUrl;
+      img.alt = `Image ${idx + 1}`;
+      const foot = document.createElement("div");
+      foot.className = "preview-foot";
+      const label = document.createElement("span");
+      label.className = "mono";
+      label.textContent = `#${idx + 1} · ${formatByteCount(item.size)}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-mini";
+      btn.textContent = "×";
+      btn.onclick = () => {
+        URL.revokeObjectURL(item.previewUrl);
+        state.files.splice(idx, 1);
+        renderPreviews();
       };
-    case 'openai': {
-      const messages = [];
-      if (system) messages.push({ role: 'system', content: system });
-      const content = [{ type: 'text', text: prompt }];
-      for (const img of images) content.push({ type: 'image_url', image_url: { url: img } });
-      messages.push({ role: 'user', content });
-      const body = { model, messages, stream };
-      if (thinking !== 'auto') body.thinking_mode = thinking;
-      if (jsonMode) body.response_format = { type: 'json_object' };
-      return { method: 'POST', path: '/v1/chat/completions', body };
-    }
-    case 'claude': {
-      const content = [];
-      for (const img of images) {
-        const m = img.match(/^data:([^;]+);base64,(.*)$/s);
-        content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
-      }
-      content.push({ type: 'text', text: prompt });
-      const body = { model, max_tokens: 4096, messages: [{ role: 'user', content }], stream };
-      if (system) body.system = system;
-      if (thinking === 'off') body.thinking = { type: 'disabled' };
-      else if (thinking !== 'auto') {
-        const budget = { minimal: 512, low: 2048, medium: 8192, high: 32768 }[thinking] || 8192;
-        body.thinking = { type: 'enabled', budget_tokens: budget };
-      }
-      return { method: 'POST', path: '/v1/messages', body };
-    }
-    case 'gemini': {
-      const parts = [{ text: prompt }];
-      for (const img of images) {
-        const m = img.match(/^data:([^;]+);base64,(.*)$/s);
-        parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
-      }
-      const body = { contents: [{ role: 'user', parts }] };
-      if (system) body.systemInstruction = { parts: [{ text: system }] };
-      const gen = {};
-      if (jsonMode) gen.responseMimeType = 'application/json';
-      if (thinking !== 'auto') gen.thinkingConfig = { thinkingLevel: thinking };
-      if (Object.keys(gen).length) body.generationConfig = gen;
-      const action = stream ? ':streamGenerateContent' : ':generateContent';
-      return { method: 'POST', path: `/v1beta/models/${model}${action}`, body };
-    }
-    case 'models-gateway':
-      return { method: 'GET', path: '/api/models', body: null };
-    case 'models-openai':
-      return { method: 'GET', path: '/v1/models', body: null };
-    case 'health':
-      return { method: 'GET', path: '/api/health', body: null };
-    case 'multipart':
-    default:
-      return {
-        method: 'POST', path: '/api/generate', multipart: true,
-        body: { prompt, model, thinking_mode: thinking, json_mode: jsonMode, temporary, stream },
-      };
+      foot.append(label, btn);
+      card.append(img, foot);
+      els.testPreviewGrid.append(card);
+    });
+    const total = state.files.reduce((sum, f) => sum + f.size, 0);
+    els.testPayloadMeta.textContent = `${state.files.length} file${state.files.length === 1 ? "" : "s"} · ${formatByteCount(total)} / ${formatByteCount(state.maxUploadBytes)}`;
   }
-}
 
-function snippet(kind) {
-  const { method, path, body, multipart } = buildPayload();
-  const origin = window.location.origin;
-  const key = apiKey() || 'YOUR_APP_PASSWORD';
-  if (kind === 'curl') {
-    if (method === 'GET') return `curl -s ${origin}${path} \\\n  -H "Authorization: Bearer ${key}"`;
-    if (multipart) {
-      return `curl -s -X POST ${origin}${path} \\\n  -H "Authorization: Bearer ${key}" \\\n  -F "prompt=${$('promptInput').value.replace(/"/g, '\\"')}" \\\n  -F "model=${currentModel()}"${state.photos.length ? ' \\\n  -F "files=@photo.jpg"' : ''}`;
+  function buildSnippet(tab) {
+    const origin = window.location.origin;
+    const generateUrl = `${origin}/api/generate`;
+    const openaiBase = `${origin}/v1`;
+    if (tab === "python") {
+      return `import requests\n\nresp = requests.post(\n    "${generateUrl}",\n    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},\n    data={"prompt": "Describe this image", "model": "gemini-auto", "json_mode": "true"},\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json()["text"])`;
     }
-    return `curl -s -X POST ${origin}${path} \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(maskBase64(body))}'`;
+    if (tab === "openai") {
+      return `from openai import OpenAI\n\nclient = OpenAI(base_url="${openaiBase}", api_key="YOUR_APP_PASSWORD")\nresp = client.chat.completions.create(\n    model="gemini-auto",\n    messages=[{"role": "user", "content": "Return JSON with status=ok"}],\n    response_format={"type": "json_object"},\n)\nprint(resp.choices[0].message.content)`;
+    }
+    if (tab === "claude") {
+      return `import anthropic\n\nclient = anthropic.Anthropic(base_url="${origin}", api_key="YOUR_APP_PASSWORD")\nmsg = client.messages.create(\n    model="gemini-auto",\n    max_tokens=1024,\n    messages=[{"role": "user", "content": "Hello from Claude SDK!"}],\n)\nprint(msg.content[0].text)`;
+    }
+    return `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\\n  -H "x-goog-api-key: YOUR_APP_PASSWORD" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Hello Gemini Native!"}]}]}'`;
   }
-  if (kind === 'python') {
-    const b = JSON.stringify(maskBase64(body), null, 2);
-    return `import requests\n\nr = requests.${method.toLowerCase()}("${origin}${path}",\n    headers={"Authorization": "Bearer ${key}"}${body ? `,\n    json=${b}` : ''})\nprint(r.json())`;
+
+  function setCookieMode(mode) {
+    state.cookieMode = mode;
+    const isHeader = mode === "header";
+    els.modeHeaderBtn.classList.toggle("active", isHeader);
+    els.modePairBtn.classList.toggle("active", !isHeader);
+    els.headerFields.classList.toggle("hidden", !isHeader);
+    els.pairFields.classList.toggle("hidden", isHeader);
   }
-  if (kind === 'node') {
-    const b = JSON.stringify(maskBase64(body), null, 2);
-    return `const r = await fetch("${origin}${path}", {\n  method: "${method}",\n  headers: { "Authorization": "Bearer ${key}", "Content-Type": "application/json" }${body ? `,\n  body: JSON.stringify(${b})` : ''},\n});\nconsole.log(await r.json());`;
-  }
-  return JSON.stringify(maskBase64(body), null, 2);
-}
 
-function updatePreview() {
-  const { method, path } = buildPayload();
-  $('payloadPreview').textContent =
-    `${method} ${path}\n\n` + (state.tab === 'json' ? snippet('json') : snippet(state.tab));
-}
-
-document.querySelectorAll('.tabs button').forEach((b) =>
-  b.addEventListener('click', () => {
-    state.tab = b.dataset.tab;
-    document.querySelectorAll('.tabs button').forEach((x) =>
-      x.classList.toggle('active', x === b));
-    updatePreview();
-  }));
-
-['modelSelect', 'presetSelect', 'systemInput', 'promptInput', 'thinkingSelect', 'jsonToggle', 'streamToggle', 'tempToggle'].forEach((id) =>
-  $(id).addEventListener('input', updatePreview));
-
-// ---------------------------------------------------------------------------
-// Send
-// ---------------------------------------------------------------------------
-$('sendBtn').addEventListener('click', async () => {
-  const { method, path, body, multipart } = buildPayload();
-  const stream = $('streamToggle').checked && (path.startsWith('/api/generate') || path === '/v1/chat/completions' || path === '/v1/messages' || path.includes(':streamGenerateContent'));
-  $('sendStatus').textContent = 'sending…';
-  $('responseBox').textContent = '';
-  $('thoughtsBox').classList.add('hidden');
-  const started = Date.now();
-  try {
-    let res;
-    if (multipart) {
-      const fd = new FormData();
-      for (const [k, v] of Object.entries(body)) fd.append(k, String(v));
-      for (const p of state.photos) {
-        const blob = await (await fetch(`data:${p.mime};base64,${p.base64}`)).blob();
-        fd.append('files', blob, p.name);
+  async function refreshModels(force = false) {
+    try {
+      const res = await fetch(force ? "/api/models?refresh=1" : "/api/models");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        const current = els.testModel.value;
+        els.testModel.innerHTML = "";
+        data.models.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = `${m.id} — ${m.displayName}`;
+          els.testModel.append(opt);
+        });
+        if (data.models.some((m) => m.id === current)) {
+          els.testModel.value = current;
+        }
       }
-      res = await fetch(path, { method, headers: authHeaders(), body: fd });
-    } else if (method === 'GET') {
-      res = await fetch(path, { headers: authHeaders() });
-    } else {
-      res = await fetch(path, {
-        method,
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(body),
-      });
+    } catch {
+      // Keep default options
+    }
+  }
+
+  function renderView() {
+    const isTest = state.view === "test";
+    els.testView.classList.toggle("hidden", !isTest);
+    els.adminView.classList.toggle("hidden", isTest);
+    els.navTestBtn.classList.toggle("active", isTest);
+    els.navAdminBtn.classList.toggle("active", !isTest);
+    els.primaryActionBtn.textContent = isTest ? "Clear Test" : "Clear Cookies";
+
+    const needsKeyInTest = state.authRequired && !state.authenticated;
+    els.testApiKeyWrap.classList.toggle("hidden", !needsKeyInTest);
+    els.logoutBtn.classList.toggle("hidden", !(state.authRequired && state.authenticated));
+
+    if (!isTest) {
+      if (needsKeyInTest) {
+        els.loginGate.classList.remove("hidden");
+        els.adminShell.classList.add("hidden");
+      } else {
+        els.loginGate.classList.add("hidden");
+        els.adminShell.classList.remove("hidden");
+        refreshCookieStatus();
+        refreshEpassportStatus();
+        refreshBackendUsage();
+      }
+    }
+  }
+
+  async function refreshCookieStatus() {
+    const res = await fetch("/api/admin/cookies", { headers: adminHeaders() });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
     }
     if (!res.ok) {
-      const t = await res.text();
-      let msg = t;
-      try { msg = JSON.parse(t).detail || JSON.parse(t).error?.message || t; } catch { /* keep raw */ }
-      throw new Error(`HTTP ${res.status}: ${msg}`);
-    }
-    if (stream && res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      let text = '';
-      let thoughts = '';
-      const render = () => {
-        $('responseBox').textContent = text || '(streaming…)';
-        if (thoughts) {
-          $('thoughtsBox').textContent = `Upstream Reasoning Trace (thoughts)\n${thoughts}`;
-          $('thoughtsBox').classList.remove('hidden');
-        }
-      };
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const blocks = buf.split('\n\n');
-        buf = blocks.pop();
-        for (const block of blocks) {
-          for (const line of block.split('\n')) {
-            if (line.startsWith('event:')) continue;
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === '[DONE]') continue;
-            try {
-              const obj = JSON.parse(data);
-              if (obj.choices?.[0]?.delta) {
-                const d = obj.choices[0].delta;
-                if (d.content) text += d.content;
-                if (d.reasoning_content) thoughts += d.reasoning_content;
-              } else if (obj.candidates) {
-                text = obj.candidates[0]?.content?.parts?.map((p) => p.text).join('') || text;
-              } else if (obj.content) {
-                for (const b of obj.content) if (b.type === 'text') text += b.text;
-              } else if (obj.delta?.text) {
-                text += obj.delta.text;
-              }
-              render();
-            } catch { /* partial chunk */ }
-          }
-        }
-      }
-      $('sendStatus').textContent = `done in ${Date.now() - started} ms (streamed)`;
-      render();
+      els.cookieStatusText.textContent = "Unavailable";
       return;
     }
     const data = await res.json();
-    if (data.thoughts) {
-      $('thoughtsBox').textContent = `Upstream Reasoning Trace (thoughts)\n${data.thoughts}`;
-      $('thoughtsBox').classList.remove('hidden');
+    if (!data.configured) {
+      els.cookieStatusText.textContent = "Not configured";
+    } else {
+      const parts = [
+        data.source === "admin_store" ? "Server Store" : data.source,
+        data.mode === "header" ? "Header" : "Pair",
+        data.authUser ? `/u/${data.authUser}` : null,
+        data.fingerprint ? `#${data.fingerprint}` : null,
+      ].filter(Boolean);
+      els.cookieStatusText.textContent = parts.join(" · ");
     }
-    $('responseBox').textContent = JSON.stringify(data, null, 2);
-    $('sendStatus').textContent = `done in ${Date.now() - started} ms`;
-  } catch (err) {
-    $('responseBox').textContent = `Error: ${err.message}`;
-    $('sendStatus').textContent = 'failed';
   }
-});
 
-$('clearBtn').addEventListener('click', () => {
-  $('promptInput').value = '';
-  $('responseBox').textContent = 'No response yet.';
-  $('thoughtsBox').classList.add('hidden');
-  state.photos = [];
-  renderPhotos();
-  updatePreview();
-});
-
-// ---------------------------------------------------------------------------
-// Admin
-// ---------------------------------------------------------------------------
-$('cookieMode').addEventListener('change', () => {
-  const pair = $('cookieMode').value === 'pair';
-  $('pairInputs').classList.toggle('hidden', !pair);
-  $('cookieHeaderLabel').classList.toggle('hidden', pair);
-});
-
-function renderEpassportStatus(s) {
-  const mongo = !s.mongo_configured ? 'MongoDB not configured'
-    : s.mongo_reachable === false ? 'MongoDB unreachable'
-    : 'MongoDB connected';
-  const refresh = s.has_refresh_token
-    ? `refresh token saved (${s.refresh_token_source})`
-    : 'refresh token not saved';
-  const phone = s.phone ? `phone ${s.phone} (${s.phone_source})` : 'phone not set';
-  const checkKey = s.has_check_key
-    ? `check key saved (${s.check_key_source})`
-    : 'no check key';
-  const session = s.token_state_present ? 'session stored' : 'no stored session';
-  const expiry = s.access_expires_at
-    ? ` · access token expires ${new Date(s.access_expires_at * 1000).toLocaleString()}`
-    : '';
-  $('epassportStatus').textContent =
-    `${s.configured ? 'Configured' : 'Not configured'} · ${mongo} · ${refresh} · ${phone} · ${checkKey} · ${session}${expiry}`;
-  const warning = !s.mongo_configured
-    ? 'MongoDB is not configured: set the same MONGODB_URI in Railway in both projects, then save the refresh token, phone and check key here.'
-    : s.error || '';
-  $('epassportWarning').textContent = warning;
-  $('epassportWarning').classList.toggle('hidden', !warning);
-  $('epassportEncryption').textContent = s.encryption_on
-    ? 'Encryption on: the panel config and session are stored AES-256-GCM encrypted in MongoDB.'
-    : 'Encryption off: the panel config and session are stored plain in your MongoDB; set EPASSPORT_STATE_SECRET (same value in both projects) to encrypt them.';
-  // Secret inputs are never prefilled; the placeholder says whether a
-  // value is already saved. The phone is prefilled with the effective one.
-  $('epassportRefreshToken').placeholder = s.has_refresh_token
-    ? `Saved (${s.refresh_token_source}) — leave blank to keep`
-    : 'Not saved — paste refresh token';
-  $('epassportCheckKey').placeholder = s.has_check_key
-    ? `Saved (${s.check_key_source}) — leave blank to keep`
-    : 'Not saved — optional check key';
-  $('epassportPhone').value = s.phone || '';
-  $('saveEpassportBtn').disabled = !s.mongo_configured;
-  $('resetEpassportBtn').disabled = !s.mongo_configured;
-}
-
-async function loadEpassportStatus() {
-  const s = await api('/api/admin/epassport');
-  renderEpassportStatus(s);
-  return s;
-}
-
-async function loadAdmin() {
-  try {
-    const s = await api('/api/admin/cookies');
-    $('cookieStatus').textContent = JSON.stringify(s, null, 2);
-  } catch (err) {
-    $('cookieStatus').textContent = `Error: ${err.message}`;
+  function renderEpassportStatus(data) {
+    const parts = [
+      data.configured ? "Configured" : "Not configured",
+      data.has_refresh_token
+        ? `token: ${data.refresh_token_source || "saved"}`
+        : "token: not saved",
+      data.has_check_key ? "check key: set" : "check key: not set",
+      data.encryption_on ? "encryption on" : "encryption off",
+    ];
+    els.epassportStatusText.textContent = parts.join(" · ");
+    els.epassportPhone.value = data.phone || "";
+    els.epassportRefreshToken.placeholder = data.has_refresh_token
+      ? `Saved (${data.refresh_token_source || "saved"}) — leave blank to keep`
+      : "Not saved";
+    els.epassportCheckKey.placeholder = data.has_check_key
+      ? `Saved (${data.check_key_source || "saved"}) — leave blank to keep`
+      : "Not saved";
+    els.epassportNote.textContent =
+      (data.encryption_on
+        ? "Encryption on (EPASSPORT_STATE_SECRET): stored config and token state are encrypted at rest. "
+        : "Encryption off: without EPASSPORT_STATE_SECRET (same value in both projects) stored config and token state are plain in your MongoDB. ") +
+      "Leave the refresh token or check key blank to keep the saved value; Reset clears all e-Passport config and token state.";
+    let warning = "";
+    if (!data.mongo_configured) {
+      warning =
+        "MONGODB_URI is not set. Set the same MONGODB_URI in Railway in both gateway projects, then save the e-Passport config here.";
+    } else if (data.mongo_reachable === false) {
+      warning = "MongoDB is unreachable, so e-Passport config cannot be loaded or saved right now.";
+    } else if (data.error) {
+      warning = data.error;
+    }
+    els.epassportWarning.textContent = warning;
+    els.epassportWarning.classList.toggle("hidden", !warning);
   }
-  try {
-    await loadEpassportStatus();
-  } catch (err) {
-    $('epassportStatus').textContent = `Error: ${err.message}`;
-  }
-  try {
-    const b = await api('/api/backend/status');
-    $('backendVersion').textContent = b.version || 'unknown';
-    $('backendStatus').textContent = b.ready ? 'running' : `status: ${b.status}`;
-  } catch (err) {
-    $('backendStatus').textContent = `Error: ${err.message}`;
-  }
-  try {
-    const u = await api('/api/usage');
-    $('usageBox').textContent = JSON.stringify(u, null, 2);
-  } catch (err) {
-    $('usageBox').textContent = `Error: ${err.message}`;
-  }
-}
 
-$('saveCookieBtn').addEventListener('click', async () => {
-  $('cookieMsg').textContent = 'Saving & validating…';
-  const mode = $('cookieMode').value;
-  const body = {
-    mode,
-    auth_user: Number($('authUserInput').value || 0),
-  };
-  if (mode === 'pair') {
-    body.secure_1psid = $('psidInput').value.trim();
-    body.secure_1psidts = $('psidtsInput').value.trim();
-  } else {
-    body.cookie_header = $('cookieInput').value.trim();
+  async function refreshEpassportStatus() {
+    try {
+      const res = await fetch("/api/admin/epassport", { headers: adminHeaders() });
+      if (res.status === 401) {
+        state.adminToken = null;
+        state.authenticated = false;
+        renderView();
+        return;
+      }
+      if (!res.ok) {
+        els.epassportStatusText.textContent = "Unavailable";
+        return;
+      }
+      renderEpassportStatus(await res.json());
+    } catch {
+      els.epassportStatusText.textContent = "Unavailable";
+    }
   }
-  try {
-    const r = await api('/api/admin/cookies', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    $('cookieMsg').textContent = `Saved. ${r.detail || ''} Available models: ${(r.availableModels || []).join(', ') || '—'}`;
-    await loadAdmin();
-  } catch (err) {
-    $('cookieMsg').textContent = `Failed: ${err.message}`;
-  }
-});
 
-$('refreshCookieBtn').addEventListener('click', async () => {
-  $('cookieMsg').textContent = 'Refreshing…';
-  try {
-    const r = await api('/api/admin/cookies/refresh', { method: 'POST' });
-    $('cookieMsg').textContent = `Refreshed. rotated: ${r.rotated}`;
-    await loadAdmin();
-  } catch (err) {
-    $('cookieMsg').textContent = `Failed: ${err.message}`;
+  async function refreshBackendUsage() {
+    try {
+      const res = await fetch("/api/backend/status", { headers: adminHeaders() });
+      if (res.ok) {
+        const b = await res.json();
+        els.backendVersion.textContent = b.version || "unknown";
+        els.backendStatus.textContent = b.ready ? "running" : `status: ${b.status}`;
+      } else {
+        els.backendStatus.textContent = "Unavailable";
+      }
+    } catch {
+      els.backendStatus.textContent = "Unavailable";
+    }
+    try {
+      const res = await fetch("/api/usage", { headers: adminHeaders() });
+      els.usagePre.textContent = res.ok
+        ? JSON.stringify(await res.json(), null, 2)
+        : "Unavailable";
+    } catch {
+      els.usagePre.textContent = "Unavailable";
+    }
   }
-});
 
-$('deleteCookieBtn').addEventListener('click', async () => {
-  if (!confirm('Delete the stored Google cookie?')) return;
-  try {
-    await api('/api/admin/cookies', { method: 'DELETE' });
-    $('cookieMsg').textContent = 'Deleted.';
-    await loadAdmin();
-  } catch (err) {
-    $('cookieMsg').textContent = `Failed: ${err.message}`;
+  async function runTestExtraction() {
+    if (state.running) return;
+    const prompt = els.testPrompt.value.trim();
+    if (!prompt) {
+      els.testError.textContent = "Prompt cannot be empty.";
+      els.testError.classList.remove("hidden");
+      return;
+    }
+    const total = state.files.reduce((sum, f) => sum + f.size, 0);
+    if (total > state.maxUploadBytes) {
+      els.testError.textContent = `Total upload payload exceeds ${formatByteCount(state.maxUploadBytes)} limit.`;
+      els.testError.classList.remove("hidden");
+      return;
+    }
+
+    state.running = true;
+    els.runTestBtn.disabled = true;
+    els.runTestBtn.textContent = "Running...";
+    els.testError.classList.add("hidden");
+    els.testEmpty.classList.add("hidden");
+
+    try {
+      const form = new FormData();
+      form.append("prompt", prompt);
+      form.append("model", els.testModel.value || "gemini-auto");
+      form.append("thinking", els.testThinking.checked ? "true" : "false");
+      form.append("json_mode", els.testJsonMode.checked ? "true" : "false");
+      form.append("temporary", els.testTemporary.checked ? "true" : "false");
+      const streaming = els.testStream.checked;
+      if (streaming) form.append("stream", "true");
+      state.files.forEach((f) => form.append("files", f.file, f.name));
+
+      const headers = adminHeaders();
+      if (!state.adminToken && state.authRequired && !state.authenticated && els.testApiKey.value.trim()) {
+        headers["X-API-Key"] = els.testApiKey.value.trim();
+      }
+
+      const res = await fetch("/api/generate", { method: "POST", headers, body: form });
+      if (streaming && res.ok && res.body) {
+        els.testOutputPre.textContent = "";
+        els.testOutputPre.classList.remove("hidden");
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let text = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const blocks = buf.split("\n\n");
+          buf = blocks.pop();
+          for (const block of blocks) {
+            for (const line of block.split("\n")) {
+              if (!line.startsWith("data:")) continue;
+              const data = line.slice(5).trim();
+              if (!data || data === "[DONE]") continue;
+              try {
+                const obj = JSON.parse(data);
+                const delta = obj.choices?.[0]?.delta;
+                if (delta?.content) text += delta.content;
+              } catch {
+                // partial chunk
+              }
+            }
+          }
+          els.testOutputPre.textContent = text || "(streaming…)";
+        }
+        els.testOutputMeta.textContent = `Model: ${els.testModel.value} · Streamed`;
+        els.copyOutputBtn.classList.remove("hidden");
+        return;
+      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.detail || body.error?.message || `Request failed (${res.status}).`);
+      }
+      els.testOutputMeta.textContent = `Model: ${body.model || els.testModel.value}${body.temporary ? " · Temporary" : ""}`;
+      els.testOutputPre.textContent = body.text || "";
+      els.testOutputPre.classList.remove("hidden");
+      els.copyOutputBtn.classList.remove("hidden");
+    } catch (err) {
+      els.testError.textContent = err.message || "Extraction failed.";
+      els.testError.classList.remove("hidden");
+    } finally {
+      state.running = false;
+      els.runTestBtn.disabled = false;
+      els.runTestBtn.textContent = "Test Extraction";
+    }
   }
-});
 
-$('saveEpassportBtn').addEventListener('click', async () => {
-  // Phone is always sent; secrets only when typed (blank keeps the saved
-  // value on the server).
-  const body = { phone: $('epassportPhone').value.trim() };
-  const refreshToken = $('epassportRefreshToken').value.trim();
-  if (refreshToken) body.refresh_token = refreshToken;
-  const checkKey = $('epassportCheckKey').value.trim();
-  if (checkKey) body.check_key = checkKey;
-  $('epassportMsg').textContent = 'Saving…';
-  try {
-    await api('/api/admin/epassport', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+  function clearTest() {
+    state.files.forEach((f) => URL.revokeObjectURL(f.previewUrl));
+    state.files = [];
+    renderPreviews();
+    els.testPrompt.value = DEFAULT_PROMPT;
+    els.testError.classList.add("hidden");
+    els.testOutputPre.classList.add("hidden");
+    els.copyOutputBtn.classList.add("hidden");
+    els.testEmpty.classList.remove("hidden");
+    els.testOutputMeta.textContent = "Response from POST /api/generate will appear here";
+  }
+
+  async function init() {
+    els.testPrompt.value = DEFAULT_PROMPT;
+    els.snippetPre.textContent = buildSnippet(state.activeTab);
+    setCookieMode("header");
+    try {
+      const [authRes, healthRes] = await Promise.all([
+        fetch("/api/auth/status"),
+        fetch("/api/health").catch(() => null),
+      ]);
+      const data = await authRes.json();
+      state.authRequired = Boolean(data.authRequired);
+      state.authenticated = Boolean(data.authenticated);
+      if (healthRes && healthRes.ok) {
+        const health = await healthRes.json().catch(() => null);
+        if (health && typeof health.maxUploadBytes === "number" && health.maxUploadBytes > 0) {
+          state.maxUploadBytes = health.maxUploadBytes;
+        }
+        if (health && typeof health.maxSingleFileBytes === "number" && health.maxSingleFileBytes > 0) {
+          state.maxSingleFileBytes = health.maxSingleFileBytes;
+        }
+      }
+    } catch {
+      // Keep open default
+    }
+    renderPreviews();
+    renderView();
+    refreshModels(false);
+  }
+
+  els.navTestBtn.addEventListener("click", () => {
+    state.view = "test";
+    renderView();
+  });
+  els.navAdminBtn.addEventListener("click", () => {
+    state.view = "admin";
+    renderView();
+  });
+  els.modeHeaderBtn.addEventListener("click", () => setCookieMode("header"));
+  els.modePairBtn.addEventListener("click", () => setCookieMode("pair"));
+  els.refreshModelsBtn.addEventListener("click", () => refreshModels(true));
+  els.resetPromptBtn.addEventListener("click", () => {
+    els.testPrompt.value = DEFAULT_PROMPT;
+  });
+  els.testDropzone.addEventListener("click", () => els.testFileInput.click());
+  els.testFileInput.addEventListener("change", (e) => {
+    addFiles(e.target.files);
+    e.target.value = "";
+  });
+  els.testDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    els.testDropzone.classList.add("dragover");
+  });
+  els.testDropzone.addEventListener("dragleave", () => els.testDropzone.classList.remove("dragover"));
+  els.testDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    els.testDropzone.classList.remove("dragover");
+    addFiles(e.dataTransfer.files);
+  });
+  window.addEventListener("paste", (e) => {
+    if (state.view !== "test") return;
+    const files = [];
+    for (const item of e.clipboardData?.items || []) {
+      if (item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) addFiles(files);
+  });
+
+  els.runTestBtn.addEventListener("click", runTestExtraction);
+  els.copyOutputBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(els.testOutputPre.textContent || "").then(() => {
+      els.copyOutputBtn.textContent = "Copied!";
+      setTimeout(() => {
+        els.copyOutputBtn.textContent = "Copy Output";
+      }, 1500);
     });
-    $('epassportRefreshToken').value = '';
-    $('epassportCheckKey').value = '';
-    await loadEpassportStatus();
-    $('epassportMsg').textContent = 'Saved.';
-  } catch (err) {
-    $('epassportMsg').textContent = `Failed: ${err.message}`;
-  }
-});
+  });
 
-$('resetEpassportBtn').addEventListener('click', async () => {
-  if (!confirm('Reset the e-Passport panel config and stored session? Env fallback values will apply again.')) return;
-  $('epassportMsg').textContent = 'Resetting…';
-  try {
-    await api('/api/admin/epassport/reset', { method: 'POST' });
-    $('epassportRefreshToken').value = '';
-    $('epassportCheckKey').value = '';
-    await loadEpassportStatus();
-    $('epassportMsg').textContent = 'Reset.';
-  } catch (err) {
-    $('epassportMsg').textContent = `Failed: ${err.message}`;
-  }
-});
+  els.primaryActionBtn.addEventListener("click", async () => {
+    if (state.view === "test") {
+      clearTest();
+    } else {
+      const res = await fetch("/api/admin/cookies", { method: "DELETE", headers: adminHeaders() });
+      if (res.status === 401) {
+        state.adminToken = null;
+        state.authenticated = false;
+        renderView();
+        return;
+      }
+      if (res.ok) {
+        els.cookieFeedback.textContent = "Cleared stored runtime cookies.";
+        els.cookieFeedback.className = "alert-ok";
+        refreshCookieStatus();
+        refreshModels(true);
+      }
+    }
+  });
 
-$('resetUsageBtn').addEventListener('click', async () => {
-  if (!confirm('Reset all usage counters?')) return;
-  try {
-    await api('/api/admin/usage/reset', { method: 'POST' });
-    await loadAdmin();
-  } catch (err) {
-    alert(`Failed: ${err.message}`);
-  }
-});
+  els.loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.loginError.classList.add("hidden");
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: els.loginPassword.value }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      els.loginPassword.value = "";
+      state.adminToken = body.adminToken || null;
+      state.authenticated = true;
+      renderView();
+    } else {
+      els.loginError.textContent = body.detail || "Invalid password.";
+      els.loginError.classList.remove("hidden");
+    }
+  });
 
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
-(async () => {
-  await refreshAuth();
-  await refreshHealth();
-  await loadModels();
-  updatePreview();
-  setInterval(refreshHealth, 30000);
+  els.logoutBtn.addEventListener("click", async () => {
+    await fetch("/api/logout", { method: "POST", headers: adminHeaders() });
+    state.adminToken = null;
+    state.authenticated = false;
+    renderView();
+  });
+
+  els.cookieForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload =
+      state.cookieMode === "header"
+        ? {
+            mode: "header",
+            cookie_header: els.cookieHeaderInput.value.trim(),
+            auth_user: els.authUserInput.value.trim(),
+          }
+        : {
+            mode: "pair",
+            secure_1psid: els.psidInput.value.trim(),
+            secure_1psidts: els.psidtsInput.value.trim(),
+            auth_user: els.authUserInput.value.trim(),
+          };
+    const res = await fetch("/api/admin/cookies", {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.cookieFeedback.textContent = body.detail || "Failed to validate and save cookies.";
+      els.cookieFeedback.className = "alert-error";
+      return;
+    }
+    els.cookieHeaderInput.value = "";
+    els.psidInput.value = "";
+    els.psidtsInput.value = "";
+    els.cookieFeedback.textContent = "Validated session, saved server-side, and refreshed models.";
+    els.cookieFeedback.className = "alert-ok";
+    refreshCookieStatus();
+    refreshModels(true);
+  });
+
+  els.epassportForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    // Phone is always sent (prefilled); secret fields are sent only
+    // when typed, so leaving them blank keeps the saved value.
+    const payload = { phone: els.epassportPhone.value.trim() };
+    if (els.epassportRefreshToken.value.trim()) {
+      payload.refresh_token = els.epassportRefreshToken.value.trim();
+    }
+    if (els.epassportCheckKey.value.trim()) {
+      payload.check_key = els.epassportCheckKey.value.trim();
+    }
+    const res = await fetch("/api/admin/epassport", {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.epassportFeedback.textContent =
+        body.error || body.detail || "Failed to save e-Passport config.";
+      els.epassportFeedback.className = "alert-error";
+      return;
+    }
+    els.epassportRefreshToken.value = "";
+    els.epassportCheckKey.value = "";
+    renderEpassportStatus(body);
+    els.epassportFeedback.textContent = "Saved e-Passport config.";
+    els.epassportFeedback.className = "alert-ok";
+  });
+
+  els.epassportResetBtn.addEventListener("click", async () => {
+    if (!window.confirm("Reset e-Passport config and token state? The refresh token, phone and check key saved in the panel will be cleared.")) {
+      return;
+    }
+    const res = await fetch("/api/admin/epassport/reset", {
+      method: "POST",
+      headers: adminHeaders(),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.epassportFeedback.textContent =
+        body.error || body.detail || "Failed to reset e-Passport config.";
+      els.epassportFeedback.className = "alert-error";
+      return;
+    }
+    els.epassportRefreshToken.value = "";
+    els.epassportCheckKey.value = "";
+    renderEpassportStatus(body);
+    els.epassportFeedback.textContent = "Cleared e-Passport config and token state.";
+    els.epassportFeedback.className = "alert-ok";
+  });
+
+  els.refreshCookiesBtn.addEventListener("click", async () => {
+    const res = await fetch("/api/admin/cookies/refresh", {
+      method: "POST",
+      headers: adminHeaders(),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.cookieFeedback.textContent = body.detail || "Failed to refresh cookies.";
+      els.cookieFeedback.className = "alert-error";
+      return;
+    }
+    els.cookieFeedback.textContent = `Refreshed. rotated: ${body.rotated}`;
+    els.cookieFeedback.className = "alert-ok";
+    refreshCookieStatus();
+  });
+
+  els.resetUsageBtn.addEventListener("click", async () => {
+    if (!window.confirm("Reset all usage counters?")) return;
+    const res = await fetch("/api/admin/usage/reset", {
+      method: "POST",
+      headers: adminHeaders(),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      els.usageFeedback.textContent = body.detail || "Failed to reset usage counters.";
+      els.usageFeedback.className = "alert-error";
+      return;
+    }
+    els.usageFeedback.textContent = "Usage counters reset.";
+    els.usageFeedback.className = "alert-ok";
+    refreshBackendUsage();
+  });
+
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeTab = btn.getAttribute("data-tab");
+      document.querySelectorAll("[data-tab]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      els.snippetPre.textContent = buildSnippet(state.activeTab);
+    });
+  });
+
+  els.copySnippetBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(els.snippetPre.textContent || "").then(() => {
+      els.copySnippetBtn.textContent = "Copied!";
+      setTimeout(() => {
+        els.copySnippetBtn.textContent = "Copy Snippet";
+      }, 1500);
+    });
+  });
+
+  els.themeBtn.addEventListener("click", () => {
+    const dark = document.documentElement.classList.toggle("dark");
+    els.themeBtn.textContent = dark ? "Light Mode" : "Dark Mode";
+  });
+
+  init();
 })();
