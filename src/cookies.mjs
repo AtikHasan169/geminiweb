@@ -36,54 +36,78 @@ export const REQUIRED_COOKIES = [
 
 const TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-export function parseCookieInput(input) {
-  let text = String(input || '').trim();
-  // Accept a JSON paste: {"cookie": "...", "authuser": 4} or an array of
-  // {name, value} / a name->value object (cookie-editor exports).
-  if (text.startsWith('{') || text.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(text);
-      if (Array.isArray(parsed)) {
-        const parts = parsed
-          .filter((c) => c && typeof c.name === 'string' && typeof c.value === 'string')
-          .map((c) => `${c.name}=${c.value}`);
-        text = parts.join('; ');
-      } else if (parsed && typeof parsed === 'object') {
-        if (typeof parsed.cookie === 'string') {
-          text = parsed.cookie;
-        } else {
-          text = Object.entries(parsed)
-            .filter(([k, v]) => k !== 'authuser' && typeof v === 'string')
-            .map(([k, v]) => `${k}=${v}`)
-            .join('; ');
-        }
-      }
-    } catch {
-      // not valid JSON — treat as a raw header below
-    }
-  }
-  // Strip an optional "cookie:" prefix and surrounding quotes.
-  text = text.replace(/^cookie:\s*/i, '').trim();
-  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
-    text = text.slice(1, -1);
-  }
+const GEMINI_COOKIE_DOMAIN = /^\.?(gemini\.)?google\.com$/i;
+
+function cookiePasteText(input) {
+  const text = String(input ?? '').trim().replace(/^['"]|['"]$/g, '').trim();
+  return text.replace(/^cookie\s*:\s*/i, '');
+}
+
+function pairsFromHeader(text) {
   const pairs = [];
-  const seen = new Set();
-  for (const part of text.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq === -1) continue;
-    const name = part.slice(0, eq).trim();
-    const value = part.slice(eq + 1).trim();
-    if (!name || !value || seen.has(name)) continue;
-    if (!TOKEN_RE.test(name)) continue;
-    // eslint-disable-next-line no-control-regex
-    if (/[\x00-\x1F\x7F;]/.test(value)) continue;
-    seen.add(name);
-    pairs.push([name, value]);
+  for (const part of text.split(/;|\r?\n/)) {
+    const p = part.trim();
+    const i = p.indexOf('=');
+    if (i > 0) pairs.push([p.slice(0, i).trim(), p.slice(i + 1).trim()]);
   }
-  const missing = REQUIRED_COOKIES.filter((name) => !seen.has(name));
-  const header = pairs.map(([n, v]) => `${n}=${v}`).join('; ');
-  return { header, missing, count: pairs.length };
+  return pairs;
+}
+
+function pairsFromTable(text) {
+  const pairs = [];
+  for (const line of text.split(/\r?\n/)) {
+    const cols = line.split('\t').map((c) => c.trim());
+    if (cols.length < 3 || !TOKEN_RE.test(cols[0]) || !cols[1]) continue;
+    if (GEMINI_COOKIE_DOMAIN.test(cols[2])) pairs.push([cols[0], cols[1]]);
+  }
+  return pairs;
+}
+
+function pairsFromJSON(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return null; }
+  if (Array.isArray(v)) {
+    return v.filter((c) => c && typeof c.name === 'string' && typeof c.value === 'string' &&
+      (typeof c.domain !== 'string' || GEMINI_COOKIE_DOMAIN.test(c.domain)))
+      .map((c) => [c.name, c.value]);
+  }
+  if (v && typeof v === 'object') {
+    if (typeof v.cookie === 'string') return pairsFromHeader(v.cookie);
+    return Object.entries(v).filter(([k, val]) => k !== 'authuser' && typeof val === 'string');
+  }
+  return null;
+}
+
+// Magpie parseCookieInput parity: header (optional cookie: prefix), DevTools
+// cookie-table rows, or JSON export. Full set required; no pair mode.
+export function parseCookieInput(input) {
+  const text = cookiePasteText(input);
+  let pairs = null;
+  if (text.startsWith('{') || text.startsWith('[')) pairs = pairsFromJSON(text);
+  if (!pairs && text.includes('\t')) pairs = pairsFromTable(text);
+  if (!pairs) pairs = pairsFromHeader(text);
+  const cookies = new Map();
+  for (const [name, value] of pairs) {
+    if (!TOKEN_RE.test(name) || /[\x00-\x1f\x7f;]/.test(value) || !value) continue;
+    if (!cookies.has(name)) cookies.set(name, value);
+  }
+  const missing = REQUIRED_COOKIES.filter((n) => !cookies.has(n));
+  const header = [...cookies].map(([n, v]) => `${n}=${v}`).join('; ');
+  return { header, missing, count: cookies.size };
+}
+
+// Magpie parseSignInPaste: JSON paste may carry authuser.
+export function parseSignInPaste(input) {
+  const text = cookiePasteText(input);
+  let authuser;
+  if (text.startsWith('{')) {
+    try {
+      const v = JSON.parse(text);
+      if (v && typeof v === 'object' && !Array.isArray(v) &&
+          v.authuser !== undefined && v.authuser !== null) authuser = v.authuser;
+    } catch { /* raw header */ }
+  }
+  return { authuser };
 }
 
 export function sanitizeAuthUser(value) {
@@ -442,10 +466,10 @@ async function addCookieToBackend(header, authUser, { keepOnCheckFail = false } 
       { status: 500 },
     );
   }
-  const label = `GeminiWeb ${new Date().toISOString().slice(0, 10)}`;
+  const label = `Magpie ${new Date().toISOString().slice(0, 10)}`;
   const addRes = await adminRequest('cookies', {
     method: 'POST',
-    body: { label, cookie: header, note: 'Added by geminiweb admin', authuser: authUser },
+    body: { label, cookie: header, note: 'Added by Magpie one-click setup', authuser: authUser },
   });
   const addData = await addRes.json().catch(() => ({}));
   const id = Number.isInteger(addData?.id)
@@ -636,7 +660,18 @@ export function importCookie(body, options = {}) {
 
 async function importCookieInner(body, options = {}) {
   // Magpie-style: authuser field as typed; blank means slot 0.
-  const authUserRaw = sanitizeAuthUser(body.auth_user ?? '');
+  let authUserInput = body.auth_user ?? '';
+  if ((authUserInput === '' || authUserInput === null) && body.cookie_header) {
+    const fromPaste = parseSignInPaste(body.cookie_header).authuser;
+    if (fromPaste !== undefined) authUserInput = fromPaste;
+  }
+  const authUserText = String(authUserInput ?? '').trim();
+  if (authUserText && !/^[0-9]$/.test(authUserText)) {
+    throw Object.assign(new Error(
+      'The account index must be an integer from 0 to 9: use the N from /u/N/app in the same window you copied the Cookie from. A single-account session can be left blank (0).',
+    ), { status: 400 });
+  }
+  const authUserRaw = authUserText;
   const authUser = authUserRaw ? Number.parseInt(authUserRaw, 10) : 0;
   let rawHeader = String(body.cookie_header || '').trim();
   let psid = cleanSingleCookieValue(body.secure_1psid, '__Secure-1PSID');

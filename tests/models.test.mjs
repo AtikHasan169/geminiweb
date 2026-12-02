@@ -109,17 +109,16 @@ test('binaryModelFor: auto, aliases and picker pins translate to the canonical m
   assert.deepEqual(binaryModelFor(liveOnly, 'off'), { id: 'gemini-video', reasoningEffort: 'none' });
 });
 
-test('mergeLiveModels: live list replaces catalog, twins hidden, auto appended', () => {
+test('mergeLiveModels: magpie-exact live list, twins/media hidden, no auto', () => {
   const merged = mergeLiveModels([
     'gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen',
     'gemini-4-hydrogen-thinking-medium', 'gemini-video',
   ]);
   assert.deepEqual(merged.map((m) => m.id), [
-    'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-video', 'gemini-auto',
+    'gemini-3.6-flash', 'gemini-4-hydrogen',
   ]);
   assert.equal(merged[0].liveDiscovered, true);
-  assert.equal(merged.at(-1).displayName, 'Gemini Auto (Fast Router)');
-  assert.equal(merged.at(-1).isAlias, true);
+  assert.equal(merged[0].displayName, 'gemini-3.6-flash');
   const catalog = mergeLiveModels([]);
   assert.equal(catalog.length, 13);
   assert.equal(catalog[0].id, 'gemini-3.6-flash');

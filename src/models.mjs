@@ -321,42 +321,26 @@ export function publicModel(model, usage = undefined) {
   return out;
 }
 
-// geminiwebapi _build_public_models_from_client: when live discovery
-// returns models, the list is ONLY those (+ gemini-auto appended);
-// otherwise the static catalog. Binary thinking twins are hidden.
+// Magpie listModels parity: exactly the backend ids, media-special models
+// excluded, thinking twins hidden only when their base exists, name = id,
+// no invented auto/alias entries. Aliases still resolve in selectModel.
+const MEDIA_SPECIAL = /(?:^|[-_])(image|music|canvas|video|research)(?:[-_]|$)/i;
 export function buildPublicModels(binaryIds) {
-  const live = [];
+  const ids = [];
   const seen = new Set();
   for (const rawId of binaryIds || []) {
     if (typeof rawId !== 'string' || !rawId.startsWith('gemini-')) continue;
-    if (/-thinking(-medium)?$/.test(rawId)) continue;
-    if (seen.has(rawId.toLowerCase())) continue;
-    seen.add(rawId.toLowerCase());
-    live.push(rawId);
+    if (MEDIA_SPECIAL.test(rawId) || seen.has(rawId)) continue;
+    seen.add(rawId);
+    ids.push(rawId);
   }
-  if (!live.length) return CATALOG.map((m) => ({ ...m }));
-  const models = live.map((id) => liveEntry(id));
-  if (!seen.has('gemini-auto')) {
-    const primary = models[0];
-    models.push({
-      id: 'gemini-auto',
-      displayName: 'Gemini Auto (Fast Router)',
-      category: 'other',
-      supportsThinking: true,
-      thinkingModes: [...ALL_THINKING_MODE_IDS],
-      defaultThinkingMode: 'off',
-      upstreamModelId: primary.upstreamModelId,
-      modelNumber: primary.modelNumber,
-      liveDiscovered: primary.liveDiscovered,
-      supportsVision: true,
-      protocols: [...ALL_PROTOCOLS],
-      isAvailable: primary.isAvailable,
-      isAlias: true,
-      aliases: ['gemini-auto', 'auto', 'default'],
-      description: `Routes automatically via ${primary.displayName} (fast direct mode unless deeper thinking is requested).`,
-    });
-  }
-  return models;
+  if (!ids.length) return CATALOG.map((m) => ({ ...m }));
+  return ids
+    .filter((id) => !(
+      (id.endsWith('-thinking') && seen.has(id.slice(0, -9))) ||
+      (id.endsWith('-thinking-medium') && seen.has(id.slice(0, -16)))
+    ))
+    .map((id) => ({ ...liveEntry(id), displayName: id }));
 }
 
 export const mergeLiveModels = buildPublicModels;
