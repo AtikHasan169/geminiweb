@@ -1,12 +1,19 @@
 // e-Passport NID checker for geminiweb.
-// Faithful port of the live-verified Python reference
+// Based on the live-verified Python reference
 // (epassport-nid-check/epassport_nid_check.py): refresh-token exchange,
-// delete ALL existing drafts, create a draft, save personal information
-// (holder name + DOB + hardcoded defaults), run the NID check, then delete
-// the check draft. Token state lives in MongoDB (collection
+// save personal information (holder name + DOB + hardcoded defaults) on
+// ONE dedicated check draft that is reused for every check, then run the
+// portal's NID check on it. The portal account has an application/draft
+// limit (maybe 5-6), so the check must occupy exactly one slot forever:
+// the draft id is stored in the session state, existing drafts are never
+// deleted or hijacked, and only our own stored check draft is deleted
+// when it has become unusable (gone/locked/already verified), after
+// which one fresh check draft is created and stored. Token state lives
+// in MongoDB (collection
 // "epassport_session", _id "active_session") in a format shared
 // byte-compatibly with the Python project: either a plain
-// {state:{refresh_token,access_token,access_expires_at}} document or, when
+// {state:{refresh_token,access_token,access_expires_at,check_draft_id}}
+// document or, when
 // EPASSPORT_STATE_SECRET is set, an AES-256-GCM encrypted {blob} document.
 // Admin-panel configuration (refresh-token seed, phone, check key) lives
 // in the same collection under _id "config" in the same plain/encrypted
@@ -145,10 +152,15 @@ export function normalizePhone(phone) {
 function normalizeState(state) {
   const source = state && typeof state === 'object' ? state : {};
   const expires = Number(source.access_expires_at);
+  const draftId = source.check_draft_id;
   return {
     refresh_token: typeof source.refresh_token === 'string' ? source.refresh_token.trim() : '',
     access_token: typeof source.access_token === 'string' ? source.access_token.trim() : '',
     access_expires_at: Number.isFinite(expires) ? expires : 0,
+    // The one dedicated check draft reused by every check ('' = none yet).
+    check_draft_id: (typeof draftId === 'string' || typeof draftId === 'number')
+      ? String(draftId).trim()
+      : '',
   };
 }
 
@@ -199,7 +211,8 @@ export function decodeStateDoc(doc, secret) {
   }
   if (doc.state && typeof doc.state === 'object') return normalizeState(doc.state);
   // Tolerate a bare state object; the next save rewrites the shared shape.
-  if (typeof doc.refresh_token === 'string' || typeof doc.access_token === 'string') {
+  if (typeof doc.refresh_token === 'string' || typeof doc.access_token === 'string'
+    || typeof doc.check_draft_id === 'string' || typeof doc.check_draft_id === 'number') {
     return normalizeState(doc);
   }
   return normalizeState(null);
@@ -459,8 +472,21 @@ async function callPortal(fetchImpl, method, url, token, payload = undefined) {
 
 // Match a common-data entry by text against data/value/name/country/
 // countryName/countryAbbr: exact match first, then substring (reference
-// behaviour). A failed lookup is non-fatal and returns null.
+// behaviour). A failed lookup is non-fatal and returns null. Successful
+// matches are cached in memory (these lists are static): with several
+// users queueing on one account, a steady-state check is then just the
+// save + NID-check calls, no common-data round trips. Keyed by fetch
+// implementation so injected test fetches never share entries.
+const commonIdCache = new WeakMap();
+
 async function commonId(fetchImpl, token, path, text) {
+  let byKey = commonIdCache.get(fetchImpl);
+  if (!byKey) {
+    byKey = new Map();
+    commonIdCache.set(fetchImpl, byKey);
+  }
+  const cacheKey = `${path}\n${String(text).trim().toLowerCase()}`;
+  if (byKey.has(cacheKey)) return byKey.get(cacheKey);
   const { status, body } = await callPortal(fetchImpl, 'GET', `${API}${path}`, token);
   if (status < 200 || status >= 300 || !Array.isArray(body.content)) return null;
   const needle = String(text).trim().toLowerCase();
@@ -477,10 +503,13 @@ async function commonId(fetchImpl, token, path, text) {
     });
   }
   for (const item of items) {
-    if (item.texts.includes(needle)) return item;
+    if (item.texts.includes(needle)) { byKey.set(cacheKey, item); return item; }
   }
   for (const item of items) {
-    if (needle && item.texts.some((value) => value.includes(needle))) return item;
+    if (needle && item.texts.some((value) => value.includes(needle))) {
+      byKey.set(cacheKey, item);
+      return item;
+    }
   }
   return null;
 }
@@ -514,22 +543,138 @@ function upstreamFailure(what, status) {
   );
 }
 
-async function runPortalCheck(fetchImpl, token, nid, dobIso, phone) {
-  // Delete ALL existing drafts first.
+// Flatten an upstream error body into searchable text (message fields
+// only; never logged, only matched against known patterns).
+function upstreamErrorText(body) {
+  const parts = [];
+  const walk = (value, depth) => {
+    if (depth > 3 || value === null || value === undefined) return;
+    if (typeof value === 'string') { parts.push(value); return; }
+    if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
+    if (typeof value === 'object') {
+      for (const key of ['message', 'error', 'detail', 'title', 'description', 'code']) {
+        if (key in value) walk(value[key], depth + 1);
+      }
+    }
+  };
+  walk(body, 0);
+  return parts.join(' ').toLowerCase();
+}
+
+const DRAFT_LIMIT_PATTERN = /limit|maximum|max\b|exceed|too many|quota|already have|not allowed to create/;
+const DRAFT_UNUSABLE_PATTERN = /not found|does not exist|no such|locked|already (verified|submitted|completed|checked)|submitted|completed|not editable|cannot (be )?(edited|modified|updated)/;
+
+// A save/check failure that means THIS draft can no longer be reused
+// (gone, locked, submitted, or its NID already verified). Auth failures
+// and 5xx are not draft problems and never trigger a recreate.
+function isDraftUnusable(status, body) {
+  if ([400, 404, 409, 410, 422].includes(status)) return true;
+  if (status >= 200 && status < 300) return false;
+  return DRAFT_UNUSABLE_PATTERN.test(upstreamErrorText(body));
+}
+
+function draftUnusableError(what, status) {
+  return Object.assign(upstreamFailure(what, status), { draftUnusable: true });
+}
+
+async function buildPersonalPayload(fetchImpl, token, dobIso, phone) {
+  const words = HOLDER_NAME.split(' ');
+  const payload = {
+    applyForMyself: true,
+    fullName: HOLDER_NAME,
+    givenName: words.slice(0, -1).join(' '),
+    surname: words[words.length - 1],
+    dob: dobIso,
+    placeOfBirth: PERSONAL.placeOfBirth,
+  };
+  const lookups = [
+    ['profession', '/common-data/professions', PERSONAL.profession],
+    ['religion', '/common-data/religions', PERSONAL.religion],
+    ['citizenshipType', '/common-data/citizenship-types', 'birth'],
+    ['nationality', '/common-data/nationalities', 'bangladesh'],
+    ['district', '/common-data/districts', PERSONAL.placeOfBirth],
+  ];
+  // All lookups in parallel (and cached after the first check): queued
+  // users wait on this check, so it must not serialize round trips.
+  const [gender, country, ...lookupItems] = await Promise.all([
+    commonId(fetchImpl, token, '/common-data/genders', PERSONAL.gender),
+    commonId(fetchImpl, token, '/common-data/countries/phone-codes/new', 'bangladesh'),
+    ...lookups.map(([, path, text]) => commonId(fetchImpl, token, path, text)),
+  ]);
+  if (gender && gender.id !== null && gender.id !== undefined) {
+    payload.gender = gender.id;
+    payload.genderId = gender.id;
+  }
+  lookups.forEach(([field], index) => {
+    const item = lookupItems[index];
+    if (item && item.id !== null && item.id !== undefined) {
+      payload[field] = { id: item.id };
+    }
+  });
+  if (country) {
+    payload.country = { id: country.abbr || 'BGD' };
+    if (country.id !== null && country.id !== undefined) payload.phoneCode = country.id;
+    payload.phoneNumber = normalizePhone(phone);
+  }
+  return payload;
+}
+
+// Save + check on one draft. Throws a draftUnusable-coded error when the
+// draft itself is the problem, so the caller may recreate it once.
+async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) {
+  const payload = await buildPersonalPayload(fetchImpl, token, dobIso, phone);
+  const saved = await callPortal(
+    fetchImpl,
+    'PUT',
+    `${API}/registrations/${encodeURIComponent(String(draftId))}/personal-information`,
+    token,
+    payload,
+  );
+  if (saved.status < 200 || saved.status >= 300) {
+    if (isDraftUnusable(saved.status, saved.body)) {
+      throw draftUnusableError('personal-information save', saved.status);
+    }
+    throw upstreamFailure('personal-information save', saved.status);
+  }
+
+  const checked = await callPortal(
+    fetchImpl,
+    'GET',
+    `${API}/registrations/${encodeURIComponent(String(draftId))}/nid?NID=${encodeURIComponent(nid)}`,
+    token,
+  );
+  const content = checked.body.content;
+  if (!content || typeof content !== 'object' || Array.isArray(content)
+    || content.checkStatus === null || content.checkStatus === undefined
+    || String(content.checkStatus).trim() === '') {
+    if (isDraftUnusable(checked.status, checked.body)) {
+      throw draftUnusableError('NID check', checked.status);
+    }
+    throw upstreamFailure('NID check', checked.status);
+  }
+  const result = {
+    status: content.checkStatus,
+    fullName: content.fullName ?? null,
+    fatherFullName: content.fatherFullName ?? null,
+    motherFullName: content.motherFullName ?? null,
+    dateOfBirth: content.dateOfBirth ?? null,
+    placeOfBirth: content.placeOfBirth ?? null,
+  };
+  const passed = String(content.checkStatus).trim().toUpperCase() === 'PASSED';
+  return { status: 200, payload: { ok: passed, result } };
+}
+
+// Create the one dedicated check draft and persist its id before use.
+// Existing drafts are listed (for limit detection) but NEVER deleted or
+// reused: they may be real applications. If the account is at its
+// application/draft limit, that is a clear upstream error — freeing a
+// slot is the account owner's call in the portal, not ours.
+async function createCheckDraft(fetchImpl, token, persistDraftId) {
   const list = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
   if (list.status < 200 || list.status >= 300) throw upstreamFailure('draft list', list.status);
   const drafts = extractDrafts(list.body.content);
   if (drafts === null) {
     throw codedError(502, 'upstream_error', 'e-Passport draft list returned no usable content.');
-  }
-  for (const draft of drafts) {
-    if (!draft || typeof draft !== 'object' || draft.id === null || draft.id === undefined) continue;
-    const deleted = await callPortal(
-      fetchImpl, 'DELETE', `${API}/registrations/${encodeURIComponent(String(draft.id))}`, token,
-    );
-    if ((deleted.status < 200 || deleted.status >= 300) && deleted.status !== 404) {
-      throw upstreamFailure('draft delete', deleted.status);
-    }
   }
 
   const created = await callPortal(fetchImpl, 'POST', `${API}/registrations`, token, {
@@ -539,95 +684,68 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone) {
     ? created.body.content.id
     : undefined;
   if (created.status < 200 || created.status >= 300 || draftId === null || draftId === undefined) {
+    const limitLike = DRAFT_LIMIT_PATTERN.test(upstreamErrorText(created.body))
+      || drafts.length >= 5;
+    if (limitLike) {
+      throw codedError(
+        502,
+        'upstream_error',
+        'e-Passport application limit reached: the portal account already holds '
+        + 'the maximum number of applications/drafts, so no check draft could be '
+        + 'created. Delete an old application/draft in the e-Passport portal, then retry.',
+      );
+    }
     throw upstreamFailure('draft create', created.status);
   }
 
   try {
-    const words = HOLDER_NAME.split(' ');
-    const payload = {
-      applyForMyself: true,
-      fullName: HOLDER_NAME,
-      givenName: words.slice(0, -1).join(' '),
-      surname: words[words.length - 1],
-      dob: dobIso,
-      placeOfBirth: PERSONAL.placeOfBirth,
-    };
-    const gender = await commonId(fetchImpl, token, '/common-data/genders', PERSONAL.gender);
-    if (gender && gender.id !== null && gender.id !== undefined) {
-      payload.gender = gender.id;
-      payload.genderId = gender.id;
-    }
-    const lookups = [
-      ['profession', '/common-data/professions', PERSONAL.profession],
-      ['religion', '/common-data/religions', PERSONAL.religion],
-      ['citizenshipType', '/common-data/citizenship-types', 'birth'],
-      ['nationality', '/common-data/nationalities', 'bangladesh'],
-      ['district', '/common-data/districts', PERSONAL.placeOfBirth],
-    ];
-    for (const [field, path, text] of lookups) {
-      const item = await commonId(fetchImpl, token, path, text);
-      if (item && item.id !== null && item.id !== undefined) {
-        payload[field] = { id: item.id };
-      }
-    }
-    const country = await commonId(
-      fetchImpl, token, '/common-data/countries/phone-codes/new', 'bangladesh',
-    );
-    if (country) {
-      payload.country = { id: country.abbr || 'BGD' };
-      if (country.id !== null && country.id !== undefined) payload.phoneCode = country.id;
-      payload.phoneNumber = normalizePhone(phone);
-    }
-
-    const saved = await callPortal(
-      fetchImpl,
-      'PUT',
-      `${API}/registrations/${encodeURIComponent(String(draftId))}/personal-information`,
-      token,
-      payload,
-    );
-    if (saved.status < 200 || saved.status >= 300) {
-      throw upstreamFailure('personal-information save', saved.status);
-    }
-
-    const checked = await callPortal(
-      fetchImpl,
-      'GET',
-      `${API}/registrations/${encodeURIComponent(String(draftId))}/nid?NID=${encodeURIComponent(nid)}`,
-      token,
-    );
-    const content = checked.body.content;
-    if (!content || typeof content !== 'object' || Array.isArray(content)
-      || content.checkStatus === null || content.checkStatus === undefined
-      || String(content.checkStatus).trim() === '') {
-      throw upstreamFailure('NID check', checked.status);
-    }
-    const result = {
-      status: content.checkStatus,
-      fullName: content.fullName ?? null,
-      fatherFullName: content.fatherFullName ?? null,
-      motherFullName: content.motherFullName ?? null,
-      dateOfBirth: content.dateOfBirth ?? null,
-      placeOfBirth: content.placeOfBirth ?? null,
-    };
-    const passed = String(content.checkStatus).trim().toUpperCase() === 'PASSED';
-    return { status: 200, payload: { ok: passed, result } };
-  } finally {
-    // Always delete the check draft once created; a failure here must not
-    // mask the check outcome (the next run deletes all drafts first).
+    await persistDraftId(String(draftId));
+  } catch (err) {
+    // The id could not be stored; delete the just-created draft rather
+    // than leak an application slot nobody can reuse.
     try {
       await callPortal(
         fetchImpl, 'DELETE', `${API}/registrations/${encodeURIComponent(String(draftId))}`, token,
       );
     } catch { /* best effort */ }
+    throw err;
   }
+  return String(draftId);
+}
+
+// One dedicated check draft, reused forever: normal path is save + check
+// on the stored draft with no list/create/delete at all. Only when that
+// draft has become unusable is it (and only it) deleted and replaced,
+// with the check retried once on the fresh draft.
+async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) {
+  const storedId = draftStore.id;
+  if (storedId) {
+    try {
+      return await saveAndCheckDraft(fetchImpl, token, storedId, nid, dobIso, phone);
+    } catch (err) {
+      if (!err || !err.draftUnusable) throw err;
+      // fall through to recreate-once below
+    }
+    const deleted = await callPortal(
+      fetchImpl, 'DELETE', `${API}/registrations/${encodeURIComponent(storedId)}`, token,
+    );
+    if ((deleted.status < 200 || deleted.status >= 300) && deleted.status !== 404) {
+      throw upstreamFailure('draft delete', deleted.status);
+    }
+    await draftStore.persist('');
+  }
+  const draftId = await createCheckDraft(fetchImpl, token, draftStore.persist);
+  return saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone);
 }
 
 // ---------------------------------------------------------------------------
 // Main entry points. Each returns {status, payload} for every expected
-// outcome. Checks and admin operations share one queue: token state is
-// shared, the portal account holds one draft set, and an admin save must
-// not interleave with a check rotating the session.
+// outcome. Checks and admin operations share one FIFO queue: several
+// users share the one portal account and its one check draft, so checks
+// run strictly in arrival order (fair queueing, no server-side queue
+// timeout), and an admin save must not interleave with a check rotating
+// the session. The reuse path is kept fast (save + check only) so queue
+// wait stays well inside client timeouts.
 // options: {fetchImpl, env, checkKey, store/collection,
 //           loadConfig, saveConfig, deleteDocs, loadState, saveState}
 //   checkKey is the value of the x-epassport-key request header.
@@ -833,6 +951,8 @@ async function exchangeForAccessToken({
       refresh_token: exchanged.refreshToken,
       access_token: exchanged.accessToken,
       access_expires_at: Date.now() / 1000 + exchanged.expiresIn,
+      // Token rotation must not lose the dedicated check draft.
+      check_draft_id: (cache.state && cache.state.value.check_draft_id) || '',
     };
     const doc = encodeStateDoc(nextState, stateSecret);
     await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
@@ -958,7 +1078,22 @@ export async function epassportNidCheck(body, options = {}) {
         }
       }
 
-      return await runPortalCheck(fetchImpl, accessToken, input.nid, input.dob, phone);
+      // The dedicated check draft id rides in the same state document;
+      // persisting it is the only MongoDB write a first/recreated draft
+      // needs, steady-state reuse writes nothing.
+      const draftStore = {
+        id: cache.state.value.check_draft_id || '',
+        persist: async (id) => {
+          const nextState = { ...cache.state.value, check_draft_id: id };
+          const doc = encodeStateDoc(nextState, stateSecret);
+          await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
+          cache.state = stateEntry(nextState, true, docUpdatedAt(doc));
+          draftStore.id = id;
+        },
+      };
+      return await runPortalCheck(
+        fetchImpl, accessToken, input.nid, input.dob, phone, draftStore,
+      );
     } catch (err) {
       if (err && Number.isInteger(err.status) && err.code) {
         return errorPayload(err.status, err.code, err.message);
@@ -1074,6 +1209,7 @@ async function buildAdminStatus(env, options) {
     has_check_key: Boolean(checkKeySource),
     check_key_source: checkKeySource,
     token_state_present: statePresent,
+    has_check_draft: Boolean(state.check_draft_id),
     token_state_updated_at: stateUpdatedAt,
     access_expires_at: state.access_expires_at > 0 ? state.access_expires_at : null,
     config_updated_at: configUpdatedAt,

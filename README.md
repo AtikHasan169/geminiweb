@@ -36,10 +36,17 @@ the `gateway_session` cookie from `POST /api/login`. When no
 ## e-Passport NID check
 
 `POST /api/nid/epassport` checks an NID against the e-Passport portal
-(`www.epassport.gov.bd`): it deletes all existing drafts on the account,
-creates a fresh draft, saves the holder name + date of birth, runs the
-portal's NID check, and deletes the check draft afterwards. Checks are
-serialized in-process because the portal account and session are shared.
+(`www.epassport.gov.bd`) using ONE dedicated check draft that is reused
+for every check: it saves the holder name + date of birth on that draft
+and runs the portal's NID check. The draft id is stored in the MongoDB
+session state, so the check occupies exactly one of the account's
+application/draft slots (limit may be 5-6) and existing drafts are never
+deleted or reused. Only if the stored check draft becomes unusable
+(gone/locked/already verified) is that one draft deleted and replaced,
+with the check retried once; if creating it is blocked by the account
+limit, the route returns a clear `502 upstream_error` naming the limit.
+Checks are serialized in a FIFO queue in-process because several users
+share the one portal account, session and check draft.
 
 Request body: `{"nid": "...", "dob": "DD/MM/YYYY"}` (`DD-MM-YYYY` and
 `YYYY-MM-DD` also accepted) or `{"nid": "...", "day": 15, "month": 1,

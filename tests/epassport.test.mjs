@@ -62,11 +62,16 @@ const COMMON_DATA = {
   ],
 };
 
-function makeHarness({ doc = null, listContent, checkContent, env = {} } = {}) {
+function makeHarness({
+  doc = null, listContent, checkContent, env = {},
+  createResult, putResult, checkResult,
+} = {}) {
   const calls = [];
   const events = [];
   const savedDocs = [];
   let storedDoc = doc;
+  let nextDraftId = 99;
+  let createCount = 0;
 
   const fetchImpl = async (url, init = {}) => {
     const u = new URL(String(url));
@@ -102,16 +107,32 @@ function makeHarness({ doc = null, listContent, checkContent, env = {} } = {}) {
       return jsonResponse(200, {});
     }
     if (method === 'POST' && u.pathname === '/api/v1/registrations') {
-      return jsonResponse(201, { content: { id: 99 } });
+      createCount += 1;
+      const override = typeof createResult === 'function'
+        ? createResult(createCount) : createResult;
+      if (override) return jsonResponse(override.status, override.body);
+      const id = nextDraftId;
+      nextDraftId += 1;
+      return jsonResponse(201, { content: { id } });
     }
     if (method === 'GET' && u.pathname.startsWith('/api/v1/common-data/')) {
       const key = u.pathname.replace('/api/v1', '');
       return jsonResponse(200, { content: COMMON_DATA[key] || [] });
     }
-    if (method === 'PUT' && u.pathname === '/api/v1/registrations/99/personal-information') {
-      return jsonResponse(200, { content: { id: 99 } });
+    const putMatch = method === 'PUT'
+      && u.pathname.match(/^\/api\/v1\/registrations\/([^/]+)\/personal-information$/);
+    if (putMatch) {
+      const override = typeof putResult === 'function'
+        ? putResult(putMatch[1]) : putResult;
+      if (override) return jsonResponse(override.status, override.body);
+      return jsonResponse(200, { content: { id: putMatch[1] } });
     }
-    if (method === 'GET' && u.pathname === '/api/v1/registrations/99/nid') {
+    const checkMatch = method === 'GET'
+      && u.pathname.match(/^\/api\/v1\/registrations\/([^/]+)\/nid$/);
+    if (checkMatch) {
+      const override = typeof checkResult === 'function'
+        ? checkResult(checkMatch[1]) : checkResult;
+      if (override) return jsonResponse(override.status, override.body);
       return jsonResponse(200, {
         content: checkContent ?? {
           checkStatus: 'PASSED',
@@ -147,13 +168,14 @@ function makeHarness({ doc = null, listContent, checkContent, env = {} } = {}) {
   };
 }
 
-function validAccessDoc() {
+function validAccessDoc(checkDraftId = '') {
   return {
     _id: 'active_session',
     state: {
       refresh_token: 'refresh-stored',
       access_token: 'access-stored',
       access_expires_at: Date.now() / 1000 + 600,
+      check_draft_id: checkDraftId,
     },
     updated_at: Date.now() / 1000,
   };
@@ -183,7 +205,9 @@ test('token reuse: valid stored access token skips the refresh exchange', async 
   assert.equal(payload.result.fatherFullName, 'Fake Father');
   assert.equal(payload.result.motherFullName, 'Fake Mother');
   assert.equal(h.tokenCalls().length, 0);
-  assert.equal(h.savedDocs.length, 0);
+  // First check creates the dedicated check draft and persists its id.
+  assert.equal(h.savedDocs.length, 1);
+  assert.equal(h.savedDocs[0].state.check_draft_id, '99');
   assert.equal(h.portalCalls()[0].headers.Authorization, 'Bearer access-stored');
 });
 
@@ -198,7 +222,8 @@ test('refresh + rotation persisted to the store before the access token is used'
   assert.equal(h.tokenCalls().length, 1);
   assert.ok(h.tokenCalls()[0].headers.Authorization.startsWith('Basic '));
   assert.ok(h.tokenCalls()[0].headers['User-Agent'].includes('Mozilla/5.0'));
-  assert.equal(h.savedDocs.length, 1);
+  // Rotation save first, then the check-draft id persist.
+  assert.equal(h.savedDocs.length, 2);
   const saved = h.savedDocs[0];
   assert.equal(saved._id, 'active_session');
   assert.equal(saved.state.refresh_token, 'refresh-rotated');
@@ -224,28 +249,28 @@ test('stored refresh failure retries once with the env seed', async () => {
   assert.equal(h.doc.state.refresh_token, 'refresh-rotated');
 });
 
-test('order: delete-all-first (grouped list) + create + save + check + delete-after', async () => {
+test('first check: list + create ONE check draft + save + check, existing drafts untouched', async () => {
   const h = makeHarness({ doc: validAccessDoc() });
   const { status } = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
   assert.equal(status, 200);
   const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
-  assert.deepEqual(seq.slice(0, 5), [
+  assert.deepEqual(seq.slice(0, 2), [
     'GET /api/v1/registrations',
-    'DELETE /api/v1/registrations/11',
-    'DELETE /api/v1/registrations/12',
-    'DELETE /api/v1/registrations/13',
     'POST /api/v1/registrations',
   ]);
-  assert.deepEqual(h.portalCalls()[4].body, { registrationType: 'NEW_PASSPORT' });
+  assert.deepEqual(h.portalCalls()[1].body, { registrationType: 'NEW_PASSPORT' });
   const saveAt = seq.indexOf('PUT /api/v1/registrations/99/personal-information');
   const checkAt = seq.indexOf('GET /api/v1/registrations/99/nid');
-  assert.ok(saveAt > 4);
+  assert.ok(saveAt > 1);
   assert.ok(checkAt > saveAt);
-  assert.equal(seq[seq.length - 1], 'DELETE /api/v1/registrations/99');
+  assert.equal(seq[seq.length - 1], 'GET /api/v1/registrations/99/nid');
+  // Existing drafts (11/12/13) are never deleted; the check draft is kept.
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
   assert.equal(h.portalCalls()[checkAt].search, `?NID=${FAKE_NID}`);
+  assert.equal(h.doc.state.check_draft_id, '99');
 });
 
-test('dict-shaped draft list is also deleted first', async () => {
+test('dict-shaped draft list: existing draft untouched, check draft created', async () => {
   const h = makeHarness({
     doc: validAccessDoc(),
     listContent: { registrations: [{ id: 21 }] },
@@ -253,11 +278,103 @@ test('dict-shaped draft list is also deleted first', async () => {
   const { status } = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
   assert.equal(status, 200);
   const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
-  assert.deepEqual(seq.slice(0, 3), [
+  assert.deepEqual(seq.slice(0, 2), [
     'GET /api/v1/registrations',
-    'DELETE /api/v1/registrations/21',
     'POST /api/v1/registrations',
   ]);
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
+});
+
+test('reuse: stored check draft is reused with no list/create/delete calls', async () => {
+  const h = makeHarness({ doc: validAccessDoc('77') });
+  const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
+  const second = await epassportNidCheck({ nid: FAKE_NID, dob: '02/03/1991' }, h.options);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq.some((entry) => entry === 'GET /api/v1/registrations'), false);
+  assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
+  const puts = h.portalCalls().filter((c) => c.method === 'PUT');
+  assert.deepEqual(puts.map((c) => c.path), [
+    '/api/v1/registrations/77/personal-information',
+    '/api/v1/registrations/77/personal-information',
+  ]);
+  assert.deepEqual(puts.map((c) => c.body.dob), ['1990-01-15', '1991-03-02']);
+  // Steady-state reuse writes nothing to MongoDB.
+  assert.equal(h.savedDocs.length, 0);
+});
+
+test('locked stored draft: only it is deleted, one fresh draft created, check retried once', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    putResult: (id) => (id === '77'
+      ? { status: 409, body: { message: 'Registration is locked' } }
+      : null),
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/77',
+  ]);
+  assert.equal(seq.filter((entry) => entry === 'POST /api/v1/registrations').length, 1);
+  assert.ok(seq.includes('PUT /api/v1/registrations/99/personal-information'));
+  assert.equal(seq[seq.length - 1], 'GET /api/v1/registrations/99/nid');
+  assert.equal(h.doc.state.check_draft_id, '99');
+});
+
+test('gone stored draft at check time also recreates once', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    checkResult: (id) => (id === '77'
+      ? { status: 404, body: { message: 'Registration not found' } }
+      : null),
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  assert.equal(h.doc.state.check_draft_id, '99');
+});
+
+test('limit: create blocked at account limit is a clear 502, nothing deleted', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc(),
+    listContent: [
+      { location: 'A', registrations: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+      { location: 'B', registrations: [{ id: 4 }, { id: 5 }, { id: 6 }] },
+    ],
+    createResult: { status: 400, body: { message: 'Maximum application limit exceeded' } },
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 502);
+  assert.equal(payload.code, 'upstream_error');
+  assert.match(payload.error, /application limit reached/);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
+  assert.equal(h.savedDocs.length, 0);
+});
+
+test('queue: concurrent checks from shared users run FIFO on the one draft', async () => {
+  const h = makeHarness({ doc: validAccessDoc('77') });
+  const dobs = ['01/01/1990', '02/02/1991', '03/03/1992'];
+  const results = await Promise.all(dobs.map(
+    (dob) => epassportNidCheck({ nid: FAKE_NID, dob }, h.options),
+  ));
+  assert.deepEqual(results.map((r) => r.status), [200, 200, 200]);
+  const puts = h.portalCalls().filter((c) => c.method === 'PUT');
+  assert.deepEqual(puts.map((c) => c.body.dob), ['1990-01-01', '1991-02-02', '1992-03-03']);
+  assert.ok(puts.every((c) => c.path === '/api/v1/registrations/77/personal-information'));
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
+  assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
 });
 
 test('personal-information payload: country match, phone code, normalized phone, defaults', async () => {
@@ -352,7 +469,7 @@ test('seed from env is used when the store is empty', async () => {
   assert.equal(h.doc.state.refresh_token, 'refresh-rotated');
 });
 
-test('non-PASSED content returns 200 ok:false with the result, draft still deleted', async () => {
+test('non-PASSED content returns 200 ok:false with the result, draft kept for reuse', async () => {
   const h = makeHarness({
     doc: validAccessDoc(),
     checkContent: {
@@ -371,10 +488,11 @@ test('non-PASSED content returns 200 ok:false with the result, draft still delet
   assert.equal(payload.ok, false);
   assert.equal(payload.result.status, 'FAILED');
   const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
-  assert.equal(seq[seq.length - 1], 'DELETE /api/v1/registrations/99');
+  assert.equal(seq[seq.length - 1], 'GET /api/v1/registrations/99/nid');
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
 });
 
-test('missing check content is a 502 and the draft is still deleted', async () => {
+test('missing check content is a 502 and the draft is kept (5xx is not draft-unusable)', async () => {
   const h = makeHarness({ doc: validAccessDoc(), checkContent: null });
   // checkContent null falls back to the harness default, so override fetch:
   const options = {
@@ -390,7 +508,9 @@ test('missing check content is a 502 and the draft is still deleted', async () =
   assert.equal(status, 502);
   assert.equal(payload.code, 'upstream_error');
   const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
-  assert.equal(seq[seq.length - 1], 'DELETE /api/v1/registrations/99');
+  // The intercepted NID call is not recorded by the harness; the save is.
+  assert.equal(seq[seq.length - 1], 'PUT /api/v1/registrations/99/personal-information');
+  assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
 });
 
 test('encrypted blob round-trip: save encrypts, next check reads and reuses', async () => {
@@ -401,8 +521,10 @@ test('encrypted blob round-trip: save encrypts, next check reads and reuses', as
   });
   const r1 = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
   assert.equal(r1.status, 200);
-  assert.equal(h.savedDocs.length, 1);
-  const saved = h.savedDocs[0];
+  // Rotation save + check-draft id persist, both encrypted.
+  assert.equal(h.savedDocs.length, 2);
+  assert.ok(h.savedDocs.every((doc) => typeof doc.blob === 'string'));
+  const saved = h.savedDocs[1];
   assert.equal(saved._id, 'active_session');
   assert.equal(typeof saved.blob, 'string');
   assert.equal(saved.state, undefined);
@@ -410,6 +532,7 @@ test('encrypted blob round-trip: save encrypts, next check reads and reuses', as
   const decoded = decodeStateDoc(saved, secret);
   assert.equal(decoded.refresh_token, 'refresh-rotated');
   assert.equal(decoded.access_token, 'access-new');
+  assert.equal(decoded.check_draft_id, '99');
 
   // Second check reads the blob back and reuses the still-valid access token.
   const r2 = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
@@ -912,13 +1035,15 @@ test('config load failure is 502 before the check; status stays 200 unreachable'
 });
 
 test('status refresh source falls back to the stored session', async () => {
-  const store = makeStore({ active_session: expiredAccessDoc() });
+  const store = makeStore({ active_session: validAccessDoc('77') });
   const env = { ...MONGO_ENV, EPASSPORT_PHONE: '01700000000' };
   const status = await epassportAdminStatus({ env, store });
   assert.equal(status.payload.has_refresh_token, true);
   assert.equal(status.payload.refresh_token_source, 'state');
   assert.equal(status.payload.configured, true);
   assert.equal(status.payload.token_state_present, true);
+  assert.equal(status.payload.has_check_draft, true);
+  assert.equal(JSON.stringify(status.payload).includes('"77"'), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -933,9 +1058,10 @@ test('cache: second check within the TTL makes no MongoDB calls', async () => {
 
   const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
   assert.equal(first.status, 200);
-  // Cold start loads the config and the token state once each.
+  // Cold start loads the config and the token state once each; the
+  // first check persists the new check draft id once.
   assert.deepEqual(store.counts.load, { config: 1, active_session: 1 });
-  assert.deepEqual(store.counts.save, {});
+  assert.deepEqual(store.counts.save, { active_session: 1 });
   assert.deepEqual(store.counts.delete, {});
 
   store.resetCounts();
@@ -1024,6 +1150,7 @@ test('cache: expired cached access re-reads MongoDB once and uses a fresher stat
         refresh_token: 'refresh-fresher',
         access_token: 'access-fresher',
         access_expires_at: Date.now() / 1000 + 600,
+        check_draft_id: '99',
       },
       updated_at: Date.now() / 1000,
     });
@@ -1052,7 +1179,9 @@ test('cache: exchange persists the rotation and caches it for the next check', a
   const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
   assert.equal(first.status, 200);
   assert.equal(h.tokenCalls().length, 1);
-  assert.deepEqual(store.counts.save, { active_session: 1 });
+  // Rotation save + check-draft id persist.
+  assert.deepEqual(store.counts.save, { active_session: 2 });
+  assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
   assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
   assert.equal(store.docs.get('active_session').state.access_token, 'access-new');
 
@@ -1078,6 +1207,7 @@ test('cache: failed exchange re-reads MongoDB once and uses the state rotated me
           refresh_token: 'refresh-fresher',
           access_token: 'access-fresher',
           access_expires_at: Date.now() / 1000 + 600,
+          check_draft_id: '99',
         },
         updated_at: Date.now() / 1000,
       });
