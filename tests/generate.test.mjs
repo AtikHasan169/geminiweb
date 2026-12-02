@@ -341,3 +341,32 @@ test('Gemini extraction: systemInstruction, inlineData, thinking config', async 
   );
   assert.equal(generate.resolveGeminiThinkingMode({}, 'gemini-3.6-flash'), 'auto');
 });
+
+const { isUpstreamFailureReply, withUpstreamRetry } = generate;
+
+test('inner[31] failure reply retries once then succeeds', async () => {
+  let calls = 0;
+  const out = await withUpstreamRetry(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('upstream error: upstream returned a failure reply (inner[31] set)');
+    return 'ok';
+  });
+  assert.equal(out, 'ok');
+  assert.equal(calls, 2);
+});
+
+test('inner[31] twice gives guidance; other errors not retried', async () => {
+  let calls = 0;
+  await assert.rejects(
+    withUpstreamRetry(async () => { calls += 1; throw new Error('upstream returned a failure reply (inner[31] set)'); }),
+    /cookie may be expired/,
+  );
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(
+    withUpstreamRetry(async () => { calls += 1; throw new Error('HTTP 401'); }),
+    /401/,
+  );
+  assert.equal(calls, 1);
+  assert.equal(isUpstreamFailureReply(new Error('x (inner[31] set) failure reply')), false);
+});

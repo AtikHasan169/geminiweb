@@ -611,8 +611,15 @@ export function syncCookieToBackend(options = {}) {
 // Generate-path guard: after deploy the pool may still be empty if boot
 // sync raced/failed. Cheap no-op once synced; otherwise one sync attempt
 // (failure-throttled inside) so generation self-heals without Admin.
+let lastEnsureAttemptAt = 0;
 export async function ensureCookieInPool() {
   if (poolSynced) return { synced: false, reason: 'already-synced' };
+  // Not synced (no stored cookie / sync failing): at most one attempt per
+  // 15 s so generate never pays a pool-list call on every request.
+  if (Date.now() - lastEnsureAttemptAt < 15_000) {
+    return { synced: false, reason: 'ensure-throttled' };
+  }
+  lastEnsureAttemptAt = Date.now();
   try {
     return await syncCookieToBackend();
   } catch {

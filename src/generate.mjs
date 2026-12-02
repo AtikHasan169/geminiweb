@@ -272,11 +272,39 @@ async function binaryRequest(body, { stream = false, timeoutMs } = {}) {
   return res;
 }
 
+// Gemini sometimes answers StreamGenerate with a failure frame instead of
+// content (binary: "upstream returned a failure reply (inner[31] set)") —
+// transient upstream/account hiccup, not a request-shape error. One fresh
+// retry clears most; a second failure is reported with guidance instead of
+// the raw slot name alone.
+export function isUpstreamFailureReply(err) {
+  return /failure reply \(inner\[31\] set\)/.test(String(err?.message || ''));
+}
+
+export async function withUpstreamRetry(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isUpstreamFailureReply(err)) throw err;
+    try {
+      return await fn();
+    } catch (err2) {
+      if (isUpstreamFailureReply(err2)) {
+        err2.message += ' — Gemini returned a failure reply twice. The pooled Google cookie may be expired/invalid or this model is unavailable for the account; check Admin cookie Pool status or try another model.';
+        err2.code = 'UPSTREAM_FAILURE_REPLY';
+      }
+      throw err2;
+    }
+  }
+}
+
 export async function binaryChat({ modelId, reasoningEffort, messages, timeoutMs }) {
   const body = { model: modelId, messages, stream: false };
   if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
-  const res = await binaryRequest(body, { timeoutMs });
-  return res.json();
+  return withUpstreamRetry(async () => {
+    const res = await binaryRequest(body, { timeoutMs });
+    return res.json();
+  });
 }
 
 export async function binaryChatStream({ modelId, reasoningEffort, messages }) {
