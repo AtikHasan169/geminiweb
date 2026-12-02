@@ -103,9 +103,15 @@ export interface CookieStatus {
   ephemeralStorage?: boolean;
   runtime?: 'vercel' | 'python' | 'node';
   envFallbackConfigured?: boolean;
-  poolConfigured?: boolean;
-  poolCount?: number;
+  poolConfigured?: boolean | null;
+  poolCount?: number | null;
   poolCookieId?: number | null;
+  poolSyncPending?: boolean;
+  storedInMongo?: boolean;
+  decryptOk?: boolean;
+  storageSecretConfigured?: boolean;
+  lastSyncError?: string | null;
+  lastSyncAt?: string | null;
   availableModels?: PublicModelInfo[];
 }
 

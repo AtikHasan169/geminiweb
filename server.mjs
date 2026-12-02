@@ -26,7 +26,7 @@ import {
   sessionCookieHeader,
 } from './src/auth.mjs';
 import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
-import { clearCookie, cookiePoolStatus, cookieStatus, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
+import { clearCookie, cookiePoolStatus, cookieStatus, ensureCookieInPool, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
 import {
   checkReserveOrThrow,
   extractClaudePrompt,
@@ -98,7 +98,12 @@ function kickBackendStart() {
 }
 
 async function requireBackend() {
-  if (backendReady) return;
+  if (backendReady) {
+    // Self-heal after deploy: if boot sync raced or failed, one
+    // (throttled, single-flight) sync attempt before generating.
+    await ensureCookieInPool();
+    return;
+  }
   await kickBackendStart();
   if (!backendReady) {
     throw Object.assign(
@@ -385,7 +390,9 @@ async function route(req, res) {
     // Self-heal + pool reality: if the stored cookie is not in the binary
     // pool (fresh volume/redeploy), sync it now; status reports the pool,
     // not just the stored record.
-    let pool = { poolConfigured: false, poolCount: 0, poolCookieId: null };
+    // Backend still starting (binary download after deploy): pool state
+    // is unknown, not empty — never tell the user to re-paste for this.
+    let pool = { poolConfigured: null, poolCount: null, poolCookieId: null, poolSyncPending: true };
     if (backendReady) {
       try { await syncCookieToBackend(); } catch { /* status shows pool reality */ }
       pool = await cookiePoolStatus();

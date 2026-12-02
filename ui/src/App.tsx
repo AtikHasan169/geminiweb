@@ -692,8 +692,12 @@ for block in msg.content:
               ? 'Server Store'
               : 'Env Fallback',
           cookieStatus.mode === 'header' ? 'Full Header' : 'Cookie Pair',
-          cookieStatus.poolConfigured === false
-            ? 'Pool Empty — paste cookie'
+          cookieStatus.poolSyncPending
+            ? 'Pool Syncing…'
+            : cookieStatus.poolConfigured === false
+              ? cookieStatus.storedInMongo
+                ? 'Pool Empty — sync failed, see below'
+                : 'Pool Empty — paste cookie'
             : cookieStatus.poolCount
               ? `Pool ${cookieStatus.poolCount}`
               : null,
@@ -923,6 +927,17 @@ for block in msg.content:
                   )}
                 </div>
 
+                {cookieStatus?.storedInMongo && cookieStatus?.decryptOk === false && (
+                  <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                    Cookie is stored in MongoDB but cannot be decrypted with the current
+                    secret. {cookieStatus.mongoError}
+                  </div>
+                )}
+                {cookieStatus?.lastSyncError && (
+                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                    Last pool sync: {cookieStatus.lastSyncError}
+                  </div>
+                )}
                 {cookieStatus?.mongoConfigured &&
                   !cookieStatus?.mongoConnected &&
                   cookieStatus?.mongoError && (
