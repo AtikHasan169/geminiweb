@@ -21,6 +21,7 @@ import {
   mongoConfigured as sharedMongoConfigured,
   mongoErrorMessage,
   storageSecretFromEnv,
+  storageSecretsFromEnv,
 } from './mongo.mjs';
 import { buildPublicModels, publicModel } from './models.mjs';
 
@@ -161,18 +162,30 @@ export function normalizeCookieRecord(data) {
   };
 }
 
-function readFileRecord() {
+function readFileRecord(env = process.env) {
   try {
-    return normalizeCookieRecord(JSON.parse(fs.readFileSync(dataPath(STATUS_FILE), 'utf8')));
+    const data = JSON.parse(fs.readFileSync(dataPath(STATUS_FILE), 'utf8'));
+    if (data && typeof data.blob === 'string' && data.blob) {
+      // Encrypted raw cookie in the file fallback (written when a storage
+      // secret exists) so the cookie survives restarts without MongoDB.
+      try {
+        return decodeCookieDoc(data, storageSecretsFromEnv(env));
+      } catch { /* fall through to metadata */ }
+    }
+    return normalizeCookieRecord(data);
   } catch {
     return emptyRecord();
   }
 }
 
-function writeFileRecord(record) {
+function writeFileRecord(record, env = process.env) {
   try {
     fs.mkdirSync(dataPath('.'), { recursive: true });
     const { cookie_header, secure_1psid, secure_1psidts, ...metadata } = record;
+    const secret = storageSecretFromEnv(env);
+    if (secret && record.configured && cookie_header) {
+      metadata.blob = encryptJsonBlob(normalizeCookieRecord(record), secret);
+    }
     fs.writeFileSync(dataPath(STATUS_FILE), JSON.stringify(metadata, null, 2));
   } catch { /* file fallback is best-effort when MongoDB is primary */ }
 }
@@ -195,13 +208,26 @@ export function encodeCookieDoc(record, secret) {
 
 export function decodeCookieDoc(doc, secret) {
   if (!doc || typeof doc !== 'object') return null;
+  const secrets = (Array.isArray(secret) ? secret : [secret]).filter(Boolean);
   if (typeof doc.blob === 'string' && doc.blob) {
-    if (!secret) throw new Error('storage secret is required to read the stored cookie');
-    return normalizeCookieRecord(decryptJsonBlob(doc.blob, secret));
+    if (!secrets.length) throw new Error('storage secret is required to read the stored cookie');
+    let lastErr;
+    for (const candidate of secrets) {
+      try {
+        return normalizeCookieRecord(decryptJsonBlob(doc.blob, candidate));
+      } catch (err) { lastErr = err; }
+    }
+    throw lastErr;
   }
   if (typeof doc.encrypted_payload === 'string' && doc.encrypted_payload) {
-    if (!secret) throw new Error('storage secret is required to read the stored cookie');
-    return normalizeCookieRecord(decryptLegacyStd1Json(doc.encrypted_payload, secret));
+    if (!secrets.length) throw new Error('storage secret is required to read the stored cookie');
+    let lastErr;
+    for (const candidate of secrets) {
+      try {
+        return normalizeCookieRecord(decryptLegacyStd1Json(doc.encrypted_payload, candidate));
+      } catch (err) { lastErr = err; }
+    }
+    throw lastErr;
   }
   if (doc.record && typeof doc.record === 'object') {
     return normalizeCookieRecord({ ...doc.record, cookieId: doc.record.cookieId ?? doc.cookie_id });
@@ -218,14 +244,19 @@ let cookieCache = null;
 let cookieLoadPromise = null;
 let cookieWriteChain = Promise.resolve();
 let cookieEnv = process.env;
+let lastSyncFailureAt = 0;
 
-function cacheState(record, backend, mongoConnected, mongoError = null) {
+function cacheState(record, backend, mongoConnected, mongoError = null, loaded = true, retryDelayMs = 15_000) {
   cookieCache = {
     record: normalizeCookieRecord(record),
     backend,
     mongoConnected: Boolean(mongoConnected),
     mongoError,
-    loaded: true,
+    loaded,
+    // A failed cold load (MongoDB briefly unreachable, decrypt error) is
+    // retried on a later init instead of bricking the cookie until the
+    // next restart.
+    retryAt: loaded ? 0 : Date.now() + retryDelayMs,
   };
   return cookieCache;
 }
@@ -235,6 +266,7 @@ export function resetCookieCacheForTests() {
   cookieLoadPromise = null;
   cookieWriteChain = Promise.resolve();
   cookieEnv = process.env;
+  lastSyncFailureAt = 0;
 }
 
 export async function flushCookieWrites() {
@@ -245,7 +277,7 @@ async function persistRecord(record, options = {}) {
   const env = options.env || process.env;
   cookieEnv = env;
   const normalized = normalizeCookieRecord(record);
-  writeFileRecord(normalized);
+  writeFileRecord(normalized, env);
   const injected = Boolean(options.store || options.collection);
   if (!injected && !sharedMongoConfigured(env)) {
     cacheState(normalized, 'file', false, null);
@@ -284,7 +316,8 @@ function schedulePersistRecord(record, options = {}) {
 }
 
 export async function initCookieStore(options = {}) {
-  if (cookieCache?.loaded && !options.force && !options.store && !options.collection) {
+  if (cookieCache && !options.force && !options.store && !options.collection
+    && (cookieCache.loaded || Date.now() < (cookieCache.retryAt || 0))) {
     return cookieStatus();
   }
   if (cookieLoadPromise && !options.force && !options.store && !options.collection) {
@@ -293,7 +326,7 @@ export async function initCookieStore(options = {}) {
   const env = options.env || process.env;
   cookieEnv = env;
   cookieLoadPromise = (async () => {
-    const fileRecord = readFileRecord();
+    const fileRecord = readFileRecord(env);
     const injected = Boolean(options.store || options.collection);
     if (!injected && !sharedMongoConfigured(env)) {
       cacheState(fileRecord, 'file', false, null);
@@ -303,25 +336,28 @@ export async function initCookieStore(options = {}) {
       const store = await getDocStore(COOKIE_COLLECTION, env, options);
       if (!store) throw new Error('MongoDB is not configured.');
       const doc = await store.loadDoc(COOKIE_DOC_ID);
-      const mongoRecord = decodeCookieDoc(doc, storageSecretFromEnv(env));
-      if (mongoRecord && mongoRecord.configured) {
+      const mongoRecord = decodeCookieDoc(doc, storageSecretsFromEnv(env));
+      if (mongoRecord && mongoRecord.configured && mongoRecord.cookie_header) {
         cacheState(mongoRecord, 'mongodb', true, null);
-        writeFileRecord(mongoRecord);
+        writeFileRecord(mongoRecord, env);
         // Rewrite legacy/plain documents in the encrypted blob shape.
         if (storageSecretFromEnv(env) && !doc.blob) {
           schedulePersistRecord(mongoRecord, options);
         }
-      } else if (fileRecord.configured) {
-        // One-time migration: file metadata (and raw cookie when present)
-        // becomes the MongoDB record.
+      } else if (fileRecord.configured && fileRecord.cookie_header) {
+        // One-time migration: a file record holding the raw cookie becomes
+        // the MongoDB record. Metadata-only file records never overwrite
+        // or create a MongoDB document (they cannot sign in).
         cacheState(fileRecord, 'mongodb', true, null);
         await persistRecord(fileRecord, { ...options, awaitWrite: false });
         console.log('[cookies] migrated cookie record from file store to MongoDB');
+      } else if (fileRecord.configured) {
+        cacheState(fileRecord, 'mongodb', true, null);
       } else {
         cacheState(emptyRecord(), 'mongodb', true, null);
       }
     } catch (err) {
-      cacheState(fileRecord, 'file', false, mongoErrorMessage(err));
+      cacheState(fileRecord, 'file', false, mongoErrorMessage(err), false, options.retryDelayMs ?? 15_000);
       console.error('[cookies] MongoDB cold load failed, using file store:', mongoErrorMessage(err));
     }
     return cookieStatus();
@@ -402,13 +438,78 @@ async function addCookieToBackend(header, authUser) {
   return { id, detail: checkData.detail || '' };
 }
 
-function backendPoolIds(data) {
+// The real binary answers GET /admin/api/cookies with
+// {enabled, total, items:[{id, ...}]} (verified against v4.33.1-magpie.2);
+// the other shapes are tolerated for older builds. Missing `items` here
+// made every cold-start sync bail out as "pool-list-unknown", so the
+// stored cookie never reached a fresh backend pool.
+export function backendPoolIds(data) {
   const list = Array.isArray(data) ? data
-    : (Array.isArray(data?.cookies) ? data.cookies
-      : (Array.isArray(data?.data) ? data.data
-        : (Array.isArray(data?.accounts) ? data.accounts : null)));
+    : (Array.isArray(data?.items) ? data.items
+      : (Array.isArray(data?.cookies) ? data.cookies
+        : (Array.isArray(data?.data) ? data.data
+          : (Array.isArray(data?.accounts) ? data.accounts : null))));
   if (!list) return null;
   return list.map((entry) => entry?.id).filter((id) => Number.isInteger(id));
+}
+
+async function listPoolEntries() {
+  const listRes = await adminRequest('cookies', { method: 'GET', timeoutMs: 10_000 });
+  if (!listRes.ok) return null;
+  const data = await listRes.json().catch(() => null);
+  const list = Array.isArray(data) ? data
+    : (Array.isArray(data?.items) ? data.items
+      : (Array.isArray(data?.cookies) ? data.cookies
+        : (Array.isArray(data?.data) ? data.data
+          : (Array.isArray(data?.accounts) ? data.accounts : null))));
+  return list;
+}
+
+async function listPoolIds() {
+  const entries = await listPoolEntries();
+  if (!entries) return null;
+  return entries.map((entry) => entry?.id).filter((id) => Number.isInteger(id));
+}
+
+// Pool reality for Admin status: a stored record is not enough — image
+// generation fails ("image input needs a Google account cookie") when
+// the binary pool holds no enabled account, whatever MongoDB says.
+export async function cookiePoolStatus() {
+  const record = cookieCache?.record;
+  if (!readLocalSetup()) {
+    return { poolConfigured: false, poolCount: 0, poolCookieId: null };
+  }
+  try {
+    const entries = await listPoolEntries();
+    if (!entries) return { poolConfigured: false, poolCount: 0, poolCookieId: null };
+    const enabled = entries.filter(
+      (entry) => entry && entry.status !== 'disabled' && entry.enabled !== false,
+    );
+    const ours = record?.cookieId != null
+      ? enabled.find((entry) => entry.id === record.cookieId)
+      : null;
+    return {
+      poolConfigured: Boolean(ours) || enabled.length > 0,
+      poolCount: enabled.length,
+      poolCookieId: ours ? ours.id : (enabled[0]?.id ?? null),
+    };
+  } catch {
+    return { poolConfigured: false, poolCount: 0, poolCookieId: null };
+  }
+}
+
+// Every paste/sync adds a pool entry; stale (dead) entries left enabled
+// can be picked by the backend and fail generation. Keep only ours.
+async function prunePoolExcept(keepId) {
+  try {
+    const ids = await listPoolIds();
+    if (!ids) return;
+    for (const id of ids) {
+      if (id !== keepId) {
+        try { await adminRequest(`cookies/${id}`, { method: 'DELETE' }); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* pruning is best-effort */ }
 }
 
 // Re-sync the MongoDB-held cookie into the Go backend pool at cold start
@@ -420,22 +521,30 @@ export async function syncCookieToBackend(options = {}) {
   if (!readLocalSetup()) return { synced: false, reason: 'backend-not-configured' };
   if (!options.force) {
     try {
-      const listRes = await adminRequest('cookies', { method: 'GET', timeoutMs: 10_000 });
-      if (listRes.ok) {
-        const ids = backendPoolIds(await listRes.json().catch(() => null));
-        if (ids && record.cookieId !== null && ids.includes(record.cookieId)) {
-          return { synced: false, reason: 'already-in-pool' };
-        }
-        if (!ids) return { synced: false, reason: 'pool-list-unknown' };
-      } else {
-        return { synced: false, reason: 'pool-list-unavailable' };
+      const ids = await listPoolIds();
+      if (ids && record.cookieId !== null && ids.includes(record.cookieId)) {
+        return { synced: false, reason: 'already-in-pool' };
+      }
+      if (!ids) return { synced: false, reason: 'pool-list-unknown' };
+      // A failed sync (stored cookie rejected upstream) is not retried on
+      // every Admin status load; the check call can take a minute.
+      if (Date.now() - lastSyncFailureAt < 60_000) {
+        return { synced: false, reason: 'sync-recently-failed' };
       }
     } catch {
       return { synced: false, reason: 'pool-list-unavailable' };
     }
   }
   const authUser = record.authUser ? Number.parseInt(record.authUser, 10) : 0;
-  const { id } = await addCookieToBackend(record.cookie_header, authUser);
+  let id;
+  try {
+    ({ id } = await addCookieToBackend(record.cookie_header, authUser));
+  } catch (err) {
+    lastSyncFailureAt = Date.now();
+    throw err;
+  }
+  lastSyncFailureAt = 0;
+  await prunePoolExcept(id);
   const now = new Date().toISOString();
   await persistRecord(
     { ...record, cookieId: id, lastRefreshedAt: now },
@@ -505,6 +614,7 @@ export async function importCookie(body) {
 
   await initCookieStore();
   const { id } = await addCookieToBackend(header, authUser);
+  await prunePoolExcept(id);
 
   const now = new Date().toISOString();
   await persistRecord({
@@ -527,7 +637,7 @@ export async function importCookie(body) {
     availableModels = buildPublicModels(models.map((m) => m.id)).map((m) => publicModel(m));
   } catch { /* availability is best-effort */ }
 
-  return { ...cookieStatus(), availableModels };
+  return { ...cookieStatus(await cookiePoolStatus()), availableModels };
 }
 
 // Re-validate the stored cookie against the live backend.
@@ -544,24 +654,37 @@ export async function refreshCookie() {
   if (!setup) throw Object.assign(new Error('Backend is not configured.'), { status: 500 });
   const state = await backendState(setup);
   if (state === 'up') {
-    const now = new Date().toISOString();
-    // Background write-back; the response does not wait on MongoDB.
-    schedulePersistRecord({ ...s, lastRefreshedAt: now });
-    // The backend rotates the cookies it holds on its own timer; a refresh
-    // here re-validates the session. Nothing to rotate server-side.
-    return { ...cookieStatus(), rotated: false };
-  }
-  // Backend pool lost the cookie (fresh volume): re-sync from MongoDB.
-  if (s.cookie_header) {
+    // Backend answering is not enough: after a restart with a fresh pool
+    // our cookie may not be in it. Re-sync when the pool lost it.
+    let inPool = false;
+    try {
+      const ids = await listPoolIds();
+      inPool = Boolean(ids && s.cookieId !== null && ids.includes(s.cookieId));
+      if (ids && !inPool && s.cookie_header) {
+        await syncCookieToBackend({ force: true });
+        inPool = true;
+      }
+    } catch { /* fall through to the status return / error below */ }
+    if (inPool || !s.cookie_header) {
+      const now = new Date().toISOString();
+      // Background write-back; the response does not wait on MongoDB.
+      schedulePersistRecord({ ...cookieCache.record, lastRefreshedAt: now });
+      // The backend rotates the cookies it holds on its own timer; a refresh
+      // here re-validates the session. Nothing to rotate server-side.
+      return { ...cookieStatus(), rotated: false };
+    }
+  } else if (s.cookie_header) {
+    // Backend down/foreign or pool lost the cookie: try re-sync once.
     try {
       await syncCookieToBackend({ force: true });
       return { ...cookieStatus(), rotated: false };
-    } catch { /* fall through to the dead-session path */ }
+    } catch { /* fall through to the error below */ }
   }
-  // Session is dead: clear the record so the admin page shows it.
-  await persistRecord(emptyRecord(), { awaitWrite: false });
+  // Never delete the stored record here: a transient backend failure (or
+  // one failed re-sync) must not wipe the MongoDB cookie and force a
+  // re-paste. Only explicit DELETE clears it.
   throw Object.assign(
-    new Error('Google cookies are invalid or expired (backend returned 401/403). Paste a fresh cookie.'),
+    new Error('Google cookies could not be verified right now (backend unreachable or session expired). The stored cookie was kept — try Refresh again, or paste a fresh cookie if it keeps failing.'),
     { status: 422, code: 'GOOGLE_COOKIES_INVALID' },
   );
 }

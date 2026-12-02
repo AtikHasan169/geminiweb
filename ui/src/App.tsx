@@ -692,6 +692,11 @@ for block in msg.content:
               ? 'Server Store'
               : 'Env Fallback',
           cookieStatus.mode === 'header' ? 'Full Header' : 'Cookie Pair',
+          cookieStatus.poolConfigured === false
+            ? 'Pool Empty — paste cookie'
+            : cookieStatus.poolCount
+              ? `Pool ${cookieStatus.poolCount}`
+              : null,
           cookieStatus.authUser ? `/u/${cookieStatus.authUser}` : null,
           cookieStatus.fingerprint ? `#${cookieStatus.fingerprint}` : null,
         ]

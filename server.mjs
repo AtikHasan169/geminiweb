@@ -26,7 +26,7 @@ import {
   sessionCookieHeader,
 } from './src/auth.mjs';
 import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
-import { clearCookie, cookieStatus, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
+import { clearCookie, cookiePoolStatus, cookieStatus, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
 import {
   checkReserveOrThrow,
   extractClaudePrompt,
@@ -382,7 +382,15 @@ async function route(req, res) {
   if (method === 'GET' && pathname === '/api/admin/cookies') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     await kickStorageInit();
-    sendJson(res, 200, cookieStatus(), cors);
+    // Self-heal + pool reality: if the stored cookie is not in the binary
+    // pool (fresh volume/redeploy), sync it now; status reports the pool,
+    // not just the stored record.
+    let pool = { poolConfigured: false, poolCount: 0, poolCookieId: null };
+    if (backendReady) {
+      try { await syncCookieToBackend(); } catch { /* status shows pool reality */ }
+      pool = await cookiePoolStatus();
+    }
+    sendJson(res, 200, cookieStatus(pool), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies') {

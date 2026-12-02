@@ -52,20 +52,34 @@ export function resolveMongoDbName(env = process.env, uri = mongoUriFromEnv(env)
 // Secret for encrypting stored secrets (Google cookie) at rest. Same
 // fallback chain as geminiwebapi's cookie_store, plus EPASSPORT_STATE_SECRET
 // so a deployment that already set that one gets encryption too.
+const STORAGE_SECRET_NAMES = [
+  'COOKIE_ENCRYPTION_SECRET',
+  'SESSION_SECRET',
+  'EPASSPORT_STATE_SECRET',
+  'APP_PASSWORD',
+  'ADMIN_PASSWORD',
+  'GATEWAY_PASSWORD',
+  'VITE_APP_PASSWORD',
+];
+
 export function storageSecretFromEnv(env = process.env) {
-  for (const name of [
-    'COOKIE_ENCRYPTION_SECRET',
-    'SESSION_SECRET',
-    'EPASSPORT_STATE_SECRET',
-    'APP_PASSWORD',
-    'ADMIN_PASSWORD',
-    'GATEWAY_PASSWORD',
-    'VITE_APP_PASSWORD',
-  ]) {
+  for (const name of STORAGE_SECRET_NAMES) {
     const value = cleanEnvValue(env ? env[name] : '');
     if (value) return value;
   }
   return '';
+}
+
+// Every distinct secret in the chain. Decryption tries all of them, so
+// adding e.g. EPASSPORT_STATE_SECRET after a cookie was encrypted under
+// APP_PASSWORD does not make the stored cookie unreadable.
+export function storageSecretsFromEnv(env = process.env) {
+  const secrets = [];
+  for (const name of STORAGE_SECRET_NAMES) {
+    const value = cleanEnvValue(env ? env[name] : '');
+    if (value && !secrets.includes(value)) secrets.push(value);
+  }
+  return secrets;
 }
 
 // AES-256-GCM blob: base64(iv12 | tag16 | ciphertext), key = SHA256(secret),

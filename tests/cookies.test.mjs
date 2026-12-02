@@ -24,6 +24,7 @@ const FULL_COOKIE = [
 // POST /admin/api/cookies body between the real top-level shape and the
 // wrapped shape.
 let addShape = 'top';
+const deletedIds = [];
 const server = http.createServer((req, res) => {
   const send = (code, obj) => {
     res.writeHead(code, { 'Content-Type': 'application/json' });
@@ -31,6 +32,18 @@ const server = http.createServer((req, res) => {
   };
   if (req.url === '/' && req.method === 'GET') {
     send(200, { version: 'stub-1.0', capabilities: { account_proxy_binding: true } });
+    return;
+  }
+  if (req.url === '/admin/api/cookies' && req.method === 'GET') {
+    // Real binary shape: {enabled, total, items:[{id, ...}]} — includes a
+    // stale entry (3) that import must prune.
+    send(200, { enabled: 2, total: 2, items: [{ id: 3 }, { id: 7 }] });
+    return;
+  }
+  const delMatch = req.url.match(/^\/admin\/api\/cookies\/(\d+)$/);
+  if (delMatch && req.method === 'DELETE') {
+    deletedIds.push(Number(delMatch[1]));
+    send(200, { ok: true });
     return;
   }
   if (req.url === '/admin/api/cookies' && req.method === 'POST') {
@@ -66,6 +79,23 @@ test('importCookie accepts the backend top-level id shape', async () => {
   assert.equal(out.authUser, '');
   const stored = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookie-status.json'), 'utf8'));
   assert.equal(stored.cookieId, 7);
+  // Stale pool entry pruned, ours kept.
+  assert.deepEqual(deletedIds, [3]);
+});
+
+test('backendPoolIds parses the real binary items shape', () => {
+  assert.deepEqual(cookies.backendPoolIds({ enabled: 1, total: 1, items: [{ id: 5 }] }), [5]);
+  assert.deepEqual(cookies.backendPoolIds({ enabled: 0, total: 0, items: [] }), []);
+  assert.equal(cookies.backendPoolIds({ nope: true }), null);
+});
+
+test('syncCookieToBackend sees our cookie in the items pool', async () => {
+  // Record from the import test above has cookieId 7, present in items.
+  const out = await cookies.syncCookieToBackend();
+  assert.deepEqual(out, { synced: false, reason: 'already-in-pool' });
+  const pool = await cookies.cookiePoolStatus();
+  assert.equal(pool.poolConfigured, true);
+  assert.equal(pool.poolCookieId, 7);
 });
 
 test('importCookie accepts the wrapped {added:{id}} shape too', async () => {

@@ -123,7 +123,7 @@ test('cookie file record migrates to MongoDB on cold load', async () => {
   cookies.resetCookieCacheForTests();
   fs.writeFileSync(
     path.join(tmpDir, 'cookie-status.json'),
-    JSON.stringify({ ...cookieRecord(), cookie_header: '', secure_1psid: '', secure_1psidts: '' }),
+    JSON.stringify(cookieRecord()),
   );
   const env = { MONGODB_URI: 'mongodb://x', APP_PASSWORD: 'test-secret' };
   const store = mockStore(null);
@@ -132,6 +132,49 @@ test('cookie file record migrates to MongoDB on cold load', async () => {
   assert.equal(store.state.saves.length, 1);
   assert.equal(store.state.saves[0].id, 'active_session');
   assert.ok(store.state.saves[0].doc.blob);
+  assert.equal(JSON.stringify(store.state.saves[0].doc).includes('secret-psid-value'), false);
+});
+
+test('metadata-only file record never creates a MongoDB cookie doc', async () => {
+  cookies.resetCookieCacheForTests();
+  fs.writeFileSync(
+    path.join(tmpDir, 'cookie-status.json'),
+    JSON.stringify({ ...cookieRecord(), cookie_header: '', secure_1psid: '', secure_1psidts: '' }),
+  );
+  const env = { MONGODB_URI: 'mongodb://x', APP_PASSWORD: 'test-secret' };
+  const store = mockStore(null);
+  await cookies.initCookieStore({ store, env, force: true });
+  assert.equal(store.state.saves.length, 0);
+});
+
+test('cookie blob decrypts under any secret in the chain', () => {
+  const doc = cookies.encodeCookieDoc(cookieRecord(), 'old-app-password');
+  const decoded = cookies.decodeCookieDoc(doc, ['new-epassport-secret', 'old-app-password']);
+  assert.equal(decoded.cookie_header, FULL_HEADER);
+  assert.deepEqual(
+    mongo.storageSecretsFromEnv({ EPASSPORT_STATE_SECRET: 's1', APP_PASSWORD: 's2' }),
+    ['s1', 's2'],
+  );
+});
+
+test('failed cold load is retried, not cached forever', async () => {
+  cookies.resetCookieCacheForTests();
+  fs.rmSync(path.join(tmpDir, 'cookie-status.json'), { force: true });
+  const failing = {
+    async loadDoc() { throw new Error('connection refused'); },
+    async saveDoc() {},
+    async deleteDoc() {},
+  };
+  const env = { MONGODB_URI: 'mongodb://x', APP_PASSWORD: 'test-secret' };
+  const first = await cookies.initCookieStore({
+    store: failing, env, force: true, retryDelayMs: 0,
+  });
+  assert.equal(first.mongoConnected, false);
+  // Retry window passed: next init reloads (here from a healthy store).
+  const store = mockStore(cookies.encodeCookieDoc(cookieRecord(), 'test-secret'));
+  const second = await cookies.initCookieStore({ store, env });
+  assert.equal(second.mongoConnected, true);
+  assert.equal(second.configured, true);
 });
 
 test('cookie store falls back to file without MongoDB', async () => {
@@ -139,6 +182,21 @@ test('cookie store falls back to file without MongoDB', async () => {
   const status = await cookies.initCookieStore({ env: {}, force: true });
   assert.equal(status.mongoConfigured, false);
   assert.equal(status.mongoConnected, false);
+  assert.equal(status.storageBackend, 'file');
+});
+
+test('file fallback keeps the raw cookie encrypted for restart sync', async () => {
+  cookies.resetCookieCacheForTests();
+  const env = { MONGODB_URI: 'mongodb://x', APP_PASSWORD: 'test-secret' };
+  const store = mockStore(cookies.encodeCookieDoc(cookieRecord(), 'test-secret'));
+  await cookies.initCookieStore({ store, env, force: true });
+  const fileText = fs.readFileSync(path.join(tmpDir, 'cookie-status.json'), 'utf8');
+  assert.equal(fileText.includes('secret-psid-value'), false);
+  assert.ok(JSON.parse(fileText).blob);
+  // Restart without MongoDB: record (incl. raw header) recovered from file.
+  cookies.resetCookieCacheForTests();
+  const status = await cookies.initCookieStore({ env: { APP_PASSWORD: 'test-secret' }, force: true });
+  assert.equal(status.configured, true);
   assert.equal(status.storageBackend, 'file');
 });
 
