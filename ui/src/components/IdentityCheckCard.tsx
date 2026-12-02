@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, IdCard, RefreshCw, ShieldCheck } from 'lucide-react';
 
 type Method = 'nid-epassport' | 'nid-captcha' | 'brn';
@@ -431,7 +431,8 @@ const METHODS: Array<{ id: Method; label: string }> = [
   { id: 'brn', label: 'BRN (captcha)' },
 ];
 
-export function IdentityCheckCard() {
+// Memoized: no props, so playground stream updates must not re-render it.
+export const IdentityCheckCard = memo(function IdentityCheckCard() {
   const [method, setMethod] = useState<Method>('nid-epassport');
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#0D1320]">
@@ -469,4 +470,4 @@ export function IdentityCheckCard() {
       {method === 'brn' && <CaptchaCheck kind="brn" />}
     </section>
   );
-}
+});

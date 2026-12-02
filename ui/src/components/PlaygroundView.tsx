@@ -1233,15 +1233,23 @@ export function PlaygroundView({
         const acc: SseAccumulator = { combinedText: '', thoughtsText: '' };
         let buffer = '';
         rawText = '';
-        const publishLive = () => {
+        // Throttle live publishes: a setResponse per chunk re-renders the
+        // whole playground (and re-highlights the raw SSE block) on every
+        // delta, which feels like slow streaming on a tablet. Raw text
+        // stays in the local variable until the final publish below.
+        let lastPublishAt = 0;
+        const publishLive = (force = false) => {
+          const now = performance.now();
+          if (!force && now - lastPublishAt < 100) return;
+          lastPublishAt = now;
           setResponse({
             status: res.status,
             statusText: res.statusText || (res.ok ? 'OK' : 'Streaming'),
-            durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
-            sizeBytes: new Blob([rawText]).size,
+            durationMs: Math.max(1, Math.round(now - startedAt)),
+            sizeBytes: rawText.length,
             headers: respHeaders,
-            rawText,
-            prettyText: rawText,
+            rawText: '',
+            prettyText: '',
             isJson: false,
             isSse: true,
             sseCombinedText: acc.combinedText || undefined,
@@ -1250,7 +1258,7 @@ export function PlaygroundView({
             thoughtsText: acc.thoughtsText || undefined,
           });
         };
-        publishLive();
+        publishLive(true);
         let sawDone = false;
         for (;;) {
           const { done, value } = await reader.read();
@@ -1279,7 +1287,7 @@ export function PlaygroundView({
           const trimmed = line.trim();
           if (trimmed.startsWith('data:')) applySseData(acc, trimmed.slice(5).trim());
         }
-        publishLive();
+        publishLive(true);
       } else {
         rawText = await res.text();
       }

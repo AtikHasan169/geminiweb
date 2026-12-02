@@ -134,6 +134,10 @@ test('playground Stream + Temporary toggles are visible and wired', () => {
   assert.match(pg, /new TextDecoder\(\)/);
   assert.match(pg, /applySseData\(acc,/);
   assert.match(pg, /running && !response/);
+  // Live publishes are throttled and keep raw SSE out of state until the
+  // end, so a delta does not re-render/re-highlight the whole playground.
+  assert.match(pg, /now - lastPublishAt < 100/);
+  assert.match(pg, /rawText: '',\s*prettyText: '',/);
 });
 
 test('playground output shows clean answer, raw collapsed', () => {
