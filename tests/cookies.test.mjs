@@ -74,8 +74,7 @@ test('importCookie accepts the backend top-level id shape', async () => {
   addShape = 'top';
   const out = await cookies.importCookie({ mode: 'header', cookie_header: FULL_COOKIE, auth_user: '' });
   assert.equal(out.configured, true);
-  assert.deepEqual(out.availableModels.map((m) => m.id), ['gemini-3.6-flash']);
-  assert.equal(out.availableModels[0].displayName, 'gemini-3.6-flash');
+  assert.deepEqual(out.availableModels, ['gemini-3.6-flash']);
   assert.equal(out.authUser, '');
   const stored = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookie-status.json'), 'utf8'));
   assert.equal(stored.cookieId, 7);

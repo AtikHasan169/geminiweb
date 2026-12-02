@@ -241,6 +241,7 @@ test('usage cold load from MongoDB + debounced background write-back', async () 
   assert.equal(snap.mongoConnected, true);
   assert.equal(snap.config.rpmLimit, 7);
   assert.equal(snap.global.requestsToday, 3);
+  usage.checkAndReserve('gemini-3.6-flash', 10);
   usage.recordCompleted('gemini-3.6-flash', 10, 5, 0);
   assert.equal(store.state.saves.length, 0); // debounced, not per-request
   await new Promise((r) => setTimeout(r, 40));
@@ -295,6 +296,7 @@ test('concurrent cold loads share one in-flight Mongo connect (boot race)', asyn
   assert.equal(snap.global.requestsToday, 3);
   assert.equal(connects, 1);
   // Write-back through the same shared client works after the race.
+  usage.checkAndReserve('gemini-3.6-flash', 10);
   usage.recordCompleted('gemini-3.6-flash', 10, 5, 0);
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(

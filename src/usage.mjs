@@ -1,6 +1,6 @@
 // Usage tracking + rate limits for geminiweb.
 // Mirrors geminiwebapi's api/cookie_store.py usage semantics exactly:
-// checkAndReserve only CHECKS (it does not count), recordCompleted counts
+// checkAndReserve counts request+prompt (original), recordCompleted adds completion
 // the request + prompt/completion/reasoning tokens, snapshot always lists
 // the default-limit models, reset zeroes counters but keeps config and
 // all-time totals. State lives in MongoDB (usage_limits/
@@ -397,29 +397,42 @@ export class Usage {
       headers: this.buildRateLimitHeaders(modelId, retryAfter),
     });
     if (gRpm > 0 && (g.requestsThisMinute || 0) >= gRpm) {
-      return fail('gateway_rpm', minReset,
+      return fail('global-rpm', minReset,
         `Gateway RPM rate limit exceeded (${gRpm} requests/min). Retry in ${minReset}s.`);
     }
     if (gRpd > 0 && (g.requestsToday || 0) >= gRpd) {
-      return fail('gateway_rpd', dayReset,
+      return fail('global-rpd', dayReset,
         `Gateway daily request quota exceeded (${gRpd} requests/day). Resets in ${dayReset}s.`);
     }
     if (limits.rpmLimit > 0 && (entry.requestsThisMinute || 0) >= limits.rpmLimit) {
-      return fail('model_rpm', minReset,
+      return fail('model-rpm', minReset,
         `Model '${modelId}' RPM limit exceeded (${limits.rpmLimit} requests/min). Retry in ${minReset}s.`);
     }
     if (limits.rpdLimit > 0 && (entry.requestsToday || 0) >= limits.rpdLimit) {
-      return fail('model_rpd', dayReset,
+      return fail('model-rpd', dayReset,
         `Model '${modelId}' daily quota exceeded (${limits.rpdLimit} requests/day). Resets in ${dayReset}s.`);
     }
     if (gTpm > 0 && (g.tokensThisMinute || 0) + promptTokens > gTpm) {
-      return fail('gateway_tpm', minReset,
+      return fail('global-tpm', minReset,
         `Gateway TPM token limit exceeded (${gTpm} tokens/min). Retry in ${minReset}s.`);
     }
     if (gTpd > 0 && (g.tokensToday || 0) + promptTokens > gTpd) {
-      return fail('gateway_tpd', dayReset,
+      return fail('global-tpd', dayReset,
         `Gateway daily token quota exceeded (${gTpd} tokens/day). Resets in ${dayReset}s.`);
     }
+    const pTok = Math.max(0, intOr(promptTokens, 0));
+    g.requestsThisMinute = (g.requestsThisMinute || 0) + 1;
+    g.requestsToday = (g.requestsToday || 0) + 1;
+    g.tokensThisMinute = (g.tokensThisMinute || 0) + pTok;
+    g.tokensToday = (g.tokensToday || 0) + pTok;
+    g.totalRequestsAllTime = (g.totalRequestsAllTime || 0) + 1;
+    entry.requestsThisMinute = (entry.requestsThisMinute || 0) + 1;
+    entry.requestsToday = (entry.requestsToday || 0) + 1;
+    entry.promptTokensToday = (entry.promptTokensToday || 0) + pTok;
+    entry.totalTokensToday = (entry.totalTokensToday || 0) + pTok;
+    entry.totalRequestsAllTime = (entry.totalRequestsAllTime || 0) + 1;
+    entry.lastUsedAt = new Date().toISOString();
+    this.save();
     return null;
   }
 
@@ -427,22 +440,14 @@ export class Usage {
     this.rollover();
     const { entry } = this.modelEntry(modelId);
     const g = this.state.global;
-    const pTok = Math.max(0, intOr(promptTokens, 0));
     const cTok = Math.max(0, intOr(completionTokens, 0));
     const rTok = Math.max(0, intOr(reasoningTokens, 0));
-    const totalTok = pTok + cTok + rTok;
-    g.requestsThisMinute = (g.requestsThisMinute || 0) + 1;
-    g.requestsToday = (g.requestsToday || 0) + 1;
+    const totalTok = cTok + rTok;
     g.tokensThisMinute = (g.tokensThisMinute || 0) + totalTok;
     g.tokensToday = (g.tokensToday || 0) + totalTok;
-    g.totalRequestsAllTime = (g.totalRequestsAllTime || 0) + 1;
-    entry.requestsThisMinute = (entry.requestsThisMinute || 0) + 1;
-    entry.requestsToday = (entry.requestsToday || 0) + 1;
-    entry.promptTokensToday = (entry.promptTokensToday || 0) + pTok;
     entry.completionTokensToday = (entry.completionTokensToday || 0) + cTok;
     entry.reasoningTokensToday = (entry.reasoningTokensToday || 0) + rTok;
     entry.totalTokensToday = (entry.totalTokensToday || 0) + totalTok;
-    entry.totalRequestsAllTime = (entry.totalRequestsAllTime || 0) + 1;
     entry.lastUsedAt = new Date().toISOString();
     this.save();
     return this.buildRateLimitHeaders(modelId);
@@ -563,8 +568,7 @@ export class Usage {
 }
 
 export function estimateTokens(text) {
-  const cleaned = String(text || '').trim();
-  return cleaned ? Math.max(1, Math.floor((cleaned.length + 3) / 4)) : 0;
+  return Math.max(1, Math.floor((String(text || '').length + 3) / 4));
 }
 
 export const usage = new Usage();

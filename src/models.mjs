@@ -94,7 +94,7 @@ const CATALOG_ROWS = [
 ];
 
 export const CATALOG = CATALOG_ROWS.map(([id, displayName, upstreamModelId, modelNumber, aliases, description]) => {
-  const category = classifyCategory(`${id} ${displayName} ${description}`);
+  const category = classifyCategory(`${id} ${displayName}`);
   return {
     id,
     displayName,
@@ -123,7 +123,7 @@ function liveEntry(live) {
   if (known) return { ...known, liveDiscovered: true };
   const displayName = (typeof live === 'object' && live.displayName) || id;
   const description = (typeof live === 'object' && live.description) || '';
-  const category = classifyCategory(`${id} ${displayName} ${description}`);
+  const category = classifyCategory(`${id} ${displayName}`);
   return {
     id,
     displayName,
@@ -219,33 +219,20 @@ export function selectTargetModel(requested, thinkingModeInput = null, legacyThi
     ['thinking', 'reasoning', 'pro', 'neon', 'research', 'carbon', 'argon']
       .some((k) => hay.includes(k));
 
-  if (['minimal', 'low'].includes(resolvedMode)) {
-    if (!lookup || ['auto', 'gemini-auto'].includes(lookup)) {
-      const deep = candidates.find((m) => {
-        const h = hayOf(m);
-        return h.includes('flash') && h.includes('thinking');
-      });
-      if (deep) selected = deep;
-    }
-  } else if (resolvedMode === 'high') {
-    if (!lookup || ['auto', 'gemini-auto', 'thinking', 'gemini-thinking'].includes(lookup)) {
-      const deep = candidates.find((m) => hayOf(m).includes('thinking')) ||
-        candidates.find((m) => hayOf(m).includes('pro'));
-      if (deep) selected = deep;
-    }
-  }
-
   let wire;
   if (['off', 'low', 'minimal'].includes(resolvedMode)) wire = 1;
   else if (resolvedMode === 'medium') wire = 4;
   else if (resolvedMode === 'high') wire = 2;
   else wire = (isNaturallyThinking || lookup.includes('thinking')) ? 2 : 1;
 
+  const mode = resolvedMode === 'auto'
+    ? (isNaturallyThinking || lookup.includes('thinking') ? 'high' : 'off')
+    : resolvedMode;
   return {
     model: selected,
     activeModel: selected.id || 'gemini-2.5-flash',
-    thinkingEnabled: wire !== 1,
-    mode: resolvedMode,
+    thinkingEnabled: mode !== 'off',
+    mode,
     wire,
     lookup,
   };
@@ -269,7 +256,10 @@ export function resolveThinking(model, requestedMode, lookup = '') {
   else if (mode === 'medium') wire = 4;
   else if (mode === 'high') wire = 2;
   else wire = (isNaturallyThinking || String(lookup).includes('thinking')) ? 2 : 1;
-  return { mode, thinkingEnabled: wire !== 1, wire };
+  const resolved = mode === 'auto'
+    ? (isNaturallyThinking || String(lookup).includes('thinking') ? 'high' : 'off')
+    : mode;
+  return { mode: resolved, thinkingEnabled: resolved !== 'off', wire };
 }
 
 // Map a resolved thinking mode to the binary's model id + reasoning_effort

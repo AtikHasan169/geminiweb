@@ -16,17 +16,13 @@ const EXPOSE_HEADERS = [
   'X-RateLimit-Model-Remaining-RPM',
 ].join(', ');
 
-// Mirrors geminiwebapi's FastAPI CORS: reflect the origin, allow
-// credentials, GET/POST/DELETE/OPTIONS, and reflect requested headers
-// (allow_headers=["*"] in Starlette).
 export function corsHeaders(req) {
   const origin = req.headers.origin || '*';
-  const requested = req.headers['access-control-request-headers'];
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': requested || '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, x-api-key, x-goog-api-key, X-Admin-Token, X-Prompt, X-Model, X-Thinking-Mode, X-Thinking, X-Json-Mode, X-Temporary, X-Epassport-Key',
     'Access-Control-Expose-Headers': EXPOSE_HEADERS,
     Vary: 'Origin',
   };
@@ -84,7 +80,7 @@ export function parseJsonBody(rawBody) {
   try {
     return JSON.parse(text);
   } catch {
-    throw Object.assign(new Error('invalid JSON body'), { status: 400, code: 'bad_request' });
+    throw Object.assign(new Error('Invalid JSON body.'), { status: 400, code: 'bad_request' });
   }
 }
 

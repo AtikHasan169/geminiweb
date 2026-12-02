@@ -2,12 +2,12 @@
 // Password env (first non-empty wins): APP_PASSWORD, ADMIN_PASSWORD,
 // GATEWAY_PASSWORD, VITE_APP_PASSWORD. When none is set, no auth is required
 // (mirrors geminiwebapi).
-// Session token format matches geminiwebapi exactly:
-// `<issued_at_seconds>.<nonce_hex>.<hmac_sha256_hex>`, 30-day sliding TTL.
-// Accepted as: Authorization: Bearer <password|token>, X-Admin-Token
-// <token>, x-api-key / x-goog-api-key <password>, ?key=<password>, or the
-// gateway_session cookie. (Pre-parity geminiweb tokens are still verified
-// so existing logins survive the upgrade.)
+// Session: original geminiweb HMAC-signed `issuedAtMs.nonce.sig` token
+// (base64url, no padding), 30-day sliding TTL. Accepted as:
+// Authorization: Bearer <password|token>, X-Admin-Token <token>,
+// x-api-key / x-goog-api-key <password>, ?key=<password>, or the
+// gateway_session cookie. (Parity-era hex tokens are still verified so
+// existing logins survive the revert.)
 import crypto from 'node:crypto';
 import { APP_PASSWORD, SESSION_SECRET, SESSION_TTL_MS } from './config.mjs';
 
@@ -17,6 +17,12 @@ const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
 function sessionKey() {
   if (SESSION_SECRET) return SESSION_SECRET;
+  if (!APP_PASSWORD) return EPHEMERAL_SECRET;
+  return crypto.createHmac('sha256', 'geminiweb-session').update(APP_PASSWORD).digest('hex');
+}
+
+function paritySessionKey() {
+  if (SESSION_SECRET) return SESSION_SECRET;
   if (APP_PASSWORD) {
     return crypto.createHmac('sha256', APP_PASSWORD)
       .update('gemini-gateway-session-key').digest('hex');
@@ -24,17 +30,12 @@ function sessionKey() {
   return EPHEMERAL_SECRET;
 }
 
-function legacySessionKey() {
-  if (SESSION_SECRET) return SESSION_SECRET;
-  return crypto.createHmac('sha256', 'geminiweb-session').update(APP_PASSWORD).digest('hex');
-}
-
 export function issueSessionToken() {
-  const issuedAt = Math.floor(Date.now() / 1000);
-  const nonce = crypto.randomBytes(8).toString('hex');
+  const issuedAt = Date.now();
+  const nonce = crypto.randomBytes(12).toString('base64url');
   const body = `${issuedAt}.${nonce}`;
-  const sig = crypto.createHmac('sha256', sessionKey()).update(body).digest('hex');
-  return `${body}.${sig}`;
+  const sig = crypto.createHmac('sha256', sessionKey()).update(body).digest();
+  return `${body}.${sig.toString('base64url')}`;
 }
 
 export function verifySessionToken(token) {
@@ -44,19 +45,18 @@ export function verifySessionToken(token) {
   const [issuedAtStr, nonce, sig] = parts;
   const issuedAt = Number(issuedAtStr);
   if (!Number.isFinite(issuedAt) || !nonce) return false;
+  // Original format: issuedAt in milliseconds, base64url signature.
+  if (Date.now() - issuedAt <= SESSION_TTL_MS && issuedAt <= Date.now() + 300_000) {
+    const expected = crypto.createHmac('sha256', sessionKey())
+      .update(`${issuedAtStr}.${nonce}`).digest();
+    const given = Buffer.from(sig, 'base64url');
+    if (given.length === expected.length && crypto.timingSafeEqual(given, expected)) return true;
+  }
+  // Parity-era format: issuedAt in seconds, hex signature.
   const nowSeconds = Math.floor(Date.now() / 1000);
   if (issuedAt > nowSeconds + 300) return false;
-  if (nowSeconds - issuedAt > SESSION_TTL_MS / 1000) {
-    // Pre-parity tokens carried milliseconds; accept them until they expire.
-    if (Date.now() - issuedAt <= SESSION_TTL_MS) {
-      const expected = crypto.createHmac('sha256', legacySessionKey())
-        .update(`${issuedAtStr}.${nonce}`).digest();
-      const given = Buffer.from(sig, 'base64url');
-      return given.length === expected.length && crypto.timingSafeEqual(given, expected);
-    }
-    return false;
-  }
-  const expected = crypto.createHmac('sha256', sessionKey())
+  if (nowSeconds - issuedAt > SESSION_TTL_MS / 1000) return false;
+  const expected = crypto.createHmac('sha256', paritySessionKey())
     .update(`${issuedAtStr}.${nonce}`).digest('hex');
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
@@ -84,9 +84,7 @@ function parseCookies(cookieHeader) {
 
 // Returns { authenticated: bool, admin: bool } for a request.
 // `url` may be passed explicitly or carried on req.url.
-// Admin guard (geminiwebapi require_admin_auth) does NOT accept the
-// password via x-goog-api-key or ?key=; the API guard does.
-export function authenticate(req, url = null, { admin = false } = {}) {
+export function authenticate(req, url = null) {
   const headers = req.headers || {};
   const u = url || req.url || null;
   const cookies = parseCookies(headers.cookie || headers.Cookie || '');
@@ -99,14 +97,12 @@ export function authenticate(req, url = null, { admin = false } = {}) {
   }
   const passwordCandidates = [...bearerCandidates];
   if (headers['x-api-key']) passwordCandidates.push(String(headers['x-api-key']).trim());
-  if (!admin) {
-    if (headers['x-goog-api-key']) {
-      passwordCandidates.push(String(headers['x-goog-api-key']).trim());
-    }
-    if (u) {
-      const key = u.searchParams.get('key');
-      if (key) passwordCandidates.push(key);
-    }
+  if (headers['x-goog-api-key']) {
+    passwordCandidates.push(String(headers['x-goog-api-key']).trim());
+  }
+  if (u) {
+    const key = u.searchParams.get('key');
+    if (key) passwordCandidates.push(key);
   }
   const tokenCandidates = [...bearerCandidates, session];
   const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';

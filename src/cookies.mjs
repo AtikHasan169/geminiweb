@@ -23,7 +23,7 @@ import {
   storageSecretFromEnv,
   storageSecretsFromEnv,
 } from './mongo.mjs';
-import { buildPublicModels, publicModel } from './models.mjs';
+import { buildPublicModels } from './models.mjs';
 
 const STATUS_FILE = 'cookie-status.json';
 const COOKIE_COLLECTION = 'cookie_sessions';
@@ -746,10 +746,10 @@ async function importCookieInner(body, options = {}) {
   poolSynced = true;
   lastSyncError = null;
 
-  let availableModels = buildPublicModels([]).map((m) => publicModel(m));
+  let availableModels = null;
   try {
     const models = await listBackendModels();
-    availableModels = buildPublicModels(models.map((m) => m.id)).map((m) => publicModel(m));
+    availableModels = buildPublicModels(models.map((m) => m.id)).map((m) => m.id);
   } catch { /* availability is best-effort */ }
 
   return { ...cookieStatus(await cookiePoolStatus()), availableModels };

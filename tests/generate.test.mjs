@@ -10,9 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminiweb-generate-'));
-// Must differ from cookies.test.mjs (18084): node --test runs files in
-// parallel and two stub servers on one port crash with EADDRINUSE.
-const MOCK_PORT = 18085;
+// Must differ from cookies.test.mjs (18084) and cookie-deploy.test.mjs
+// (18085): node --test runs files in parallel and two stub servers on
+// one port crash with EADDRINUSE.
+const MOCK_PORT = 18089;
 process.env.GEMINIWEB_DATA_DIR = tmpDir;
 process.env.GEMINIWEB_BACKEND_PORT = String(MOCK_PORT);
 process.env.GEMINIWEB_BINARY_PATH = path.join(tmpDir, 'stub-binary.mjs');
@@ -149,7 +150,7 @@ test('parseGenerateInput: raw binary image + meta headers', async () => {
 test('parseGenerateInput: form fallback + exact validation errors', async () => {
   await assert.rejects(
     () => generate.parseGenerateInput({}, 'text/plain', Buffer.from('x')),
-    /Field 'prompt' cannot be empty\./,
+    /prompt is required and must be non-empty\./,
   );
   await assert.rejects(
     () => generate.parseGenerateInput({}, 'application/json', Buffer.from('{bad')),
@@ -161,7 +162,7 @@ test('parseGenerateInput: form fallback + exact validation errors', async () => 
   );
   await assert.rejects(
     () => generate.parseGenerateInput({}, 'application/json', Buffer.from('{}')),
-    /Field 'prompt' cannot be empty\./,
+    /prompt is required and must be non-empty\./,
   );
   const form = await generate.parseGenerateInput(
     {}, 'application/x-www-form-urlencoded',
@@ -184,7 +185,7 @@ test('handleGenerate: text-only round trip through the mock binary', async () =>
   assert.equal(result.images_processed, 0);
   assert.equal(result.thinking_mode, 'off');
   assert.equal(result.thinking_enabled, false);
-  assert.equal(result.payload_bytes, 0);
+  assert.equal(result.payload_bytes, Buffer.byteLength(JSON.stringify({ prompt: 'say hi' })));
   assert.equal(headers['X-RateLimit-Model'], 'gemini-3.6-flash');
   assert.equal(typeof result.duration_ms, 'number');
 });

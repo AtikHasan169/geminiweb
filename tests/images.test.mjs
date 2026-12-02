@@ -24,10 +24,8 @@ test('detectMime by magic bytes', () => {
   assert.equal(detectMime(PNG_1X1), 'image/png');
   assert.equal(detectMime(JPEG_MIN), 'image/jpeg');
   assert.equal(detectMime(WEBP_MIN), 'image/webp');
-  // Unknown bytes fall back to the declared type (geminiwebapi rule).
-  assert.equal(detectMime(Buffer.from('hello')), 'image/jpeg');
-  assert.equal(detectMime(Buffer.from('hello'), 'image/gif'), 'image/jpeg');
-  assert.equal(detectMime(Buffer.from('hello'), 'image/png'), 'image/png');
+  // Strict magic bytes: unknown bytes are not an image.
+  assert.equal(detectMime(Buffer.from('hello')), null);
 });
 
 test('normalizeImage: raw base64, data URI, object forms', async () => {
@@ -51,9 +49,7 @@ test('normalizeImage: raw base64, data URI, object forms', async () => {
 });
 
 test('normalizeImage rejects non-images and bad input', async () => {
-  // Bare base64 of non-image bytes: mime falls back to jpeg (geminiwebapi).
-  const hello = await normalizeImage('aGVsbG8=');
-  assert.equal(hello.mime, 'image/jpeg');
+  await assert.rejects(() => normalizeImage('aGVsbG8='), /Unsupported image type/);
   await assert.rejects(() => normalizeImage(''), /Empty base64 image payload at index 1/);
   await assert.rejects(() => normalizeImage({}), /Invalid image entry at index 1/);
   await assert.rejects(() => normalizeImage(42), /Invalid image entry at index 1/);

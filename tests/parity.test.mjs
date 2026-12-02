@@ -1,5 +1,5 @@
-// API parity tests: server-level shapes must match geminiwebapi
-// (api/index.py + identity_routes.py). Mock binary backend, no network.
+// Server-level shape tests: original geminiweb/magpie backend behavior
+// (geminiwebapi is only the shell). Mock binary backend, no network.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -99,29 +99,29 @@ after(async () => {
 const auth = { Authorization: `Bearer ${PASSWORD}` };
 const jsonAuth = { ...auth, 'Content-Type': 'application/json' };
 
-test('health is exactly the geminiwebapi shape', async () => {
+test('health is the original shape with backend version', async () => {
   const res = await fetch(`${BASE}/api/health`);
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), {
-    status: 'ok', maxUploadBytes: 20000000, maxSingleFileBytes: 20000000,
-  });
+  const body = await res.json();
+  assert.equal(body.status, 'ok');
+  assert.equal(body.maxUploadBytes, 20000000);
+  assert.equal(body.maxSingleFileBytes, 20000000);
+  assert.ok('backend' in body);
+  assert.ok(body.backendVersion);
 });
 
-test('401 bodies differ for admin vs api routes', async () => {
-  const admin = await fetch(`${BASE}/api/admin/usage`);
-  assert.equal(admin.status, 401);
-  assert.deepEqual(await admin.json(), { detail: 'Admin sign-in required.' });
-  const api = await fetch(`${BASE}/v1/models`);
-  assert.equal(api.status, 401);
-  assert.deepEqual(await api.json(), {
-    detail: 'Unauthorized. Provide Authorization: Bearer <APP_PASSWORD>, X-API-Key, x-goog-api-key, ?key=, or sign in.',
-  });
+test('401 body is the original single shape', async () => {
+  for (const path of ['/api/admin/usage', '/v1/models']) {
+    const res = await fetch(`${BASE}${path}`);
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { detail: 'Invalid APP_PASSWORD.' });
+  }
   const gen = await fetch(`${BASE}/api/generate`, { method: 'POST' });
   assert.equal(gen.status, 401);
-  assert.match((await gen.json()).detail, /^Unauthorized\./);
+  assert.deepEqual(await gen.json(), { detail: 'Invalid APP_PASSWORD.' });
 });
 
-test('login issues geminiwebapi-format token; X-Admin-Token accepted', async () => {
+test('login issues original-format token; X-Admin-Token accepted', async () => {
   const bad = await fetch(`${BASE}/api/login`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: 'wrong' }),
@@ -136,7 +136,7 @@ test('login issues geminiwebapi-format token; X-Admin-Token accepted', async () 
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
-  assert.match(body.adminToken, /^\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/);
+  assert.match(body.adminToken, /^\d{13}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
   assert.match(res.headers.get('set-cookie'), /gateway_session=/);
   assert.match(res.headers.get('set-cookie'), /SameSite=Lax/);
 
@@ -148,13 +148,13 @@ test('login issues geminiwebapi-format token; X-Admin-Token accepted', async () 
   assert.equal(viaKey.status, 200);
   const viaApiKey = await fetch(`${BASE}/v1/models`, { headers: { 'x-api-key': PASSWORD } });
   assert.equal(viaApiKey.status, 200);
-  // ?key= / x-goog-api-key satisfy the API guard, not the admin guard.
+  // Original behavior: ?key= / x-goog-api-key satisfy every guard.
   const adminViaKey = await fetch(`${BASE}/api/admin/usage?key=${PASSWORD}`);
-  assert.equal(adminViaKey.status, 401);
+  assert.equal(adminViaKey.status, 200);
   const adminViaGoog = await fetch(`${BASE}/api/admin/usage`, {
     headers: { 'x-goog-api-key': PASSWORD },
   });
-  assert.equal(adminViaGoog.status, 401);
+  assert.equal(adminViaGoog.status, 200);
 });
 
 test('models: magpie-exact live list, accountSlot string, thinking catalog', async () => {
@@ -204,22 +204,22 @@ test('generate: shape, payload_bytes, rate-limit headers', async () => {
   ]);
   assert.equal(body.model, 'gemini-3.6-flash');
   assert.equal(body.thinking_mode, 'off');
-  assert.equal(body.payload_bytes, 0);
+  assert.equal(body.payload_bytes, Buffer.byteLength(JSON.stringify({ prompt: 'say hi' })));
   assert.equal(body.text, 'echo: say hi');
 
   const empty = await fetch(`${BASE}/api/generate`, {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({ prompt: '  ' }),
   });
   assert.equal(empty.status, 400);
-  assert.deepEqual(await empty.json(), { detail: "Field 'prompt' cannot be empty." });
+  assert.deepEqual(await empty.json(), { detail: "prompt is required and must be non-empty." });
 });
 
 test('openai: validation, flattening, usage estimates, stream chunks', async () => {
   const noMessages = await fetch(`${BASE}/v1/chat/completions`, {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({}),
   });
-  assert.equal(noMessages.status, 422);
-  assert.equal((await noMessages.json()).detail[0].loc[1], 'messages');
+  assert.equal(noMessages.status, 400);
+  assert.match((await noMessages.json()).detail, /messages/);
 
   const empty = await fetch(`${BASE}/v1/chat/completions`, {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({ messages: [] }),
@@ -317,19 +317,16 @@ test('gemini native: validation, payload, stream single event', async () => {
   assert.ok(!text.includes('[DONE]'));
 });
 
-test('python-bundle equivalent + identity error shapes + 404/405', async () => {
-  const unauth = await fetch(`${BASE}/api/python-bundle`);
-  assert.equal(unauth.status, 401);
-  const bundle = await (await fetch(`${BASE}/api/python-bundle`, { headers: auth })).json();
-  assert.ok(bundle.files.some((f) => f.path === 'server.mjs' && f.content.includes('geminiweb')));
-  assert.ok(bundle.files.some((f) => f.path === 'src/generate.mjs'));
+test('no python-bundle route; identity error shapes + 404/405', async () => {
+  const bundle = await fetch(`${BASE}/api/python-bundle`, { headers: auth });
+  assert.equal(bundle.status, 404);
 
   const badJson = await fetch(`${BASE}/api/nid/guess`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad',
   });
   assert.equal(badJson.status, 400);
   assert.deepEqual(await badJson.json(),
-    { ok: false, error: 'invalid JSON body', code: 'bad_request' });
+    { ok: false, error: 'Invalid JSON body.', code: 'bad_request' });
 
   const noSession = await fetch(`${BASE}/api/nid/validate`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -346,7 +343,7 @@ test('python-bundle equivalent + identity error shapes + 404/405', async () => {
   assert.deepEqual(await wrongMethod.json(), { detail: 'Method Not Allowed' });
 });
 
-test('cors reflects origin and requested headers, exposes rate limits', async () => {
+test('cors reflects origin, original allow-headers, exposes rate limits', async () => {
   const res = await fetch(`${BASE}/api/health`, {
     method: 'OPTIONS',
     headers: {
@@ -356,6 +353,6 @@ test('cors reflects origin and requested headers, exposes rate limits', async ()
   });
   assert.equal(res.status, 204);
   assert.equal(res.headers.get('access-control-allow-origin'), 'https://example.com');
-  assert.equal(res.headers.get('access-control-allow-headers'), 'x-stream, content-type');
+  assert.match(res.headers.get('access-control-allow-headers'), /X-Epassport-Key/);
   assert.match(res.headers.get('access-control-expose-headers'), /X-RateLimit-Model-Remaining-RPM/);
 });

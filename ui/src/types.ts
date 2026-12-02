@@ -112,7 +112,7 @@ export interface CookieStatus {
   storageSecretConfigured?: boolean;
   lastSyncError?: string | null;
   lastSyncAt?: string | null;
-  availableModels?: PublicModelInfo[];
+  availableModels?: string[] | null;
 }
 
 export interface PythonExportFile {

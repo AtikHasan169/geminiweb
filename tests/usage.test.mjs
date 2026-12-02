@@ -11,8 +11,8 @@ process.env.GEMINIWEB_DATA_DIR = tmpDir;
 const { usage, estimateTokens } = await import('../src/usage.mjs');
 
 test('estimateTokens matches the (len+3)//4 rule', async () => {
-  assert.equal(estimateTokens(''), 0);
-  assert.equal(estimateTokens('   '), 0);
+  assert.equal(estimateTokens(''), 1);
+  assert.equal(estimateTokens('   '), 1);
   assert.equal(estimateTokens('a'), 1);
   assert.equal(estimateTokens('abcdefgh'), 2);
   assert.equal(estimateTokens('x'.repeat(100)), 25);
@@ -29,13 +29,13 @@ test('snapshot shape mirrors geminiwebapi', async () => {
   assert.equal(snap.config.modelLimits['gemini-deep-research'].rpdLimit, 50);
 });
 
-test('checkAndReserve only checks; recordCompleted counts', async () => {
+test('checkAndReserve counts request+prompt; recordCompleted adds completion', async () => {
   await usage.reset();
   const limited = usage.checkAndReserve('gemini-3.6-flash', 100);
   assert.equal(limited, null);
   let snap = usage.snapshot();
-  assert.equal(snap.global.requestsToday, 0);
-  assert.equal(snap.global.tokensToday, 0);
+  assert.equal(snap.global.requestsToday, 1);
+  assert.equal(snap.global.tokensToday, 100);
   const headers = usage.recordCompleted('gemini-3.6-flash', 100, 50, 10);
   snap = usage.snapshot();
   assert.equal(snap.global.requestsToday, 1);
@@ -53,11 +53,11 @@ test('checkAndReserve only checks; recordCompleted counts', async () => {
 test('global rpm limit returns a 429-style refusal', async () => {
   await usage.reset();
   await usage.updateConfig({ rpmLimit: 2 });
-  usage.recordCompleted('gemini-3.6-flash', 0, 0, 0);
-  usage.recordCompleted('gemini-3.6-flash', 0, 0, 0);
+  usage.checkAndReserve('gemini-3.6-flash', 0);
+  usage.checkAndReserve('gemini-3.6-flash', 0);
   const limited = usage.checkAndReserve('gemini-3.6-flash', 0);
   assert.ok(limited);
-  assert.equal(limited.scope, 'gateway_rpm');
+  assert.equal(limited.scope, 'global-rpm');
   assert.match(limited.message, /Gateway RPM rate limit exceeded \(2 requests\/min\)/);
   assert.ok(limited.headers['Retry-After']);
   assert.equal(typeof limited.retryAfter, 'number');
@@ -67,10 +67,10 @@ test('global rpm limit returns a 429-style refusal', async () => {
 test('per-model daily limit is enforced', async () => {
   await usage.reset();
   await usage.updateConfig({ modelLimits: { 'gemini-3.5-flash-lite': { rpdLimit: 1 } } });
-  usage.recordCompleted('gemini-3.5-flash-lite', 0, 0, 0);
+  usage.checkAndReserve('gemini-3.5-flash-lite', 0);
   const limited = usage.checkAndReserve('gemini-3.5-flash-lite', 0);
   assert.ok(limited);
-  assert.equal(limited.scope, 'model_rpd');
+  assert.equal(limited.scope, 'model-rpd');
 });
 
 test('reset zeroes counters but keeps config and all-time totals', async () => {

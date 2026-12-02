@@ -66,16 +66,16 @@ test('resolveThinking: auto follows the original "naturally thinking" rule', () 
   // thinking/reasoning/pro/neon/research/carbon/argon. Hydrogen's name has
   // none of those, so auto means off for it — same as the original.
   const hydrogen = selectModel('gemini-4-hydrogen');
-  assert.deepEqual(resolveThinking(hydrogen, 'auto'), { mode: 'auto', thinkingEnabled: false, wire: 1 });
+  assert.deepEqual(resolveThinking(hydrogen, 'auto'), { mode: 'off', thinkingEnabled: false, wire: 1 });
   const neon = selectModel('gemini-4-neon');
-  assert.deepEqual(resolveThinking(neon, 'auto'), { mode: 'auto', thinkingEnabled: true, wire: 2 });
+  assert.deepEqual(resolveThinking(neon, 'auto'), { mode: 'high', thinkingEnabled: true, wire: 2 });
   const carbon = selectModel('gemini-4-carbon');
-  assert.deepEqual(resolveThinking(carbon, 'auto'), { mode: 'auto', thinkingEnabled: true, wire: 2 });
+  assert.deepEqual(resolveThinking(carbon, 'auto'), { mode: 'high', thinkingEnabled: true, wire: 2 });
   const flash = selectModel('gemini-3.6-flash');
-  assert.deepEqual(resolveThinking(flash, 'auto'), { mode: 'auto', thinkingEnabled: false, wire: 1 });
+  assert.deepEqual(resolveThinking(flash, 'auto'), { mode: 'off', thinkingEnabled: false, wire: 1 });
   assert.deepEqual(resolveThinking(flash, 'high'), { mode: 'high', thinkingEnabled: true, wire: 2 });
   assert.deepEqual(resolveThinking(hydrogen, 'off'), { mode: 'off', thinkingEnabled: false, wire: 1 });
-  assert.deepEqual(resolveThinking(flash, 'minimal'), { mode: 'minimal', thinkingEnabled: false, wire: 1 });
+  assert.deepEqual(resolveThinking(flash, 'minimal'), { mode: 'minimal', thinkingEnabled: true, wire: 1 });
 });
 
 test('binaryModelFor: twin routing', () => {

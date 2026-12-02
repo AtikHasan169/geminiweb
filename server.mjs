@@ -4,9 +4,8 @@
 // Pure node:http; the only runtime dependency is the MongoDB driver
 // (e-Passport session state).
 //
-// API contract mirrors geminiwebapi's api/index.py + identity_routes.py:
-// same routes, auth credentials, 401 bodies, validation errors, response
-// shapes, rate-limit headers and SSE event shapes.
+// Backend behavior is the original geminiweb/magpie one; geminiwebapi
+// contributes only the React shell interface.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -144,31 +143,30 @@ async function liveModelIds(forceRefresh = false) {
 }
 
 // ---------------------------------------------------------------------------
-// Auth helpers (geminiwebapi api/auth.py 401 bodies)
+// Auth helpers (original single 401 body)
 // ---------------------------------------------------------------------------
-const ADMIN_401 = 'Admin sign-in required.';
-const API_401 = 'Unauthorized. Provide Authorization: Bearer <APP_PASSWORD>, X-API-Key, x-goog-api-key, ?key=, or sign in.';
+const UNAUTHORIZED_401 = 'Invalid APP_PASSWORD.';
 
 function isAuthenticated(req, url) {
   return authenticate(req, url).authenticated;
 }
 
 function isAdminAuthenticated(req, url) {
-  return authenticate(req, url, { admin: true }).authenticated;
+  return authenticate(req, url).authenticated;
 }
 
 function adminUnauthorized(res, cors) {
-  sendJson(res, 401, { detail: ADMIN_401 }, cors);
+  sendJson(res, 401, { detail: UNAUTHORIZED_401 }, cors);
 }
 
 function apiUnauthorized(res, cors) {
-  sendJson(res, 401, { detail: API_401 }, cors);
+  sendJson(res, 401, { detail: UNAUTHORIZED_401 }, cors);
 }
 
-// FastAPI 422 validation body shape.
-function validationError(res, cors, loc, msg, type = 'missing') {
-  sendJson(res, 422, {
-    detail: [{ type, loc, msg, input: null }],
+function validationError(res, cors, loc, msg) {
+  const field = loc[loc.length - 1];
+  sendJson(res, 400, {
+    detail: field && field !== 'body' ? `${field}: ${msg}` : msg,
   }, cors);
 }
 
@@ -262,10 +260,13 @@ async function route(req, res) {
 
   // -- Health (no auth) -----------------------------------------------------
   if (method === 'GET' && pathname === '/api/health') {
+    const backend = await backendStatus();
     sendJson(res, 200, {
       status: 'ok',
       maxUploadBytes: MAX_TOTAL_BYTES,
       maxSingleFileBytes: MAX_SINGLE_FILE_BYTES,
+      backend: backend.status,
+      backendVersion: BACKEND_VERSION,
     }, cors);
     return;
   }
@@ -461,38 +462,6 @@ async function route(req, res) {
     return;
   }
 
-  // -- Python bundle equivalent: the Node server source, same shape --------
-  if (method === 'GET' && pathname === '/api/python-bundle') {
-    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
-    const exportFiles = [
-      'server.mjs',
-      'src/auth.mjs',
-      'src/binary.mjs',
-      'src/config.mjs',
-      'src/cookies.mjs',
-      'src/epassport.mjs',
-      'src/generate.mjs',
-      'src/http.mjs',
-      'src/identity.mjs',
-      'src/images.mjs',
-      'src/models.mjs',
-      'src/mongo.mjs',
-      'src/usage.mjs',
-      'package.json',
-      'railway.json',
-      'Dockerfile',
-      'README.md',
-    ];
-    const files = [];
-    for (const relPath of exportFiles) {
-      try {
-        files.push({ path: relPath, content: fs.readFileSync(path.join(__dirname, relPath), 'utf8') });
-      } catch { /* missing file skipped, like geminiwebapi */ }
-    }
-    sendJson(res, 200, { files }, cors);
-    return;
-  }
-
   // -- e-Passport NID admin --------------------------------------------------
   if (method === 'GET' && pathname === '/api/admin/epassport') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
@@ -507,7 +476,7 @@ async function route(req, res) {
       body = await readJson();
     } catch (err) {
       const status = err && err.status === 413 ? 413 : 400;
-      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
     const { status, payload } = await epassportAdminSave(body);
@@ -666,7 +635,15 @@ async function route(req, res) {
         },
       }, { ...cors, ...headers });
     } catch (err) {
-      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+      const status = errorStatus(err);
+      sendJson(res, status, {
+        error: {
+          message: errorDetail(err),
+          type: status === 429 ? 'rate_limit_error' : 'invalid_request_error',
+          param: null,
+          code: err.code || null,
+        },
+      }, cors);
     }
     return;
   }
@@ -678,7 +655,7 @@ async function route(req, res) {
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 500, 'Internal Server Error', {}, cors);
+      sendError(res, 400, 'Invalid JSON body.', {}, cors);
       return;
     }
     const { prompt } = await extractClaudePrompt(isPlainObject(body) ? body : {}, { withImages: false });
@@ -691,7 +668,7 @@ async function route(req, res) {
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 500, 'Internal Server Error', {}, cors);
+      sendError(res, 400, 'Invalid JSON body.', {}, cors);
       return;
     }
     const claudeError = (status, type, message, headers = {}) => {
@@ -774,7 +751,7 @@ async function route(req, res) {
         usage: { input_tokens: inTok, output_tokens: outTok },
       }, { ...cors, ...headers });
     } catch (err) {
-      claudeError(errorStatus(err), err.code || 'GENERATION_ERROR', errorDetail(err));
+      claudeError(errorStatus(err), errorStatus(err) >= 500 ? 'api_error' : 'invalid_request_error', errorDetail(err));
     }
     return;
   }
@@ -820,7 +797,7 @@ async function route(req, res) {
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 500, 'Internal Server Error', {}, cors);
+      sendError(res, 400, 'Invalid JSON body.', {}, cors);
       return;
     }
     const contents = isPlainObject(body) && Array.isArray(body.contents) ? body.contents : [];
@@ -891,7 +868,14 @@ async function route(req, res) {
       }
       sendJson(res, 200, payload, { ...cors, ...headers });
     } catch (err) {
-      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+      const status = errorStatus(err);
+      sendJson(res, status, {
+        error: {
+          code: status,
+          message: errorDetail(err),
+          status: status === 404 ? 'NOT_FOUND' : status === 429 ? 'RESOURCE_EXHAUSTED' : 'INTERNAL',
+        },
+      }, cors);
     }
     return;
   }
@@ -929,11 +913,11 @@ async function route(req, res) {
       body = await readJson();
     } catch (err) {
       const status = err && err.status === 413 ? 413 : 400;
-      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
     if (!isPlainObject(body)) {
-      sendJson(res, 400, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
     if (!body.session_id) {
@@ -961,7 +945,7 @@ async function route(req, res) {
       body = await readJson();
     } catch (err) {
       const status = err && err.status === 413 ? 413 : 400;
-      sendJson(res, status, { ok: false, error: 'invalid JSON body', code: 'bad_request' }, cors);
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
     const { status, payload } = await epassportNidCheck(body, {
@@ -982,7 +966,7 @@ async function route(req, res) {
       '/api/usage', '/api/admin/usage', '/api/admin/usage/config',
       '/api/admin/usage/reset', '/api/models', '/v1/models',
       '/claude/v1/models', '/api/admin/cookies', '/api/admin/cookies/refresh',
-      '/api/python-bundle', '/api/admin/epassport', '/api/admin/epassport/reset',
+      '/api/admin/epassport', '/api/admin/epassport/reset',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',

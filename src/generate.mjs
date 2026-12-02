@@ -3,10 +3,8 @@
 // through the gemini-web2api-go binary's OpenAI-compatible /v1 API — the
 // Gemini Web protocol itself is never reimplemented here.
 //
-// Request parsing, prompt flattening, thinking resolution, usage counting
-// and response shapes mirror geminiwebapi's api/index.py exactly. The one
-// deliberate superset: "stream": true on /api/generate is honoured here
-// (the binary's SSE chunks are relayed); geminiwebapi ignores it there.
+// Backend behavior is the original geminiweb/magpie one; "stream": true
+// on /api/generate relays the binary's SSE chunks.
 import { randomUUID } from 'node:crypto';
 import { backendRequest } from './binary.mjs';
 import {
@@ -30,7 +28,24 @@ import { sseHeaders } from './http.mjs';
 
 export function asBool(val) {
   if (typeof val === 'boolean') return val;
-  return ['1', 'true', 'yes'].includes(String(val ?? '').trim().toLowerCase());
+  return ['1', 'true', 'yes', 'on'].includes(String(val ?? '').trim().toLowerCase());
+}
+
+const KNOWN_THINKING_MODES = new Set([
+  'off', 'none', 'false', '0', 'disabled', 'minimal', 'min', 'low', 'fast',
+  'light', 'medium', 'med', 'standard', 'balanced', 'high', 'deep',
+  'extended', 'max', 'true', '1', 'enabled', 'auto', 'adaptive', 'default',
+]);
+// Original precedence: explicit thinking:false forces off; an invalid
+// explicit mode falls back to auto/natural.
+function resolveParseThinking(rawMode, useThinking, thinkingPresent, fast) {
+  if (thinkingPresent && !useThinking) return 'off';
+  if (rawMode !== null && rawMode !== undefined &&
+      !KNOWN_THINKING_MODES.has(String(rawMode).trim().toLowerCase())) return 'auto';
+  return normalizeThinkingMode(
+    rawMode !== null && rawMode !== undefined ? rawMode : (fast && !useThinking ? 'off' : null),
+    useThinking,
+  );
 }
 
 function httpError(status, message, extra = {}) {
@@ -82,14 +97,9 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     if (rawBody.length > MAX_SINGLE_FILE_BYTES) {
       throw httpError(413, 'Image payload exceeds 20 MB limit.');
     }
-    const mime = detectMime(rawBody, ct);
-    // detectMime falls back to an accepted type; an unsupported declared
-    // type with unknown bytes is what geminiwebapi rejects.
-    const declared = ct.split(';')[0].trim();
-    const knownBytes = detectMime(rawBody, 'image/gif') !== 'image/jpeg' ||
-      (rawBody[0] === 0xff && rawBody[1] === 0xd8);
-    if (!knownBytes && !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(declared)) {
-      throw httpError(400, `Unsupported image type (${mime}). Allowed: JPEG, PNG, WEBP.`);
+    const mime = detectMime(rawBody);
+    if (!mime) {
+      throw httpError(400, 'Unsupported image type (unknown). Allowed: JPEG, PNG, WEBP.');
     }
     out.images = [{ mime, base64: rawBody.toString('base64'), bytes: rawBody.length }];
     out.payloadBytes = rawBody.length;
@@ -99,10 +109,8 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     const rawThinkingMode = query.thinking_mode || headers['x-thinking-mode'] || null;
     const rawThinking = query.thinking ?? headers['x-thinking'] ?? null;
     out.useThinking = rawThinking !== null ? asBool(rawThinking) : false;
-    out.thinkingMode = normalizeThinkingMode(
-      rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
-      out.useThinking,
-    );
+    out.thinkingMode = resolveParseThinking(
+      rawThinkingMode, out.useThinking, rawThinking !== null, fast);
     const rawJson = query.json_mode ?? headers['x-json-mode'] ?? null;
     out.jsonMode = rawJson !== null ? asBool(rawJson) : false;
     const rawTemporary = query.temporary ?? headers['x-temporary'] ?? null;
@@ -121,24 +129,24 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw httpError(400, 'JSON request body must be an object.');
     }
-    out.prompt = String(body.prompt || '').trim();
-    if (!out.prompt) throw httpError(400, "Field 'prompt' cannot be empty.");
+    out.prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!out.prompt) throw httpError(400, "prompt is required and must be non-empty.");
     out.model = String(body.model || defaultModel).trim() || defaultModel;
     const rawThinkingMode = body.thinking_mode || body.thinkingMode || null;
     out.useThinking = body.thinking !== undefined && body.thinking !== null
       ? asBool(body.thinking) : false;
-    out.thinkingMode = normalizeThinkingMode(
-      rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
-      out.useThinking,
-    );
-    out.jsonMode = body.json_mode !== undefined && body.json_mode !== null
-      ? asBool(body.json_mode) : false;
+    out.thinkingMode = resolveParseThinking(
+      rawThinkingMode, out.useThinking,
+      body.thinking !== undefined && body.thinking !== null, fast);
+    const rawJsonMode = body.json_mode ?? body.jsonMode;
+    out.jsonMode = rawJsonMode !== undefined && rawJsonMode !== null
+      ? asBool(rawJsonMode) : false;
     const rawTemporary = body.temporary !== undefined && body.temporary !== null
       ? body.temporary
       : (query.temporary !== undefined ? query.temporary : headers['x-temporary']);
     out.temporary = rawTemporary !== undefined && rawTemporary !== null
       ? asBool(rawTemporary) : null;
-    out.jsonSchema = body.json_schema ?? null;
+    out.jsonSchema = body.json_schema ?? body.jsonSchema ?? null;
     out.stream = asBool(body.stream);
     const rawImages = body.images !== undefined && body.images !== null
       ? body.images
@@ -148,12 +156,14 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     else if ((typeof rawImages === 'string' || (rawImages && typeof rawImages === 'object')) && rawImages) {
       imageItems = [rawImages];
     }
+    out.payloadBytes = rawBody.length;
+    let imageBytes = 0;
     for (let i = 0; i < imageItems.length; i++) {
       const item = imageItems[i];
       if (typeof item === 'string' && !item.trim()) continue;
       const img = await stageFlexibleImage(item, i + 1);
-      out.payloadBytes += img.bytes;
-      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+      imageBytes += img.bytes;
+      if (imageBytes > MAX_TOTAL_BYTES) {
         throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
       }
       out.images.push(img);
@@ -178,15 +188,13 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     return Array.isArray(v) ? v[0] : v;
   };
   out.prompt = String(first('prompt') || query.prompt || headers['x-prompt'] || '').trim();
-  if (!out.prompt) throw httpError(400, "Field 'prompt' cannot be empty.");
+  if (!out.prompt) throw httpError(400, "prompt is required and must be non-empty.");
   out.model = String(first('model') || defaultModel).trim() || defaultModel;
   const rawThinkingMode = first('thinking_mode') || query.thinking_mode ||
     headers['x-thinking-mode'] || null;
   out.useThinking = first('thinking') !== undefined ? asBool(first('thinking')) : false;
-  out.thinkingMode = normalizeThinkingMode(
-    rawThinkingMode !== null ? rawThinkingMode : (fast && !out.useThinking ? 'off' : null),
-    out.useThinking,
-  );
+  out.thinkingMode = resolveParseThinking(
+    rawThinkingMode, out.useThinking, first('thinking') !== undefined, fast);
   out.jsonMode = first('json_mode') !== undefined ? asBool(first('json_mode')) : false;
   const rawTemporary = first('temporary') !== undefined
     ? first('temporary')
@@ -195,12 +203,15 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     ? asBool(rawTemporary) : null;
   out.stream = asBool(first('stream') ?? query.stream ?? headers['x-stream']);
 
-  const rawItems = [];
-  for (const name of ['files', 'images', 'images_base64', 'files_base64']) {
-    for (const f of files.filter((x) => x.name === name)) rawItems.push(f);
+  // Original order: uploaded files in document order, then base64 text
+  // fields. Text `images`/`files` fields are ignored.
+  const rawItems = [...files];
+  for (const name of ['images_base64', 'files_base64']) {
     const v = fields[name];
     if (v !== undefined) rawItems.push(...(Array.isArray(v) ? v : [v]));
   }
+  out.payloadBytes = rawBody.length;
+  let imageBytes = 0;
   let imgIdx = 0;
   for (const item of rawItems) {
     if (item && typeof item === 'object' && Buffer.isBuffer(item.buffer)) {
@@ -211,25 +222,21 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
       if (raw.length > MAX_SINGLE_FILE_BYTES) {
         throw httpError(413, `Image #${imgIdx} exceeds 20 MB limit.`);
       }
-      const ctype = detectMime(raw, (item.mime || '').toLowerCase());
-      const declared = (item.mime || '').split(';')[0].trim().toLowerCase();
-      const knownBytes = (raw[0] === 0xff && raw[1] === 0xd8) ||
-        (raw[0] === 0x89 && raw[1] === 0x50) ||
-        (raw.length >= 12 && raw.toString('ascii', 0, 4) === 'RIFF');
-      if (!knownBytes && !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(declared)) {
+      const ctype = detectMime(raw);
+      if (!ctype) {
         throw httpError(400,
-          `Unsupported file type for file #${imgIdx}: ${ctype || 'unknown'}. Allowed: JPEG, PNG, WEBP.`);
+          `Unsupported file type for file #${imgIdx}: unknown. Allowed: JPEG, PNG, WEBP.`);
       }
-      out.payloadBytes += raw.length;
-      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+      imageBytes += raw.length;
+      if (imageBytes > MAX_TOTAL_BYTES) {
         throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
       }
       out.images.push({ mime: ctype, base64: raw.toString('base64'), bytes: raw.length });
     } else if (typeof item === 'string' && item.trim()) {
       imgIdx += 1;
       const img = await stageFlexibleImage(item.trim(), imgIdx);
-      out.payloadBytes += img.bytes;
-      if (out.payloadBytes > MAX_TOTAL_BYTES) {
+      imageBytes += img.bytes;
+      if (imageBytes > MAX_TOTAL_BYTES) {
         throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
       }
       out.images.push(img);
@@ -315,10 +322,15 @@ export async function withUpstreamRetry(fn, fallbackFn = null) {
   }
 }
 
-export async function binaryChat({ modelId, reasoningEffort, messages, timeoutMs }) {
+export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs }) {
   const attempt = async (id, effort) => {
     const body = { model: id, messages, stream: false };
     if (effort && effort !== 'none') body.reasoning_effort = effort;
+    if (jsonMode) {
+      body.response_format = jsonSchema
+        ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
+        : { type: 'json_object' };
+    }
     const res = await binaryRequest(body, { timeoutMs });
     return res.json();
   };
@@ -333,9 +345,14 @@ export async function binaryChat({ modelId, reasoningEffort, messages, timeoutMs
   return withUpstreamRetry(() => attempt(modelId, reasoningEffort), fallbackFn);
 }
 
-export async function binaryChatStream({ modelId, reasoningEffort, messages }) {
+export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema }) {
   const body = { model: modelId, messages, stream: true };
   if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
+  if (jsonMode) {
+    body.response_format = jsonSchema
+      ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
+      : { type: 'json_object' };
+  }
   return binaryRequest(body, { stream: true });
 }
 
@@ -380,11 +397,13 @@ export async function runStatelessGenerate({
     ? Boolean(temporary) : DEFAULT_TEMPORARY;
 
   let fallbackModel = null;
-  const call = async (text) => {
+  const call = async (text, extraMessages = []) => {
     const openAi = await binaryChat({
       modelId: binaryModelId,
       reasoningEffort,
-      messages: openAIMessages(text, images),
+      messages: [...openAIMessages(text, images), ...extraMessages],
+      jsonMode,
+      jsonSchema,
       timeoutMs,
     });
     if (openAi?.__fallbackModel) fallbackModel = openAi.__fallbackModel;
@@ -396,11 +415,12 @@ export async function runStatelessGenerate({
     const valid = extractValidJson(text);
     if (valid) {
       text = valid;
-    } else {
-      const repairPrompt = `${effectivePrompt}\n\n` +
-        'Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary).';
+    } else if (text.trim()) {
       try {
-        const repaired = await call(repairPrompt);
+        const repaired = await call(effectivePrompt, [
+          { role: 'assistant', content: text },
+          { role: 'user', content: 'Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary).' },
+        ]);
         const validRepaired = extractValidJson(repaired.text);
         if (validRepaired) {
           text = validRepaired;
@@ -425,7 +445,9 @@ export async function runStatelessGenerate({
 export async function handleGenerate(parsed, { fast = false, liveModels = [] } = {}) {
   const startedAt = Date.now();
   const promptTokens = estimateTokens(parsed.prompt);
-  checkReserveOrThrow(parsed.model, promptTokens);
+  const reserveTarget = selectTargetModel(
+    parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
+  checkReserveOrThrow(reserveTarget.activeModel, promptTokens);
   const gen = await runStatelessGenerate({
     prompt: parsed.prompt,
     images: parsed.images,
@@ -465,8 +487,8 @@ export async function handleGenerate(parsed, { fast = false, liveModels = [] } =
 // counted from the relayed text by the caller via recordStreamUsage.
 export async function handleGenerateStream(parsed, { fast = false, liveModels = [] } = {}) {
   const promptTokens = estimateTokens(parsed.prompt);
-  checkReserveOrThrow(parsed.model, promptTokens);
   const target = selectTargetModel(parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
+  checkReserveOrThrow(target.activeModel, promptTokens);
   const { id: binaryModelId, reasoningEffort } = binaryModelFor(
     target.model, target.mode, null, target.thinkingEnabled,
   );
@@ -483,6 +505,8 @@ export async function handleGenerateStream(parsed, { fast = false, liveModels = 
     modelId: binaryModelId,
     reasoningEffort,
     messages: openAIMessages(prompt, parsed.images),
+    jsonMode: parsed.jsonMode,
+    jsonSchema: parsed.jsonSchema,
   });
   return {
     response,
