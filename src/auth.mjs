@@ -84,7 +84,9 @@ function parseCookies(cookieHeader) {
 
 // Returns { authenticated: bool, admin: bool } for a request.
 // `url` may be passed explicitly or carried on req.url.
-export function authenticate(req, url = null) {
+// Admin guard (geminiwebapi require_admin_auth) does NOT accept the
+// password via x-goog-api-key or ?key=; the API guard does.
+export function authenticate(req, url = null, { admin = false } = {}) {
   const headers = req.headers || {};
   const u = url || req.url || null;
   const cookies = parseCookies(headers.cookie || headers.Cookie || '');
@@ -96,12 +98,15 @@ export function authenticate(req, url = null) {
     bearerCandidates.push(authHeader.slice(7).trim());
   }
   const passwordCandidates = [...bearerCandidates];
-  for (const h of ['x-api-key', 'x-goog-api-key']) {
-    if (headers[h]) passwordCandidates.push(String(headers[h]).trim());
-  }
-  if (u) {
-    const key = u.searchParams.get('key');
-    if (key) passwordCandidates.push(key);
+  if (headers['x-api-key']) passwordCandidates.push(String(headers['x-api-key']).trim());
+  if (!admin) {
+    if (headers['x-goog-api-key']) {
+      passwordCandidates.push(String(headers['x-goog-api-key']).trim());
+    }
+    if (u) {
+      const key = u.searchParams.get('key');
+      if (key) passwordCandidates.push(key);
+    }
   }
   const tokenCandidates = [...bearerCandidates, session];
   const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';

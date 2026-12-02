@@ -148,6 +148,10 @@ function isAuthenticated(req, url) {
   return authenticate(req, url).authenticated;
 }
 
+function isAdminAuthenticated(req, url) {
+  return authenticate(req, url, { admin: true }).authenticated;
+}
+
 function adminUnauthorized(res, cors) {
   sendJson(res, 401, { detail: ADMIN_401 }, cors);
 }
@@ -265,7 +269,7 @@ async function route(req, res) {
   if (method === 'GET' && pathname === '/api/auth/status') {
     sendJson(res, 200, {
       authRequired,
-      authenticated: isAuthenticated(req, url),
+      authenticated: isAdminAuthenticated(req, url),
     }, cors);
     return;
   }
@@ -307,12 +311,12 @@ async function route(req, res) {
     return;
   }
   if (method === 'GET' && pathname === '/api/admin/usage') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     sendJson(res, 200, usage.snapshot(), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/usage/config') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     let body;
     try {
       body = await readJson();
@@ -332,7 +336,7 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/usage/reset') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     try {
       sendJson(res, 200, await usage.reset(), cors);
     } catch (err) {
@@ -376,13 +380,13 @@ async function route(req, res) {
 
   // -- Cookie admin ---------------------------------------------------------
   if (method === 'GET' && pathname === '/api/admin/cookies') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     await kickStorageInit();
     sendJson(res, 200, cookieStatus(), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     let body;
     try {
       body = await readJson();
@@ -412,7 +416,7 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies/refresh') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     try {
       await requireBackend();
       const result = await refreshCookie();
@@ -424,7 +428,7 @@ async function route(req, res) {
     return;
   }
   if (method === 'DELETE' && pathname === '/api/admin/cookies') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     try {
       const result = await clearCookie();
       liveCache = { ids: null, at: 0 };
@@ -437,7 +441,7 @@ async function route(req, res) {
 
   // -- Python bundle equivalent: the Node server source, same shape --------
   if (method === 'GET' && pathname === '/api/python-bundle') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const exportFiles = [
       'server.mjs',
       'src/auth.mjs',
@@ -469,13 +473,13 @@ async function route(req, res) {
 
   // -- e-Passport NID admin --------------------------------------------------
   if (method === 'GET' && pathname === '/api/admin/epassport') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await epassportAdminStatus();
     sendJson(res, status, payload, cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/epassport') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     let body;
     try {
       body = await readJson();
@@ -489,14 +493,14 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/epassport/reset') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await epassportAdminReset();
     sendJson(res, status, payload, cors);
     return;
   }
   // Extra route (not in geminiwebapi): backend diagnostics for the admin UI.
   if (method === 'GET' && pathname === '/api/backend/status') {
-    if (!isAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const backend = await backendStatus();
     sendJson(res, 200, { ...backend, version: backend.version || BACKEND_VERSION, ready: backendReady }, cors);
     return;

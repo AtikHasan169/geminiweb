@@ -148,6 +148,13 @@ test('login issues geminiwebapi-format token; X-Admin-Token accepted', async () 
   assert.equal(viaKey.status, 200);
   const viaApiKey = await fetch(`${BASE}/v1/models`, { headers: { 'x-api-key': PASSWORD } });
   assert.equal(viaApiKey.status, 200);
+  // ?key= / x-goog-api-key satisfy the API guard, not the admin guard.
+  const adminViaKey = await fetch(`${BASE}/api/admin/usage?key=${PASSWORD}`);
+  assert.equal(adminViaKey.status, 401);
+  const adminViaGoog = await fetch(`${BASE}/api/admin/usage`, {
+    headers: { 'x-goog-api-key': PASSWORD },
+  });
+  assert.equal(adminViaGoog.status, 401);
 });
 
 test('models: live list + auto, accountSlot string, thinking catalog', async () => {
