@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { SyntaxCodeBlock } from './SyntaxCodeBlock.tsx';
+import { IdentityCheckCard } from './IdentityCheckCard.tsx';
 import type {
   AuthStatus,
   HeaderRow,
@@ -1618,6 +1619,8 @@ export function PlaygroundView({
           </div>
         </div>
       </section>
+
+      <IdentityCheckCard />
 
       {/* Unified Split Postman Request / Response Workbench */}
       <div className="grid grid-cols-1 items-stretch divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-[minmax(420px,48%)_1fr] lg:divide-x lg:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0D1320]">

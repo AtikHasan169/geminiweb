@@ -154,3 +154,32 @@ test('playground output shows clean answer, raw collapsed', () => {
   assert.match(pg, /Raw response/);
   assert.match(pg, /Copy raw/);
 });
+
+test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () => {
+  const pg = read('ui', 'src', 'components', 'PlaygroundView.tsx');
+  assert.match(pg, /IdentityCheckCard/);
+  const card = read('ui', 'src', 'components', 'IdentityCheckCard.tsx');
+  assert.match(card, /Identity Check/);
+  assert.match(card, /NID \(e-Passport\)/);
+  assert.match(card, /NID \(captcha\)/);
+  assert.match(card, /BRN \(captcha\)/);
+  // e-Passport NID: no captcha, {nid, dob} to the epassport route.
+  assert.match(card, /\/api\/nid\/epassport/);
+  assert.match(card, /fatherFullName/);
+  assert.match(card, /motherFullName/);
+  assert.match(card, /not_configured/);
+  // Captcha flows: start shows image immediately, guess auto-fills only
+  // when still empty, validate sends session + number + dob parts + captcha.
+  assert.match(card, /\/api\/\$\{kind\}\/start/);
+  assert.match(card, /\/api\/\$\{kind\}\/guess/);
+  assert.match(card, /\/api\/\$\{kind\}\/validate/);
+  assert.match(card, /captcha_image/);
+  assert.match(card, /captcha_guess/);
+  assert.match(card, /captchaRef\.current === ''/);
+  assert.match(card, /session_id: sessionId/);
+  // Clean result rows, raw collapsed underneath.
+  assert.match(card, /name_bangla/);
+  assert.match(card, /name_english/);
+  assert.match(card, /<details/);
+  assert.match(card, /Raw response/);
+});
