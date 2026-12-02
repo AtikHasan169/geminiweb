@@ -38,8 +38,9 @@ export const SESSION_SECRET =
 export const IDENTITY_SESSION_SECRET =
   cleanEnv(process.env.IDENTITY_SESSION_SECRET) || APP_PASSWORD;
 
-// Session cookie issued at login; 12 h TTL.
-export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+// Session cookie issued at login; 30-day sliding TTL (refreshed on auth/status).
+// Was 12 h (geminiwebapi parity) — caused daily auto-logout for the owner.
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Upload limits (non-Vercel values from geminiwebapi: 20 MB total / 20 MB file)

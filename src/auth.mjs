@@ -3,7 +3,7 @@
 // GATEWAY_PASSWORD, VITE_APP_PASSWORD. When none is set, no auth is required
 // (mirrors geminiwebapi).
 // Session token format matches geminiwebapi exactly:
-// `<issued_at_seconds>.<nonce_hex>.<hmac_sha256_hex>`, 12 h TTL.
+// `<issued_at_seconds>.<nonce_hex>.<hmac_sha256_hex>`, 30-day sliding TTL.
 // Accepted as: Authorization: Bearer <password|token>, X-Admin-Token
 // <token>, x-api-key / x-goog-api-key <password>, ?key=<password>, or the
 // gateway_session cookie. (Pre-parity geminiweb tokens are still verified
@@ -140,13 +140,13 @@ export function sessionCookieHeader(token, req = null) {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
   const base = `gateway_session=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly`;
   return isHttps(req)
-    ? `${base}; SameSite=None; Secure; Partitioned`
+    ? `${base}; SameSite=Lax; Secure`
     : `${base}; SameSite=Lax`;
 }
 
 export function clearSessionCookieHeader(req = null) {
   const base = 'gateway_session=; Path=/; Max-Age=0; HttpOnly';
   return isHttps(req)
-    ? `${base}; SameSite=None; Secure; Partitioned`
+    ? `${base}; SameSite=Lax; Secure`
     : `${base}; SameSite=Lax`;
 }

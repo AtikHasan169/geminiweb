@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 
 process.env.APP_PASSWORD = 'test-password-123';
 
-const { authRequired, authenticate, issueSessionToken, verifySessionToken } =
+const { authRequired, authenticate, issueSessionToken, verifySessionToken, sessionCookieHeader } =
   await import('../src/auth.mjs');
 
 function req({ auth, apiKey, cookie, query } = {}) {
@@ -46,9 +46,9 @@ test('tampered and malformed tokens are rejected', () => {
 });
 
 test('expired token is rejected', async () => {
-  // Craft a token issued 13 h ago (TTL is 12 h) with the same scheme.
+  // Craft a legacy token issued 31 days ago (TTL is now 30 days).
   const { default: crypto } = await import('node:crypto');
-  const issuedAt = Date.now() - 13 * 60 * 60 * 1000;
+  const issuedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
   const nonce = 'testnonce';
   const body = `${issuedAt}.${nonce}`;
   // auth.mjs derives its key as HMAC('geminiweb-session', APP_PASSWORD) hex;
@@ -57,4 +57,12 @@ test('expired token is rejected', async () => {
   const sig2 = crypto.createHmac('sha256', key).update(body).digest();
   const token = `${body}.${sig2.toString('base64url')}`;
   assert.equal(verifySessionToken(token), false);
+});
+
+test('session cookie is persistent first-party (Lax, 30-day Max-Age, no Partitioned)', () => {
+  const httpsReq = { headers: { 'x-forwarded-proto': 'https' } };
+  const header = sessionCookieHeader(issueSessionToken(), httpsReq);
+  assert.match(header, /Max-Age=2592000/);
+  assert.match(header, /SameSite=Lax; Secure/);
+  assert.doesNotMatch(header, /Partitioned|SameSite=None/);
 });

@@ -37,7 +37,13 @@ const ADMIN_TOKEN_STORAGE_KEY = 'gemini_gateway_admin_token';
 
 function readStoredAdminToken(): string | null {
   try {
-    return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+    // localStorage (not sessionStorage): sessionStorage dies with the tab,
+    // which logged the owner out on every browser reopen.
+    const stored = window.localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+    if (stored) return stored;
+    const legacy = window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+    if (legacy) window.localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, legacy);
+    return legacy;
   } catch {
     return null;
   }
@@ -46,8 +52,9 @@ function readStoredAdminToken(): string | null {
 function writeStoredAdminToken(token: string | null): void {
   try {
     if (token) {
-      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
+      window.localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
     } else {
+      window.localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
       window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     }
   } catch {
@@ -331,6 +338,8 @@ export default function App() {
       })
       .then((status) => {
         if (typeof status?.authRequired === 'boolean') {
+          const refreshed = (status as AuthStatus & { adminToken?: string }).adminToken;
+          if (refreshed) updateAdminToken(refreshed);
           setAuthState(status);
           setAuthCheckError(null);
           setAuthLoaded(true);

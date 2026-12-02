@@ -272,10 +272,17 @@ async function route(req, res) {
 
   // -- Auth status / login / logout ----------------------------------------
   if (method === 'GET' && pathname === '/api/auth/status') {
-    sendJson(res, 200, {
-      authRequired,
-      authenticated: isAdminAuthenticated(req, url),
-    }, cors);
+    const authenticated = isAdminAuthenticated(req, url);
+    if (authenticated && authRequired) {
+      // Sliding session: reissue so active use never hits expiry.
+      const token = issueSessionToken();
+      sendJson(res, 200, { authRequired, authenticated, adminToken: token }, {
+        ...cors,
+        'Set-Cookie': sessionCookieHeader(token, req),
+      });
+      return;
+    }
+    sendJson(res, 200, { authRequired, authenticated }, cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/login') {
