@@ -11,6 +11,9 @@ import {
   epassportAdminSave,
   epassportAdminStatus,
   epassportNidCheck,
+  epassportTokenWorkerTick,
+  startEpassportTokenWorker,
+  stopEpassportTokenWorker,
   mongoUriFromEnv,
   normalizePhone,
   resolveMongoDbName,
@@ -238,15 +241,18 @@ test('refresh + rotation persisted to the store before the access token is used'
   assert.equal(h.portalCalls()[0].headers.Authorization, 'Bearer access-new');
 });
 
-test('stored refresh failure retries once with the env seed', async () => {
+test('stored refresh failure never reuses the consumed seed; refresh-dead error', async () => {
   const h = makeHarness({ doc: expiredAccessDoc('refresh-bad') });
   const { status, payload } = await epassportNidCheck(
     { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
   );
-  assert.equal(status, 200);
-  assert.equal(payload.ok, true);
-  assert.equal(h.tokenCalls().length, 2);
-  assert.equal(h.doc.state.refresh_token, 'refresh-rotated');
+  // The env seed was consumed when the stored session was created;
+  // exchanging it again could revoke the grant, so it is never retried.
+  assert.equal(status, 502);
+  assert.equal(payload.code, 'upstream_error');
+  assert.match(payload.error, /refresh token is no longer valid/);
+  assert.match(payload.error, /Admin -> e-Passport NID/);
+  assert.equal(h.tokenCalls().length, 1);
 });
 
 test('first check: list + create ONE check draft + save + check, existing drafts untouched', async () => {
@@ -770,7 +776,7 @@ test('admin reset clears panel config and stored session', async () => {
 
 test('env fallback applies per-field when panel values are empty', async () => {
   const h = makeHarness();
-  const store = makeStore({ active_session: expiredAccessDoc('refresh-bad') });
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-stored') });
   const env = { ...BASE_ENV, EPASSPORT_CHECK_KEY: 'env-check-key' };
   const options = { fetchImpl: h.options.fetchImpl, env, store };
 
@@ -794,12 +800,12 @@ test('env fallback applies per-field when panel values are empty', async () => {
   assert.equal(saved.payload.check_key_source, 'env');
   assert.ok(store.docs.has('active_session'));
 
-  // Stored refresh fails, env seed is retried, panel phone is used.
+  // Stored refresh token is exchanged (seed not reused), panel phone used.
   const check = await epassportNidCheck(
     { nid: FAKE_NID, dob: FAKE_DOB }, { ...options, checkKey: 'env-check-key' },
   );
   assert.equal(check.status, 200);
-  assert.equal(h.tokenCalls().length, 2);
+  assert.equal(h.tokenCalls().length, 1);
   assert.equal(
     h.portalCalls().find((c) => c.method === 'PUT').body.phoneNumber,
     '8801722222222',
@@ -1319,5 +1325,256 @@ test('cache: config reload failure after the TTL keeps serving the cached config
     assert.equal(h.tokenCalls().length, 0);
   } finally {
     t.mock.timers.reset();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Token lifecycle: seed -> rotation -> worker refresh -> restart, portal
+// 401 mid-check, and the background token worker.
+// ---------------------------------------------------------------------------
+function makeChainHarness() {
+  const presented = [];
+  const grants = new Map([
+    ['seed-token', { access: 'access-1', refresh: 'refresh-1' }],
+    ['refresh-1', { access: 'access-2', refresh: 'refresh-2' }],
+    ['refresh-2', { access: 'access-3', refresh: 'refresh-3' }],
+  ]);
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const method = init.method || 'GET';
+    if (u.pathname === '/auth/v1/oauth/token') {
+      const token = new URLSearchParams(init.body).get('refresh_token');
+      presented.push(token);
+      const grant = grants.get(token);
+      if (!grant) return jsonResponse(401, { error: 'invalid_grant' });
+      grants.delete(token); // rotation: presented token is now dead
+      return jsonResponse(200, {
+        access_token: grant.access, refresh_token: grant.refresh, expires_in: 899,
+      });
+    }
+    if (method === 'GET' && u.pathname.startsWith('/api/v1/common-data/')) {
+      return jsonResponse(200, { content: COMMON_DATA[u.pathname.replace('/api/v1', '')] || [] });
+    }
+    if (method === 'GET' && u.pathname === '/api/v1/registrations') {
+      return jsonResponse(200, { content: [], count: 0 });
+    }
+    if (method === 'POST' && u.pathname === '/api/v1/registrations') {
+      return jsonResponse(201, { content: { id: 99 } });
+    }
+    if (method === 'PUT' && /personal-information$/.test(u.pathname)) {
+      return jsonResponse(200, { content: { id: 99 } });
+    }
+    if (method === 'GET' && /\/nid$/.test(u.pathname)) {
+      return jsonResponse(200, {
+        content: {
+          checkStatus: 'PASSED', fullName: 'Fake Person',
+          fatherFullName: 'Fake Father', motherFullName: 'Fake Mother',
+        },
+      });
+    }
+    return jsonResponse(404, { error: 'unexpected' });
+  };
+  return { fetchImpl, presented };
+}
+
+test('lifecycle: admin seed -> check -> worker refresh before expiry -> restart -> rotated only', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  try {
+    const chain = makeChainHarness();
+    const store = makeStore();
+    const options = { fetchImpl: chain.fetchImpl, env: { ...MONGO_ENV }, store };
+
+    const saved = await epassportAdminSave(
+      { refresh_token: 'seed-token', phone: '01711111111' }, options,
+    );
+    assert.equal(saved.status, 200);
+
+    const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options);
+    assert.equal(first.status, 200);
+    assert.equal(first.payload.ok, true);
+    assert.deepEqual(chain.presented, ['seed-token']);
+    assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-1');
+    assert.equal(store.docs.get('active_session').state.access_token, 'access-1');
+    assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
+
+    // Worker tick while the access token is fresh: no exchange.
+    const early = await epassportTokenWorkerTick(options);
+    assert.equal(early.refreshed, false);
+    assert.deepEqual(chain.presented, ['seed-token']);
+
+    // 800s later the access token is inside the 2-minute lead window:
+    // the worker refreshes and persists the rotation.
+    t.mock.timers.tick(800_000);
+    const tick = await epassportTokenWorkerTick(options);
+    assert.equal(tick.refreshed, true);
+    assert.deepEqual(chain.presented, ['seed-token', 'refresh-1']);
+    assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-2');
+    assert.equal(store.docs.get('active_session').state.access_token, 'access-2');
+    assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
+
+    const status = await epassportAdminStatus(options);
+    assert.equal(typeof status.payload.last_token_refresh_ok_at, 'number');
+    assert.ok(status.payload.next_token_refresh_at > Date.now() / 1000);
+
+    // Restart: a brand-new store identity over the same Mongo documents
+    // cold-loads the rotated state; the still-valid access token is
+    // reused with no exchange and the dead seed is never presented.
+    const restartedStore = {
+      loadDoc: async (id) => store.docs.get(id) ?? null,
+      saveDoc: async (id, doc) => { store.docs.set(id, doc); },
+      deleteDoc: async (id) => { store.docs.delete(id); },
+    };
+    const restarted = { fetchImpl: chain.fetchImpl, env: { ...MONGO_ENV }, store: restartedStore };
+    const second = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, restarted);
+    assert.equal(second.status, 200);
+    assert.equal(second.payload.ok, true);
+    assert.deepEqual(chain.presented, ['seed-token', 'refresh-1']);
+
+    // After that access token expires, the check exchanges refresh-2.
+    t.mock.timers.tick(850_000);
+    const third = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, restarted);
+    assert.equal(third.status, 200);
+    assert.deepEqual(chain.presented, ['seed-token', 'refresh-1', 'refresh-2']);
+    assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-3');
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('portal 401 mid-check forces one refresh and retries once, draft kept', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: validAccessDoc('99') });
+  let putCount = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url));
+    if ((init.method || 'GET') === 'PUT' && /personal-information$/.test(u.pathname)) {
+      putCount += 1;
+      if (init.headers.Authorization === 'Bearer access-stored') {
+        return jsonResponse(401, { error: 'unauthorized' });
+      }
+    }
+    return h.options.fetchImpl(url, init);
+  };
+  const options = { fetchImpl, env: { ...BASE_ENV }, store };
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  assert.equal(putCount, 2);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.equal(h.portalCalls().filter((c) => c.method === 'DELETE').length, 0);
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
+  assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
+});
+
+test('portal 401 again after refresh is a clear re-seed error, draft kept', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: validAccessDoc('99') });
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url));
+    if (u.pathname.startsWith('/api/v1/')) return jsonResponse(401, { error: 'unauthorized' });
+    return h.options.fetchImpl(url, init);
+  };
+  const options = { fetchImpl, env: { ...BASE_ENV }, store };
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, options,
+  );
+  assert.equal(status, 502);
+  assert.match(payload.error, /rejected again after a token refresh/);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
+});
+
+test('worker: due refresh persists rotation; status shows last/next refresh', async () => {
+  const h = makeHarness();
+  const store = makeStore({
+    active_session: {
+      _id: 'active_session',
+      state: {
+        refresh_token: 'refresh-stored',
+        access_token: 'access-stored',
+        access_expires_at: Date.now() / 1000 + 60,
+        check_draft_id: '99',
+      },
+      updated_at: Date.now() / 1000,
+    },
+  });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+  const tick = await epassportTokenWorkerTick(options);
+  assert.equal(tick.refreshed, true);
+  assert.equal(h.tokenCalls().length, 1);
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
+  assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
+  const status = await epassportAdminStatus(options);
+  assert.equal(typeof status.payload.last_token_refresh_ok_at, 'number');
+  assert.equal(status.payload.last_token_refresh_error, null);
+  assert.ok(status.payload.next_token_refresh_at > Date.now() / 1000 + 600);
+});
+
+test('worker: seed-only config exchanges the seed and stores the rotation', async () => {
+  const chain = makeChainHarness();
+  const store = makeStore({
+    config: encodeConfigDoc(
+      { refresh_token: 'seed-token', phone: '8801711111111', check_key: '' }, '',
+    ),
+  });
+  const options = { fetchImpl: chain.fetchImpl, env: { ...MONGO_ENV }, store };
+  const tick = await epassportTokenWorkerTick(options);
+  assert.equal(tick.refreshed, true);
+  assert.deepEqual(chain.presented, ['seed-token']);
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-1');
+});
+
+test('worker: dead refresh token backs off and status reports the error', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-bad') });
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const first = await epassportTokenWorkerTick(options);
+    assert.equal(first.refreshed, false);
+    assert.match(first.error, /refresh token is no longer valid/);
+    const second = await epassportTokenWorkerTick(options);
+    assert.equal(second.backoff, true);
+    assert.equal(h.tokenCalls().length, 1);
+  } finally {
+    console.error = originalError;
+  }
+  const status = await epassportAdminStatus(options);
+  assert.match(status.payload.last_token_refresh_error, /no longer valid/);
+  assert.ok(status.payload.next_token_refresh_at > Date.now() / 1000 + 600);
+});
+
+test('worker: concurrent tick and check share the queue, one exchange only', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc() });
+  let exchanges = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).includes('/auth/v1/oauth/token')) {
+      exchanges += 1;
+      await new Promise((resolve) => { setTimeout(resolve, 30); });
+    }
+    return h.options.fetchImpl(url, init);
+  };
+  const options = { fetchImpl, env: { ...BASE_ENV }, store };
+  const [tick, check] = await Promise.all([
+    epassportTokenWorkerTick(options),
+    epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, options),
+  ]);
+  assert.equal(exchanges, 1);
+  assert.equal(tick.refreshed, true);
+  assert.equal(check.status, 200);
+  assert.equal(check.payload.ok, true);
+});
+
+test('worker: start returns an unref timer and stop clears it', async () => {
+  const timer = startEpassportTokenWorker({ env: {}, intervalMs: 60_000 });
+  try {
+    assert.equal(typeof timer.hasRef, 'function');
+    assert.equal(timer.hasRef(), false);
+  } finally {
+    stopEpassportTokenWorker();
   }
 });

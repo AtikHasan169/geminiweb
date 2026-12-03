@@ -26,8 +26,18 @@
 // in the other project appear within a minute), and MongoDB is written
 // back only when tokens rotate or the panel config changes here. When the
 // cached access token has expired, the token state is re-read once before
-// any refresh exchange (the other project may have rotated it), and once
-// more if an exchange fails, before the seed-token retry.
+// any refresh exchange (another writer may have rotated it), and once
+// more if an exchange fails. The configured seed refresh token is used
+// only when no stored session refresh token exists: once a rotation has
+// been stored, the seed is consumed and is never exchanged again (reuse
+// of a rotated-out token can revoke the whole grant); re-seeding is an
+// Admin save, which deletes the stored session. A portal 401 mid-check
+// (access token rejected before its recorded expiry) forces one refresh
+// exchange and one check retry. A background worker tick (started by the
+// server, every minute, unref'd) refreshes the access token before it
+// expires so checks normally never wait on an exchange; it runs on the
+// same FIFO queue as checks and admin operations, so it can never race
+// a check into a double rotation.
 // Nothing here logs NIDs, DOBs, tokens or the phone number.
 import crypto from 'node:crypto';
 import {
@@ -60,6 +70,12 @@ const CONFIG_ID = 'config';
 // How long the panel config may be served from memory before the next
 // check reloads it from MongoDB once.
 const CONFIG_CACHE_TTL_MS = 60_000;
+// Background token worker: tick every minute, refresh when the access
+// token has at most two minutes left, back off after a failed refresh
+// instead of hammering a dead token every minute.
+const TOKEN_WORKER_INTERVAL_MS = 60_000;
+const TOKEN_REFRESH_LEAD_MS = 120_000;
+const TOKEN_WORKER_FAILURE_BACKOFF_MS = 15 * 60_000;
 
 function codedError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -151,7 +167,9 @@ export function normalizePhone(phone) {
 // ---------------------------------------------------------------------------
 function normalizeState(state) {
   const source = state && typeof state === 'object' ? state : {};
-  const expires = Number(source.access_expires_at);
+  let expires = Number(source.access_expires_at);
+  // Tolerate a millisecond epoch written by another implementation.
+  if (Number.isFinite(expires) && expires > 4_102_444_800) expires /= 1000;
   const draftId = source.check_draft_id;
   return {
     refresh_token: typeof source.refresh_token === 'string' ? source.refresh_token.trim() : '',
@@ -206,7 +224,7 @@ export function decodeStateDoc(doc, secret) {
     try {
       return decryptStateBlob(doc.blob, secret);
     } catch {
-      throw codedError(500, 'not_configured', 'e-Passport check not configured (stored session cannot be decrypted; check EPASSPORT_STATE_SECRET).');
+      throw codedError(500, 'not_configured', 'e-Passport check not configured (stored session cannot be decrypted; check EPASSPORT_STATE_SECRET, or save a fresh refresh token in Admin to replace the session).');
     }
   }
   if (doc.state && typeof doc.state === 'object') return normalizeState(doc.state);
@@ -235,7 +253,7 @@ export function decodeConfigDoc(doc, secret) {
     try {
       return decryptConfigBlob(doc.blob, secret);
     } catch {
-      throw codedError(500, 'not_configured', 'e-Passport check not configured (stored configuration cannot be decrypted; check EPASSPORT_STATE_SECRET).');
+      throw codedError(500, 'not_configured', 'e-Passport check not configured (stored configuration cannot be decrypted; check EPASSPORT_STATE_SECRET, or Reset in Admin and save the configuration again).');
     }
   }
   if (doc.config && typeof doc.config === 'object') return normalizeConfig(doc.config);
@@ -433,6 +451,19 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
   }
   const accessToken = typeof body.access_token === 'string' ? body.access_token.trim() : '';
   if (status < 200 || status >= 300 || !accessToken) {
+    // 400/401 from the token endpoint means the refresh token itself is
+    // dead (rotated elsewhere, revoked, or never valid) — distinct from
+    // a portal/network failure, and only a fresh seed can fix it.
+    if (status === 400 || status === 401) {
+      throw codedError(
+        502,
+        'upstream_error',
+        'e-Passport refresh token is no longer valid (it may have rotated elsewhere). '
+        + 'Log in to the e-Passport portal, copy the fresh auth.refreshToken, and save it '
+        + 'in Admin -> e-Passport NID; after saving, do not use that token in the browser '
+        + 'or any script, the server owns its rotation.',
+      );
+    }
     throw codedError(
       502,
       'upstream_error',
@@ -470,6 +501,22 @@ async function callPortal(fetchImpl, method, url, token, payload = undefined) {
   }
 }
 
+// A portal 401 means the access token was rejected before its recorded
+// expiry (revoked / session rotated elsewhere). It is neither a draft
+// problem nor a generic upstream failure: the caller forces one refresh
+// exchange and retries the check once. In particular a 401 must never
+// fall through to the draft-unusable path and delete the check draft.
+function portalAuthError() {
+  return Object.assign(
+    codedError(502, 'upstream_error', 'e-Passport access token was rejected by the portal (HTTP 401).'),
+    { portalAuth: true },
+  );
+}
+
+function throwIfPortalAuth(status) {
+  if (status === 401) throw portalAuthError();
+}
+
 // Match a common-data entry by text against data/value/name/country/
 // countryName/countryAbbr: exact match first, then substring (reference
 // behaviour). A failed lookup is non-fatal and returns null. Successful
@@ -488,6 +535,7 @@ async function commonId(fetchImpl, token, path, text) {
   const cacheKey = `${path}\n${String(text).trim().toLowerCase()}`;
   if (byKey.has(cacheKey)) return byKey.get(cacheKey);
   const { status, body } = await callPortal(fetchImpl, 'GET', `${API}${path}`, token);
+  throwIfPortalAuth(status);
   if (status < 200 || status >= 300 || !Array.isArray(body.content)) return null;
   const needle = String(text).trim().toLowerCase();
   const items = [];
@@ -630,6 +678,7 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
     token,
     payload,
   );
+  throwIfPortalAuth(saved.status);
   if (saved.status < 200 || saved.status >= 300) {
     if (isDraftUnusable(saved.status, saved.body)) {
       throw draftUnusableError('personal-information save', saved.status);
@@ -643,6 +692,7 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
     `${API}/registrations/${encodeURIComponent(String(draftId))}/nid?NID=${encodeURIComponent(nid)}`,
     token,
   );
+  throwIfPortalAuth(checked.status);
   const content = checked.body.content;
   if (!content || typeof content !== 'object' || Array.isArray(content)
     || content.checkStatus === null || content.checkStatus === undefined
@@ -671,6 +721,7 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
 // slot is the account owner's call in the portal, not ours.
 async function createCheckDraft(fetchImpl, token, persistDraftId) {
   const list = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
+  throwIfPortalAuth(list.status);
   if (list.status < 200 || list.status >= 300) throw upstreamFailure('draft list', list.status);
   const drafts = extractDrafts(list.body.content);
   if (drafts === null) {
@@ -683,6 +734,7 @@ async function createCheckDraft(fetchImpl, token, persistDraftId) {
   const draftId = created.body.content && typeof created.body.content === 'object'
     ? created.body.content.id
     : undefined;
+  throwIfPortalAuth(created.status);
   if (created.status < 200 || created.status >= 300 || draftId === null || draftId === undefined) {
     const limitLike = DRAFT_LIMIT_PATTERN.test(upstreamErrorText(created.body))
       || drafts.length >= 5;
@@ -729,6 +781,7 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) 
     const deleted = await callPortal(
       fetchImpl, 'DELETE', `${API}/registrations/${encodeURIComponent(storedId)}`, token,
     );
+    throwIfPortalAuth(deleted.status);
     if ((deleted.status < 200 || deleted.status >= 300) && deleted.status !== 404) {
       throw upstreamFailure('draft delete', deleted.status);
     }
@@ -836,7 +889,16 @@ function sameCacheIdentity(a, b) {
 function getEpassportCache(env, options) {
   const identity = cacheIdentity(env, options);
   if (!epassportCache || !sameCacheIdentity(epassportCache.identity, identity)) {
-    epassportCache = { identity, config: null, state: null };
+    epassportCache = {
+      identity,
+      config: null,
+      state: null,
+      // Background-worker bookkeeping for Admin status; reset whenever
+      // the cache identity changes (process restart / different store).
+      tokenWorker: {
+        lastOkAt: null, lastErrorAt: null, lastError: null, nextAttemptAtMs: 0,
+      },
+    };
   }
   return epassportCache;
 }
@@ -913,13 +975,14 @@ function hasUsableAccessToken(state) {
 }
 
 // Refresh exchange when no usable access token is cached. Exchanges the
-// freshest stored refresh token (or the configured seed when nothing is
-// stored), persists the rotated state to MongoDB before the access token
-// is used, and updates the cache. If an exchange fails, the token state
-// is re-read from MongoDB once and retried with whatever is there now
-// (the other project may have rotated between our read and the exchange:
-// a fresh access token is used as-is, a different refresh token is
-// exchanged), then the existing seed-retry path runs. A token that
+// freshest stored refresh token (or the configured seed only when no
+// stored refresh token exists — once a rotation is stored the seed is
+// consumed and must never be exchanged again), persists the rotated
+// state to MongoDB before the access token is used, and updates the
+// cache. If an exchange fails, the token state is re-read from MongoDB
+// once and retried with whatever is there now (another writer may have
+// rotated between our read and the exchange: a fresh access token is
+// used as-is, a different refresh token is exchanged). A token that
 // already failed is never exchanged twice.
 async function exchangeForAccessToken({
   fetchImpl, store, stateSecret, cache, storedRefreshToken, seedRefreshToken,
@@ -945,6 +1008,10 @@ async function exchangeForAccessToken({
       exchanged = await exchangeRefreshToken(fetchImpl, refreshToken);
     } catch (err) {
       lastError = err;
+      if (cache.tokenWorker) {
+        cache.tokenWorker.lastErrorAt = Date.now() / 1000;
+        cache.tokenWorker.lastError = err.message;
+      }
       return '';
     }
     const nextState = {
@@ -957,6 +1024,12 @@ async function exchangeForAccessToken({
     const doc = encodeStateDoc(nextState, stateSecret);
     await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
     cache.state = stateEntry(nextState, true, docUpdatedAt(doc));
+    if (cache.tokenWorker) {
+      cache.tokenWorker.lastOkAt = Date.now() / 1000;
+      cache.tokenWorker.lastErrorAt = null;
+      cache.tokenWorker.lastError = null;
+      cache.tokenWorker.nextAttemptAtMs = 0;
+    }
     return exchanged.accessToken;
   }
 
@@ -970,9 +1043,6 @@ async function exchangeForAccessToken({
       && !tried.has(cache.state.value.refresh_token)) {
       accessToken = await attempt(cache.state.value.refresh_token);
     }
-  }
-  if (!accessToken && seedRefreshToken && !tried.has(seedRefreshToken)) {
-    accessToken = await attempt(seedRefreshToken);
   }
   if (!accessToken) throw lastError || upstreamFailure('token refresh', 0);
   return accessToken;
@@ -1091,9 +1161,52 @@ export async function epassportNidCheck(body, options = {}) {
           draftStore.id = id;
         },
       };
-      return await runPortalCheck(
-        fetchImpl, accessToken, input.nid, input.dob, phone, draftStore,
-      );
+      try {
+        return await runPortalCheck(
+          fetchImpl, accessToken, input.nid, input.dob, phone, draftStore,
+        );
+      } catch (err) {
+        if (!err || !err.portalAuth) throw err;
+        // Access token rejected before its recorded expiry: re-read the
+        // stored state once (another writer may already have rotated),
+        // otherwise force one refresh exchange — rotation persisted
+        // before use — and retry the check exactly once.
+        cache.state = await fetchStateEntry(store, stateSecret);
+        if (cache.state.error) throw cache.state.error;
+        let retryToken = '';
+        if (hasUsableAccessToken(cache.state.value)
+          && cache.state.value.access_token !== accessToken) {
+          retryToken = cache.state.value.access_token;
+        } else {
+          retryToken = await exchangeForAccessToken({
+            fetchImpl,
+            store,
+            stateSecret,
+            cache,
+            storedRefreshToken: cache.state.value.refresh_token,
+            seedRefreshToken,
+          });
+        }
+        // The first attempt may have created/deleted the check draft;
+        // the persisted id in the freshest state is the truth.
+        draftStore.id = cache.state.value.check_draft_id || draftStore.id;
+        try {
+          return await runPortalCheck(
+            fetchImpl, retryToken, input.nid, input.dob, phone, draftStore,
+          );
+        } catch (retryErr) {
+          if (retryErr && retryErr.portalAuth) {
+            throw codedError(
+              502,
+              'upstream_error',
+              'e-Passport access token was rejected again after a token refresh. '
+              + 'Log in to the e-Passport portal, copy the fresh auth.refreshToken, '
+              + 'and save it in Admin -> e-Passport NID.',
+            );
+          }
+          throw retryErr;
+        }
+      }
     } catch (err) {
       if (err && Number.isInteger(err.status) && err.code) {
         return errorPayload(err.status, err.code, err.message);
@@ -1101,6 +1214,113 @@ export async function epassportNidCheck(body, options = {}) {
       return errorPayload(502, 'upstream_error', 'e-Passport check failed.');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Background token worker (in-process; no separate Railway cron service).
+// Ticks every minute and refreshes the access token when it has at most
+// TOKEN_REFRESH_LEAD_MS left (or is missing while a refresh token is
+// configured), so the portal session stays alive between checks. Each
+// tick runs on the same FIFO queue as checks and admin operations —
+// single-flight with them, never a double rotation — and the rotated
+// refresh token is persisted to MongoDB before the new access token is
+// used (exchangeForAccessToken). Failures are logged without token
+// values and backed off for TOKEN_WORKER_FAILURE_BACKOFF_MS; Admin
+// status reports last/next refresh. The timer is unref'd so it never
+// keeps the process alive on shutdown.
+// ---------------------------------------------------------------------------
+let tokenWorkerTimer = null;
+
+export async function epassportTokenWorkerTick(options = {}) {
+  const env = options.env || process.env;
+  const fetchImpl = options.fetchImpl || fetch;
+  if (!mongoUriFromEnv(env)) return { refreshed: false, skipped: 'not_configured' };
+  const stateSecret = envString(env, 'EPASSPORT_STATE_SECRET');
+  const store = resolveDocStore(env, options);
+  return enqueueCheck(async () => {
+    const cache = getEpassportCache(env, options);
+    try {
+      const panelConfig = await cachedPanelConfig(cache, store, stateSecret);
+      const effective = effectiveConfig(panelConfig, env);
+      let stateJustLoaded = false;
+      if (!cache.state) {
+        cache.state = await fetchStateEntry(store, stateSecret);
+        stateJustLoaded = true;
+        if (cache.state.error) throw cache.state.error;
+      }
+      const dueAtMs = (state) => (state.access_token && state.access_expires_at > 0
+        ? state.access_expires_at * 1000 - TOKEN_REFRESH_LEAD_MS
+        : 0);
+      if (Date.now() < dueAtMs(cache.state.value)) {
+        return { refreshed: false, next_refresh_at: dueAtMs(cache.state.value) / 1000 };
+      }
+      if (cache.tokenWorker && cache.tokenWorker.nextAttemptAtMs > Date.now()) {
+        return {
+          refreshed: false,
+          backoff: true,
+          next_refresh_at: cache.tokenWorker.nextAttemptAtMs / 1000,
+        };
+      }
+      if (!cache.state.value.refresh_token && !effective.refresh_token) {
+        return { refreshed: false, skipped: 'no_refresh_token' };
+      }
+      // Due: re-read the stored state once before exchanging (unless it
+      // was just cold-loaded), in case another writer rotated meanwhile.
+      if (!stateJustLoaded) {
+        cache.state = await fetchStateEntry(store, stateSecret);
+        if (cache.state.error) throw cache.state.error;
+        if (Date.now() < dueAtMs(cache.state.value)) {
+          return { refreshed: false, next_refresh_at: dueAtMs(cache.state.value) / 1000 };
+        }
+      }
+      await exchangeForAccessToken({
+        fetchImpl,
+        store,
+        stateSecret,
+        cache,
+        storedRefreshToken: cache.state.value.refresh_token,
+        seedRefreshToken: effective.refresh_token,
+      });
+      return {
+        refreshed: true,
+        access_expires_at: cache.state.value.access_expires_at,
+        next_refresh_at: dueAtMs(cache.state.value) / 1000,
+      };
+    } catch (err) {
+      if (cache.tokenWorker) {
+        cache.tokenWorker.lastErrorAt = Date.now() / 1000;
+        cache.tokenWorker.lastError = err && err.message ? err.message : 'token refresh failed';
+        cache.tokenWorker.nextAttemptAtMs = Date.now() + TOKEN_WORKER_FAILURE_BACKOFF_MS;
+      }
+      console.error(
+        '[epassport] background token refresh failed:',
+        err && err.message ? err.message : 'unknown error',
+      );
+      return { refreshed: false, error: err && err.message ? err.message : 'token refresh failed' };
+    }
+  });
+}
+
+export function startEpassportTokenWorker(options = {}) {
+  if (tokenWorkerTimer) return tokenWorkerTimer;
+  const intervalMs = options.intervalMs > 0 ? options.intervalMs : TOKEN_WORKER_INTERVAL_MS;
+  const tick = () => {
+    epassportTokenWorkerTick(options).catch((err) => {
+      console.error(
+        '[epassport] background token refresh failed:',
+        err && err.message ? err.message : 'unknown error',
+      );
+    });
+  };
+  tokenWorkerTimer = setInterval(tick, intervalMs);
+  if (typeof tokenWorkerTimer.unref === 'function') tokenWorkerTimer.unref();
+  tick();
+  return tokenWorkerTimer;
+}
+
+export function stopEpassportTokenWorker() {
+  if (tokenWorkerTimer) clearInterval(tokenWorkerTimer);
+  tokenWorkerTimer = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,6 +1338,7 @@ async function buildAdminStatus(env, options) {
   let stateUpdatedAt = null;
   let mongoReachable = null;
   let error = null;
+  let tokenWorker = null;
 
   if (mongoUri) {
     // Served from the in-memory cache within the config TTL; after it
@@ -1126,6 +1347,7 @@ async function buildAdminStatus(env, options) {
     // previously loaded values; a cold-load failure shows env fallback
     // only, as before caching.
     const cache = getEpassportCache(env, options);
+    tokenWorker = cache.tokenWorker || null;
     const store = resolveDocStore(env, options);
     const configStale = configEntryStale(cache.config);
     const stateStale = !cache.state || configStale;
@@ -1196,6 +1418,16 @@ async function buildAdminStatus(env, options) {
     && (refreshTokenSource || hasUsableAccess),
   );
 
+  const nowSeconds = Date.now() / 1000;
+  let nextTokenRefreshAt = null;
+  if (refreshTokenSource || state.refresh_token) {
+    nextTokenRefreshAt = state.access_token && state.access_expires_at > 0
+      ? Math.max(state.access_expires_at - TOKEN_REFRESH_LEAD_MS / 1000, nowSeconds)
+      : nowSeconds;
+    if (tokenWorker && tokenWorker.nextAttemptAtMs > Date.now()) {
+      nextTokenRefreshAt = Math.max(nextTokenRefreshAt, tokenWorker.nextAttemptAtMs / 1000);
+    }
+  }
   const payload = {
     ok: true,
     configured,
@@ -1212,6 +1444,10 @@ async function buildAdminStatus(env, options) {
     has_check_draft: Boolean(state.check_draft_id),
     token_state_updated_at: stateUpdatedAt,
     access_expires_at: state.access_expires_at > 0 ? state.access_expires_at : null,
+    last_token_refresh_ok_at: tokenWorker ? tokenWorker.lastOkAt : null,
+    last_token_refresh_error_at: tokenWorker ? tokenWorker.lastErrorAt : null,
+    last_token_refresh_error: tokenWorker ? tokenWorker.lastError : null,
+    next_token_refresh_at: nextTokenRefreshAt,
     config_updated_at: configUpdatedAt,
   };
   if (error) payload.error = error;
@@ -1247,12 +1483,13 @@ function parseAdminSaveBody(body) {
       return { error: badAdminRequest(`${field} must be a string.`) };
     }
     if (field === 'refresh_token') {
-      if (/\s/.test(value) || value.length < 8) {
+      const unquoted = value.replace(/^(['"])(.*)\1$/, '$2');
+      if (/\s/.test(unquoted) || unquoted.length < 8) {
         return {
           error: badAdminRequest('refresh_token must be at least 8 characters with no whitespace.'),
         };
       }
-      updates[field] = value;
+      updates[field] = unquoted;
     } else if (field === 'phone') {
       const trimmed = value.trim();
       if (!trimmed) {
@@ -1310,6 +1547,12 @@ export async function epassportAdminSave(body, options = {}) {
       if (Object.prototype.hasOwnProperty.call(updates, 'refresh_token')) {
         await storeWriteOr502(() => store.deleteDoc(STATE_ID));
         cache.state = emptyStateEntry();
+        // A fresh seed must not wait out the worker's failure backoff.
+        if (cache.tokenWorker) {
+          cache.tokenWorker.lastErrorAt = null;
+          cache.tokenWorker.lastError = null;
+          cache.tokenWorker.nextAttemptAtMs = 0;
+        }
       }
       const configDoc = encodeConfigDoc(next, stateSecret);
       await storeWriteOr502(() => store.saveDoc(CONFIG_ID, configDoc));
@@ -1340,6 +1583,12 @@ export async function epassportAdminReset(options = {}) {
       // so the next check/status needs no MongoDB read to learn that.
       cache.config = emptyConfigEntry();
       cache.state = emptyStateEntry();
+      if (cache.tokenWorker) {
+        cache.tokenWorker.lastOkAt = null;
+        cache.tokenWorker.lastErrorAt = null;
+        cache.tokenWorker.lastError = null;
+        cache.tokenWorker.nextAttemptAtMs = 0;
+      }
       return await buildAdminStatus(env, options);
     } catch (err) {
       // A half-finished reset may have deleted one document; drop the

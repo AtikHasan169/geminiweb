@@ -14,6 +14,9 @@ interface EpassportStatus {
   check_key_source?: string | null;
   token_state_present?: boolean;
   access_expires_at?: string | number | null;
+  last_token_refresh_ok_at?: string | number | null;
+  last_token_refresh_error?: string | null;
+  next_token_refresh_at?: string | number | null;
   error?: string | null;
 }
 
@@ -140,6 +143,12 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
           : 'token: not saved',
         status.has_check_key ? 'check key: set' : 'check key: not set',
         status.encryption_on ? 'encryption on' : 'encryption off',
+        status.last_token_refresh_ok_at
+          ? `last refresh ${new Date(Number(status.last_token_refresh_ok_at) * 1000).toLocaleTimeString()}`
+          : 'last refresh: —',
+        status.next_token_refresh_at
+          ? `next refresh ${new Date(Number(status.next_token_refresh_at) * 1000).toLocaleTimeString()}`
+          : 'next refresh: —',
       ].join(' · ');
 
   const warning = !status
@@ -148,7 +157,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
       ? 'MongoDB is not set. Set MONGODB_URI in Railway (Railway MongoDB MONGO_URL also works), then save the e-Passport config here.'
       : status.mongo_reachable === false
         ? 'MongoDB is unreachable, so e-Passport config cannot be loaded or saved right now.'
-        : status.error || '';
+        : status.error || status.last_token_refresh_error || '';
 
   const inputClass =
     'min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';

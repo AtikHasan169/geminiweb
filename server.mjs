@@ -55,6 +55,8 @@ import {
   epassportAdminSave,
   epassportAdminStatus,
   epassportNidCheck,
+  startEpassportTokenWorker,
+  stopEpassportTokenWorker,
 } from './src/epassport.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1006,10 +1008,14 @@ server.listen(PORT, () => {
   // the Go backend in the background; the API stays up regardless.
   kickStorageInit();
   kickBackendStart();
+  // Keep the e-Passport portal session alive in-process (refresh before
+  // access-token expiry, on the check queue); no separate cron service.
+  startEpassportTokenWorker();
 });
 
 function shutdown(signal) {
   console.log(`[geminiweb] ${signal} — shutting down`);
+  stopEpassportTokenWorker();
   server.close(async () => {
     try { await Promise.all([usage.flushPersist(), flushCookieWrites()]); } catch { /* ignore */ }
     stopBackend();
