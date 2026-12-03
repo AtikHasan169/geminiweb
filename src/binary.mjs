@@ -258,7 +258,12 @@ export async function backendRequest(pathname, { method = 'GET', body = null, ti
   if (!setup) throw new Error('backend is not configured');
   const headers = {
     Authorization: `Bearer ${setup.apiKey}`,
-    Accept: 'application/json',
+    // Stream calls must say so: with Accept: application/json the
+    // backend may buffer the whole answer and send it as one delta.
+    // identity encoding keeps any compression layer from coalescing
+    // small SSE frames into one block.
+    Accept: stream ? 'text/event-stream' : 'application/json',
+    ...(stream ? { 'Accept-Encoding': 'identity' } : {}),
   };
   let payload;
   if (body !== null && body !== undefined) {

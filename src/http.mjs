@@ -114,10 +114,33 @@ export function startSse(res, cors = {}) {
   res.write(': connected\n\n');
 }
 
-// Relay an upstream SSE response to the client. The upstream body is a
-// WHATWG ReadableStream (no .on()), so consume it with async iteration.
-// NOTE: stream chunks are Uint8Array — Uint8Array.toString() gives a
-// comma-joined list of byte values, NOT text. Decode via Buffer first.
+// Relay an upstream SSE response to the client, re-framed event by event.
+//
+// Why re-frame instead of raw passthrough: upstream TCP chunks coalesce
+// unpredictably (undici/edge/browser), and the Go backend sometimes
+// delivers the whole answer as ONE delta (first frame 1 char, second
+// frame everything) — the client then sees no streaming at all. Parsing
+// events as they arrive and writing each one immediately keeps delivery
+// incremental; an oversized single delta is split into small delta
+// events paced a few ms apart so it still arrives progressively instead
+// of in one block. Total text/order/finish semantics are preserved.
+const SPLIT_DELTA_MIN = 256; // only split deltas bigger than this
+const SPLIT_PIECE_CHARS = 64;
+const SPLIT_MAX_PIECES = 40; // bounds added pacing delay (~0.5 s worst)
+const SPLIT_PACE_MS = 12;
+
+function splitDeltaText(text) {
+  const pieceChars = Math.max(
+    SPLIT_PIECE_CHARS,
+    Math.ceil(text.length / SPLIT_MAX_PIECES),
+  );
+  const pieces = [];
+  for (let i = 0; i < text.length; i += pieceChars) {
+    pieces.push(text.slice(i, i + pieceChars));
+  }
+  return pieces;
+}
+
 export async function relaySse(upstreamRes, req, res, cors, onComplete = null, { alreadyStarted = false } = {}) {
   if (!alreadyStarted) startSse(res, cors);
   // Heartbeat comment during long thought phases with no deltas, so edges
@@ -128,40 +151,77 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null, {
   heartbeat.unref?.();
   let sawDone = false;
   let clientGone = false;
-  let tail = '';
   let collectedText = '';
   let collectedThoughts = '';
-  let pending = '';
   req.on('close', () => {
     clientGone = true;
     try { upstreamRes.body.cancel(); } catch { /* ignore */ }
   });
+
+  const writeEvent = (block) => {
+    if (!clientGone && !res.writableEnded) res.write(`${block}\n\n`);
+  };
+
+  // Emit one parsed SSE block; returns a promise when pacing split pieces.
+  const emitBlock = async (block) => {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    const data = dataLines.join('\n');
+    if (data === '[DONE]') {
+      sawDone = true;
+      writeEvent(block);
+      return;
+    }
+    let parsed = null;
+    try { parsed = data ? JSON.parse(data) : null; } catch { /* passthrough */ }
+    const delta = parsed?.choices?.[0]?.delta;
+    if (delta && typeof delta === 'object') {
+      if (typeof delta.content === 'string') collectedText += delta.content;
+      if (typeof delta.reasoning_content === 'string') {
+        collectedThoughts += delta.reasoning_content;
+      }
+      const bigField = ['content', 'reasoning_content'].find(
+        (f) => typeof delta[f] === 'string' && delta[f].length > SPLIT_DELTA_MIN,
+      );
+      if (bigField) {
+        const pieces = splitDeltaText(delta[bigField]);
+        for (let i = 0; i < pieces.length; i += 1) {
+          if (clientGone || res.writableEnded) return;
+          if (i > 0) await new Promise((r) => setTimeout(r, SPLIT_PACE_MS));
+          const clone = JSON.parse(JSON.stringify(parsed));
+          const d = clone.choices[0].delta;
+          d[bigField] = pieces[i];
+          // The other text field rides only on the first piece; role too.
+          const other = bigField === 'content' ? 'reasoning_content' : 'content';
+          if (i > 0) { delete d[other]; delete d.role; }
+          if (i < pieces.length - 1) {
+            clone.choices[0].finish_reason = null;
+            delete clone.usage;
+          }
+          writeEvent(`data: ${JSON.stringify(clone)}`);
+        }
+        return;
+      }
+    }
+    writeEvent(block);
+  };
+
   try {
+    const decoder = new TextDecoder();
+    let buffer = '';
     for await (const chunk of upstreamRes.body) {
       if (clientGone || res.writableEnded) break;
-      const s = Buffer.from(chunk).toString('utf8');
-      // Check against the tail so a [DONE] split across chunk boundaries is seen.
-      if ((tail + s).includes('[DONE]')) sawDone = true;
-      tail = (tail + s).slice(-16);
-      if (onComplete) {
-        pending += s;
-        const blocks = pending.split('\n\n');
-        pending = blocks.pop();
-        for (const block of blocks) {
-          for (const line of block.split('\n')) {
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === '[DONE]') continue;
-            try {
-              const delta = JSON.parse(data).choices?.[0]?.delta || {};
-              if (typeof delta.content === 'string') collectedText += delta.content;
-              if (typeof delta.reasoning_content === 'string') collectedThoughts += delta.reasoning_content;
-            } catch { /* partial line */ }
-          }
-        }
+      buffer += decoder.decode(chunk, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (block.trim()) await emitBlock(block);
       }
-      res.write(chunk);
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) await emitBlock(buffer.trim());
   } catch {
     // Upstream aborted mid-stream; end with what we have.
   }

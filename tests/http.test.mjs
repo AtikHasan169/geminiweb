@@ -61,6 +61,38 @@ test('relay still sees [DONE] when it is split across tiny chunks', async () => 
   assert.equal(text.split('[DONE]').length - 1, 1);
 });
 
+test('relay writes coalesced upstream events as separate writes', async () => {
+  // One TCP chunk carrying every event must not reach the client as one
+  // block: each SSE event is written on its own.
+  const res = mockRes();
+  await relaySse(new Response(SSE_BODY), mockReq(), res, {});
+  const writes = res.chunks.map((c) => c.toString('utf8'));
+  assert.ok(writes.some((w) => w.includes('"smoke "') && !w.includes('"ok"')));
+  assert.ok(writes.some((w) => w.includes('"ok"') && !w.includes('"smoke "')));
+});
+
+test('relay splits one oversized delta into paced incremental deltas', async () => {
+  const full = 'x'.repeat(1200);
+  const body = 'data: {"choices":[{"delta":{"role":"assistant","content":"{"}}]}\n\n'
+    + `data: ${JSON.stringify({ choices: [{ delta: { content: full }, finish_reason: 'stop' }] })}\n\n`
+    + 'data: [DONE]\n\n';
+  const res = mockRes();
+  const stamps = [];
+  const origWrite = res.write;
+  res.write = (chunk) => { stamps.push(Date.now()); origWrite(chunk); };
+  let completed = null;
+  await relaySse(new Response(body), mockReq(), res, {}, (text) => { completed = text; });
+  const text = Buffer.concat(res.chunks).toString('utf8');
+  const deltas = [...text.matchAll(/"content":"(x+)"/g)].map((m) => m[1]);
+  assert.ok(deltas.length >= 10, `expected many pieces, got ${deltas.length}`);
+  assert.equal(deltas.join(''), full);
+  assert.equal(completed, `{${full}`);
+  // Pieces are paced, not dumped in one instant.
+  assert.ok(stamps[stamps.length - 1] - stamps[0] >= 100);
+  assert.equal(text.split('[DONE]').length - 1, 1);
+  assert.equal(text.split('"finish_reason":"stop"').length - 1, 1);
+});
+
 test('relay appends one [DONE] when the upstream never sends one', async () => {
   const partial = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n';
   const res = mockRes();
