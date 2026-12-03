@@ -1,7 +1,9 @@
 // Authentication for geminiweb.
-// Password env (first non-empty wins): APP_PASSWORD, ADMIN_PASSWORD,
-// GATEWAY_PASSWORD, VITE_APP_PASSWORD. When none is set, no auth is required
-// (mirrors geminiwebapi).
+// APP_PASSWORD / GATEWAY_PASSWORD is the API/panel key only (generate,
+// models, identity) — panel users hold it, so it must not open Admin.
+// ADMIN_PASSWORD is the Admin login only. When ADMIN_PASSWORD is unset
+// the API key still opens Admin (legacy) and status/UI warn to set it.
+// When neither is set, no auth is required (mirrors geminiwebapi).
 // Session: original geminiweb HMAC-signed `issuedAtMs.nonce.sig` token
 // (base64url, no padding), 30-day sliding TTL. Accepted as:
 // Authorization: Bearer <password|token>, X-Admin-Token <token>,
@@ -9,22 +11,47 @@
 // gateway_session cookie. (Parity-era hex tokens are still verified so
 // existing logins survive the revert.)
 import crypto from 'node:crypto';
-import { APP_PASSWORD, SESSION_SECRET, SESSION_TTL_MS } from './config.mjs';
+import { ADMIN_PASSWORD, APP_PASSWORD, SESSION_SECRET, SESSION_TTL_MS } from './config.mjs';
 
-export const authRequired = APP_PASSWORD.length > 0;
+// Effective Admin credential: ADMIN_PASSWORD when set, else the API key
+// (legacy single-password behaviour).
+const EFFECTIVE_ADMIN_PASSWORD = ADMIN_PASSWORD || APP_PASSWORD;
+
+export const authRequired = EFFECTIVE_ADMIN_PASSWORD.length > 0;
+export const adminPasswordSeparate =
+  ADMIN_PASSWORD.length > 0 && ADMIN_PASSWORD !== APP_PASSWORD;
+export const adminPasswordWarning = !authRequired
+  ? null
+  : !ADMIN_PASSWORD
+    ? 'Set ADMIN_PASSWORD in Railway — API key can open Admin'
+    : !adminPasswordSeparate
+      ? 'ADMIN_PASSWORD equals APP_PASSWORD — set a different ADMIN_PASSWORD in Railway so the API key cannot open Admin'
+      : null;
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
 function sessionKey() {
-  if (SESSION_SECRET) return SESSION_SECRET;
-  if (!APP_PASSWORD) return EPHEMERAL_SECRET;
-  return crypto.createHmac('sha256', 'geminiweb-session').update(APP_PASSWORD).digest('hex');
+  if (SESSION_SECRET) {
+    // With a separate ADMIN_PASSWORD, bind sessions to it so tokens
+    // issued under the old API-key login stop opening Admin.
+    return adminPasswordSeparate
+      ? crypto.createHmac('sha256', 'geminiweb-session')
+        .update(`${SESSION_SECRET}:${EFFECTIVE_ADMIN_PASSWORD}`).digest('hex')
+      : SESSION_SECRET;
+  }
+  if (!EFFECTIVE_ADMIN_PASSWORD) return EPHEMERAL_SECRET;
+  return crypto.createHmac('sha256', 'geminiweb-session').update(EFFECTIVE_ADMIN_PASSWORD).digest('hex');
 }
 
 function paritySessionKey() {
-  if (SESSION_SECRET) return SESSION_SECRET;
-  if (APP_PASSWORD) {
-    return crypto.createHmac('sha256', APP_PASSWORD)
+  if (SESSION_SECRET) {
+    return adminPasswordSeparate
+      ? crypto.createHmac('sha256', EFFECTIVE_ADMIN_PASSWORD)
+        .update(`gemini-gateway-session-key:${SESSION_SECRET}`).digest('hex')
+      : SESSION_SECRET;
+  }
+  if (EFFECTIVE_ADMIN_PASSWORD) {
+    return crypto.createHmac('sha256', EFFECTIVE_ADMIN_PASSWORD)
       .update('gemini-gateway-session-key').digest('hex');
   }
   return EPHEMERAL_SECRET;
@@ -63,11 +90,24 @@ export function verifySessionToken(token) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-export function passwordMatches(candidate) {
-  if (!APP_PASSWORD || candidate === undefined || candidate === null) return false;
+function matches(candidate, expected) {
+  if (!expected || candidate === undefined || candidate === null) return false;
   const value = String(candidate);
-  return value === APP_PASSWORD || value.trim() === APP_PASSWORD;
+  return value === expected || value.trim() === expected;
 }
+
+// Login credential (Admin only).
+export function adminPasswordMatches(candidate) {
+  return matches(candidate, EFFECTIVE_ADMIN_PASSWORD);
+}
+
+// API/panel key credential (never Admin when ADMIN_PASSWORD is separate).
+export function apiKeyMatches(candidate) {
+  return matches(candidate, APP_PASSWORD);
+}
+
+// Back-compat alias: the login password.
+export const passwordMatches = adminPasswordMatches;
 
 function parseCookies(cookieHeader) {
   const out = {};
@@ -108,9 +148,10 @@ export function authenticate(req, url = null) {
   const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';
   if (adminToken) tokenCandidates.push(String(adminToken).trim());
 
-  if (APP_PASSWORD) {
-    for (const c of passwordCandidates) {
-      if (passwordMatches(c)) return { authenticated: true, admin: true };
+  for (const c of passwordCandidates) {
+    if (adminPasswordMatches(c)) return { authenticated: true, admin: true };
+    if (apiKeyMatches(c)) {
+      return { authenticated: true, admin: !adminPasswordSeparate };
     }
   }
   for (const c of tokenCandidates) {

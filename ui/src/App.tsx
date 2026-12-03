@@ -320,7 +320,7 @@ export default function App() {
     ((tokenOverride?: string | null) => Promise<void>) | null
   >(null);
   const handleUnauthorized = useCallback(() => {
-    setAuthState({ authRequired: true, authenticated: false });
+    setAuthState((prev) => ({ ...prev, authRequired: true, authenticated: false }));
     const now = Date.now();
     if (authRecheckTimerRef.current !== null) return;
     if (now - lastAuthRecheckAtRef.current < 15000) return;
@@ -495,6 +495,7 @@ export default function App() {
       })
       .catch((err) => {
         setAuthCheckError((err as Error).message || 'Could not reach backend /api/auth/status.');
+        setAuthState((prev) => ({ ...prev, authRequired: true, authenticated: false }));
         setAuthLoaded(true);
       });
     void fetchModels(false);
@@ -838,18 +839,24 @@ export default function App() {
       window.clearTimeout(authRecheckTimerRef.current);
       authRecheckTimerRef.current = null;
     }
-    await fetch('/api/logout', { method: 'POST', headers: buildAdminHeaders() });
-    updateAdminToken(null);
-    setCookieStatus(null);
-    setCookieHeader('');
-    setFeedback(null);
-    setAuthState({ authRequired: true, authenticated: false });
+    try {
+      await fetch('/api/logout', { method: 'POST', headers: buildAdminHeaders() });
+    } catch {
+      // Still sign out locally: stored token cleared below, cookie
+      // cleared by the server when reachable.
+    } finally {
+      updateAdminToken(null);
+      setCookieStatus(null);
+      setCookieHeader('');
+      setFeedback(null);
+      setAuthState((prev) => ({ ...prev, authRequired: true, authenticated: false }));
+    }
   }
 
   function handleLoginSuccess(token?: string) {
     const nextToken = token || null;
     updateAdminToken(nextToken);
-    setAuthState({ authRequired: true, authenticated: true });
+    setAuthState((prev) => ({ ...prev, authRequired: true, authenticated: true }));
     void refreshCookieStatus(nextToken);
     void fetchUsageSnapshot();
   }
@@ -903,7 +910,7 @@ for block in msg.content:
     setTimeout(() => setCopiedSnippet(false), 1500);
   }
 
-  const isAdminLocked = authState.authRequired && !authState.authenticated;
+  const isAdminLocked = !authLoaded || (authState.authRequired && !authState.authenticated);
 
   const statusLabel = !cookieStatus
     ? liveDiscovered
@@ -1059,6 +1066,14 @@ for block in msg.content:
                   <strong>Backend API connection error ({authCheckError}).</strong> Check that the
                   gateway service is running and <code className="font-mono">/api/health</code>{' '}
                   answers.
+                </div>
+              )}
+
+              {authState.adminPasswordWarning && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                  <strong>{authState.adminPasswordWarning}.</strong> The API key
+                  (APP_PASSWORD) is shared with panel users — Admin needs its own
+                  password.
                 </div>
               )}
 

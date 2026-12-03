@@ -29,11 +29,14 @@ whole point — the Python reimplementation's image path hangs.
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate keys (shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 
-Auth (same contract as geminiwebapi): `Authorization: Bearer
-<APP_PASSWORD>` or a session token, `X-Admin-Token: <session token>`,
-`X-API-Key` / `x-goog-api-key: <APP_PASSWORD>`, `?key=<APP_PASSWORD>`, or
-the `gateway_session` cookie from `POST /api/login`. When no
-`APP_PASSWORD` is set, no auth is required.
+Auth: `APP_PASSWORD` is the API/panel key (`Authorization: Bearer`,
+`X-API-Key` / `x-goog-api-key`, `?key=`) for generate/models/identity
+only. `ADMIN_PASSWORD` is the Admin login (`POST /api/login` →
+`gateway_session` cookie / session token, also accepted as
+`X-Admin-Token`); an admin session can also use the API. When
+`ADMIN_PASSWORD` is unset the API key still opens Admin (legacy) and
+`/api/auth/status` + the Admin UI warn to set it. When neither is set,
+no auth is required.
 
 ## e-Passport NID check
 
@@ -150,7 +153,7 @@ node server.mjs            # listens on :8080 (PORT env overrides)
 
 The first start downloads the backend binary into `./data/bin` (SHA-256
 verified) and starts it on `127.0.0.1:8083`. Open `http://localhost:8080`,
-sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
+sign in with `ADMIN_PASSWORD`, then Admin → paste the Google cookie.
 
 ## Deploy on Railway
 
@@ -158,7 +161,11 @@ sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
 2. Railway builds the `Dockerfile` (Node 22; the binary is downloaded and
    verified at build time).
 3. Variables:
-   - `APP_PASSWORD` — **required**, your API + playground password.
+   - `APP_PASSWORD` — **required**, your API/panel key (generate/models/
+     identity). Panel users hold it; it cannot open Admin.
+   - `ADMIN_PASSWORD` — **required**, Admin login only, different from
+     `APP_PASSWORD`. Without it the API key can still open Admin
+     (legacy) and the Admin UI warns.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
    - `GEMINIWEB_DATA_DIR` — leave unset (the image uses ephemeral

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, Copy, KeyRound, MonitorSmartphone, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, Copy, KeyRound, MonitorSmartphone, RefreshCw } from 'lucide-react';
 
 type SidebarCounts = {
   draftNew: number | null;
@@ -112,6 +112,15 @@ interface DevicesAdminCardProps {
 type ExpiryMode = 'days' | 'date' | 'none';
 
 const OPEN_DEVICES_STORAGE_KEY = 'gemini_gateway_open_devices';
+const EXPANDED_DEVICE_STORAGE_KEY = 'gemini_gateway_expanded_device';
+
+function readExpandedDevice(): string | null {
+  try {
+    return window.sessionStorage.getItem(EXPANDED_DEVICE_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
 
 function readOpenDetails(): Set<string> {
   try {
@@ -221,6 +230,21 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   const [expiryInputs, setExpiryInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [openDetails, setOpenDetails] = useState<Set<string>>(() => readOpenDetails());
+  // Accordion: collapsed by default, one expanded device at a time.
+  const [expandedDeviceId, setExpandedDeviceId] = useState<string | null>(() => readExpandedDevice());
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [deviceStatusFilter, setDeviceStatusFilter] = useState('all');
+
+  function toggleExpandedDevice(deviceId: string, expanded: boolean) {
+    setExpandedDeviceId(expanded ? null : deviceId);
+    const next = expanded ? null : deviceId;
+    try {
+      if (next) window.sessionStorage.setItem(EXPANDED_DEVICE_STORAGE_KEY, next);
+      else window.sessionStorage.removeItem(EXPANDED_DEVICE_STORAGE_KEY);
+    } catch {
+      // Ignore storage unavailability
+    }
+  }
 
   function handleDetailsToggle(deviceId: string, open: boolean) {
     setOpenDetails((prev) => {
@@ -372,8 +396,27 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   const smallInputClass =
     'min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100';
 
+  const filteredDevices = (devices || []).filter((device) => {
+    if (deviceStatusFilter === 'online' && !device.online) return false;
+    if (deviceStatusFilter === 'offline' && device.online) return false;
+    if (['active', 'off', 'expired'].includes(deviceStatusFilter)
+      && device.status !== deviceStatusFilter) return false;
+    const q = deviceSearch.trim().toLowerCase();
+    if (!q) return true;
+    const haystack = [
+      device.name,
+      device.lastBhataUser?.name,
+      device.lastBhataUser?.fullName,
+      device.lastBhataUser?.username,
+      device.lastBhataUser?.area,
+      device.lastBhataUser?.union,
+      device.lastBhataUser?.upazila,
+    ].filter(Boolean).join(' ').toLowerCase();
+    return haystack.includes(q);
+  });
+
   const ranked = devices
-    ? [...devices].sort((a, b) =>
+    ? [...filteredDevices].sort((a, b) =>
       b.progress.todayWork - a.progress.todayWork
       || b.progress.sevenDayAverageWork - a.progress.sevenDayAverageWork)
     : [];
@@ -511,10 +554,38 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
         </p>
       ) : (
         <>
-          <div className="mb-6 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
-            <h3 className="px-3.5 pt-3.5 pb-1 text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          <div className="mb-4 grid gap-2 sm:grid-cols-[1fr_180px]">
+            <input
+              type="search"
+              aria-label="Search devices by name or bhata account"
+              placeholder="Search name / bhata user / area…"
+              value={deviceSearch}
+              onChange={(e) => setDeviceSearch(e.target.value)}
+              className={inputClass}
+            />
+            <select
+              aria-label="Filter devices by status"
+              value={deviceStatusFilter}
+              onChange={(e) => setDeviceStatusFilter(e.target.value)}
+              className={inputClass}
+            >
+              <option value="all">All statuses</option>
+              <option value="active">Active</option>
+              <option value="off">Off</option>
+              <option value="expired">Expired</option>
+              <option value="online">Online</option>
+              <option value="offline">Offline</option>
+            </select>
+          </div>
+          <p className="mb-3 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+            Showing {filteredDevices.length} of {devices.length} device(s) — tap a card to expand.
+          </p>
+
+          <details className="mb-6 rounded-xl border border-slate-200 dark:border-slate-700">
+            <summary className="flex min-h-[44px] cursor-pointer items-center px-3.5 text-sm font-bold tracking-tight text-slate-900 select-none dark:text-slate-100">
               Progress ranking (today)
-            </h3>
+            </summary>
+            <div className="overflow-x-auto">
             <table className="w-full min-w-[760px] text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
@@ -561,15 +632,55 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                 ))}
               </tbody>
             </table>
-          </div>
+            </div>
+          </details>
 
-          <ul className={`grid items-start gap-4 ${devices.length > 1 ? 'xl:grid-cols-2' : ''}`}>
-            {devices.map((device) => (
+          {filteredDevices.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500 dark:border-slate-700 dark:text-slate-400">
+              No devices match the search/filter.
+            </p>
+          ) : (
+          <ul className="grid items-start gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {filteredDevices.map((device) => {
+              const expanded = expandedDeviceId === device.id;
+              return (
               <li
                 key={device.id}
-                className="@container overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 shadow-sm dark:border-slate-700 dark:bg-[#090D16]"
+                className={`@container overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 shadow-sm dark:border-slate-700 dark:bg-[#090D16] ${expanded ? 'sm:col-span-2 xl:col-span-3' : ''}`}
               >
-                <div className="space-y-4 px-3.5 py-4 sm:px-4">
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  onClick={() => toggleExpandedDevice(device.id, expanded)}
+                  className="flex min-h-[44px] w-full items-start justify-between gap-3 px-3.5 py-3 text-left focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none sm:px-4"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[15px] font-bold tracking-tight break-words text-slate-900 dark:text-slate-100">
+                        {device.name}
+                      </span>
+                      <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
+                        {device.status}
+                      </span>
+                      <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
+                        device.online
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
+                      }`}>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${device.online ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                        {device.online ? 'Online' : 'Offline'}
+                      </span>
+                    </span>
+                    <span className="mt-1 block text-xs leading-relaxed break-words text-slate-500 tabular-nums dark:text-slate-400">
+                      Today {device.todayWork} · Total {device.counts.work}
+                      {' · '}Expires {device.expiresAt ? formatDate(device.expiresAt) : 'never'}
+                      {' · '}Last seen {agoLabel(device.lastSeenAgoSeconds)}
+                    </span>
+                  </span>
+                  <ChevronDown className={`mt-1 h-4 w-4 shrink-0 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                </button>
+                {expanded && (
+                <div className="space-y-4 px-3.5 pb-4 sm:px-4">
                   {/* Header: name, account, status, key */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1 basis-56">
@@ -623,7 +734,13 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     ))}
                   </div>
 
-                  {/* Meta line items */}
+                  {/* User info (collapsible) */}
+                  <details className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]">
+                    <summary className="flex min-h-[44px] cursor-pointer items-center justify-between text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
+                      User info
+                      <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="pb-3">
                   <dl className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-xs @sm:grid-cols-2 @3xl:grid-cols-4">
                     {([
                       ['Submitted since activation', fmtSigned(device.submittedNewChangeSinceActivation)],
@@ -647,12 +764,16 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       </div>
                     ))}
                   </dl>
+                    </div>
+                  </details>
 
-                  {/* Bhata account grid */}
-                  <div>
-                    <h4 className="mb-2 text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
-                      Bhata account
-                    </h4>
+                  {/* Account info (collapsible) */}
+                  <details className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]">
+                    <summary className="flex min-h-[44px] cursor-pointer items-center justify-between text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
+                      Account info
+                      <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="pb-3">
                     <dl className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-3">
                       {([
                         ['Username', device.lastBhataUser?.username],
@@ -679,14 +800,25 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         </div>
                       ))}
                     </dl>
-                  </div>
+                  {device.bhataAccountHistory.length > 1 && (
+                    <p className="text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
+                      Account history:{' '}
+                      {device.bhataAccountHistory.map((entry) =>
+                        `${bhataLabel(entry)} (${formatDate(entry.firstSeenAt)} – ${formatDate(entry.lastSeenAt)})`,
+                      ).join(' · ')}
+                    </p>
+                  )}
+                    </div>
+                  </details>
 
-                  {/* Sidebar counts: now / previous / change per count */}
-                  <div>
+                  {/* Sidebar counts (collapsible) */}
+                  <details className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]">
+                    <summary className="flex min-h-[44px] cursor-pointer items-center justify-between text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
+                      Sidebar counts
+                      <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="pb-3">
                     <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-                      <h4 className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
-                        Sidebar counts
-                      </h4>
                       <span className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
                         Updated {formatDate(device.sidebarCountsUpdatedAt)}
                         {device.baseline ? ` · Previous at ${formatDate(device.baseline.at)}` : ''}
@@ -724,7 +856,8 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         );
                       })}
                     </div>
-                  </div>
+                    </div>
+                  </details>
 
                   <p className="rounded-xl border border-emerald-100 bg-emerald-50/70 px-3 py-2.5 text-xs leading-relaxed font-medium break-words text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
                     {device.progress.beforeAfter.headline
@@ -732,14 +865,6 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     {device.progress.beforeAfter.perDayChange !== null
                       && ` (${fmtSigned(device.progress.beforeAfter.perDayChange)}/day)`}
                   </p>
-                  {device.bhataAccountHistory.length > 1 && (
-                    <p className="text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
-                      Account history:{' '}
-                      {device.bhataAccountHistory.map((entry) =>
-                        `${bhataLabel(entry)} (${formatDate(entry.firstSeenAt)} – ${formatDate(entry.lastSeenAt)})`,
-                      ).join(' · ')}
-                    </p>
-                  )}
 
                   <details
                     className="rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]"
@@ -970,8 +1095,14 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     </div>
                   </details>
 
-                  {/* Actions */}
-                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3.5 dark:border-slate-700">
+                  {/* Controls (collapsible) */}
+                  <details className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]">
+                    <summary className="flex min-h-[44px] cursor-pointer items-center justify-between text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
+                      Controls
+                      <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     {device.status === 'off' ? (
                       <button
                         type="button"
@@ -1082,10 +1213,15 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       Delete
                     </button>
                   </div>
+                    </div>
+                  </details>
                 </div>
+                )}
               </li>
-            ))}
+              );
+            })}
           </ul>
+          )}
         </>
       )}
     </section>

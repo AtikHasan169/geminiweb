@@ -5,8 +5,11 @@ interface DeployGuideViewProps {
   adminToken?: string | null;
 }
 
-const RAILWAY_ENV_TEMPLATE = `# Required: protects Admin UI and acts as the API key for all protocols
+const RAILWAY_ENV_TEMPLATE = `# Required: API/panel key for all protocols (cannot open Admin)
 APP_PASSWORD=<redacted>
+
+# Required: Admin login only, different from APP_PASSWORD
+ADMIN_PASSWORD=your-admin-password
 
 # Required for cookie + usage + e-Passport storage (MongoDB, cold-start loaded)
 MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority

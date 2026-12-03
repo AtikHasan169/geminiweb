@@ -35,7 +35,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
         const fallback =
           res.status >= 500
             ? `Server error (${res.status}) while verifying login.`
-            : 'Invalid APP_PASSWORD.';
+            : 'Invalid ADMIN_PASSWORD.';
         setError(body.detail || fallback);
         return;
       }
@@ -59,7 +59,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
             Cookie Admin Sign In
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Enter APP_PASSWORD to unlock admin settings
+            Enter ADMIN_PASSWORD to unlock admin settings
           </p>
         </div>
       </div>
@@ -70,7 +70,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
             htmlFor="admin-password"
             className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
           >
-            APP_PASSWORD
+            ADMIN_PASSWORD
           </label>
           <div className="relative">
             <input

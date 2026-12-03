@@ -17,11 +17,13 @@ import {
   PORT,
 } from './src/config.mjs';
 import {
+  adminPasswordMatches,
+  adminPasswordSeparate,
+  adminPasswordWarning,
   authenticate,
   authRequired,
   clearSessionCookieHeader,
   issueSessionToken,
-  passwordMatches,
   sessionCookieHeader,
 } from './src/auth.mjs';
 import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
@@ -182,11 +184,16 @@ function isAuthenticated(req, url) {
 }
 
 function isAdminAuthenticated(req, url) {
-  return authenticate(req, url).authenticated;
+  // Admin routes need an admin session / ADMIN_PASSWORD. The API key
+  // (APP_PASSWORD, held by panel users) is authenticated but not admin
+  // once ADMIN_PASSWORD is set separately.
+  return authenticate(req, url).admin;
 }
 
 function adminUnauthorized(res, cors) {
-  sendJson(res, 401, { detail: UNAUTHORIZED_401 }, cors);
+  sendJson(res, 401, {
+    detail: adminPasswordSeparate ? 'Invalid ADMIN_PASSWORD.' : UNAUTHORIZED_401,
+  }, cors);
 }
 
 function apiUnauthorized(res, cors) {
@@ -325,16 +332,17 @@ async function route(req, res) {
   // -- Auth status / login / logout ----------------------------------------
   if (method === 'GET' && pathname === '/api/auth/status') {
     const authenticated = isAdminAuthenticated(req, url);
+    const statusFields = { authRequired, authenticated, adminPasswordSeparate, adminPasswordWarning };
     if (authenticated && authRequired) {
       // Sliding session: reissue so active use never hits expiry.
       const token = issueSessionToken();
-      sendJson(res, 200, { authRequired, authenticated, adminToken: token }, {
+      sendJson(res, 200, { ...statusFields, adminToken: token }, {
         ...cors,
         'Set-Cookie': sessionCookieHeader(token, req),
       });
       return;
     }
-    sendJson(res, 200, { authRequired, authenticated }, cors);
+    sendJson(res, 200, statusFields, cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/login') {
@@ -353,8 +361,10 @@ async function route(req, res) {
       sendJson(res, 200, { ok: true }, cors);
       return;
     }
-    if (!passwordMatches(body.password) && !passwordMatches(body.password.trim())) {
-      sendJson(res, 401, { detail: 'Invalid APP_PASSWORD.' }, cors);
+    if (!adminPasswordMatches(body.password)) {
+      sendJson(res, 401, {
+        detail: adminPasswordSeparate ? 'Invalid ADMIN_PASSWORD.' : 'Invalid APP_PASSWORD.',
+      }, cors);
       return;
     }
     const token = issueSessionToken();

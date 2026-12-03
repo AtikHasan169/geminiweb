@@ -23,12 +23,18 @@ function cleanEnv(value) {
   return v;
 }
 
+// APP_PASSWORD (or GATEWAY_PASSWORD) is the API/panel key only: it can
+// call generate/models/identity but must never open Admin, because panel
+// users hold it. ADMIN_PASSWORD is the Admin login only. When
+// ADMIN_PASSWORD is unset the API key still opens Admin (legacy
+// behaviour) and the Admin UI/status warns to set it.
 export const APP_PASSWORD =
   cleanEnv(process.env.APP_PASSWORD) ||
-  cleanEnv(process.env.ADMIN_PASSWORD) ||
   cleanEnv(process.env.GATEWAY_PASSWORD) ||
   cleanEnv(process.env.VITE_APP_PASSWORD) ||
   '';
+
+export const ADMIN_PASSWORD = cleanEnv(process.env.ADMIN_PASSWORD);
 
 export const SESSION_SECRET =
   cleanEnv(process.env.SESSION_SECRET) ||

@@ -222,7 +222,7 @@ test('a transient 401 never deletes the stored admin login', () => {
   assert.equal(clears.length, 1, 'token cleared only on explicit logout');
   const logoutAt = app.indexOf('async function handleLogout');
   const clearAt = app.indexOf('updateAdminToken(null)');
-  assert.ok(logoutAt > 0 && clearAt > logoutAt && clearAt - logoutAt < 400);
+  assert.ok(logoutAt > 0 && clearAt > logoutAt && clearAt - logoutAt < 700);
   assert.match(app, /const handleUnauthorized = useCallback/);
   assert.match(app, /onUnauthorized=\{handleUnauthorized\}/);
   assert.doesNotMatch(app, /status\.authRequired && !status\.authenticated && storedToken\) \{\s*updateAdminToken/);
@@ -272,7 +272,7 @@ test('admin/devices responsive: single-column mobile, wider desktop grid', () =>
   const app = read('ui', 'src', 'App.tsx');
   assert.match(app, /max-w-\[1200px\]/);
   const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
-  assert.match(devices, /xl:grid-cols-2/);
+  assert.match(devices, /sm:grid-cols-2 xl:grid-cols-3/);
   assert.match(devices, /@container/);
   assert.match(devices, /grid grid-cols-1 gap-2 @sm:grid-cols-2 @lg:grid-cols-3 @5xl:grid-cols-5/);
   // Rate/daily data is cards on narrow cards, tables only when they fit.
@@ -283,4 +283,55 @@ test('admin/devices responsive: single-column mobile, wider desktop grid', () =>
   // Baseline edit collapsed by default with the plain explanation.
   assert.match(devices, /Previous counts before bookmarklet — edit only if wrong/);
   assert.doesNotMatch(devices, /<details[^>]*open[^>]*>\s*<summary[^>]*>\s*Previous counts/);
+});
+
+test('admin is locked until auth status loads; sign-out always clears token', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  // No unlocked Admin flash before /api/auth/status answers, and a failed
+  // status check locks Admin instead of leaving it open.
+  assert.match(app, /const isAdminLocked = !authLoaded \|\| \(authState\.authRequired && !authState\.authenticated\)/);
+  // Sign Out clears the stored token even if /api/logout is unreachable,
+  // and keeps the admin-password warning fields for the login screen.
+  const logoutAt = app.indexOf('async function handleLogout');
+  const logoutBody = app.slice(logoutAt, logoutAt + 700);
+  assert.match(logoutBody, /finally/);
+  assert.match(logoutBody, /updateAdminToken\(null\)/);
+  assert.match(app, /setAuthState\(\(prev\) => \(\{ \.\.\.prev, authRequired: true, authenticated: false \}\)\)/);
+});
+
+test('devices list is a collapsed accordion with search/filter', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  // One expanded device at a time, collapsed by default; summary row has
+  // name, status/online, expiry, today/total work and last seen.
+  assert.match(devices, /const \[expandedDeviceId, setExpandedDeviceId\]/);
+  assert.match(devices, /aria-expanded=\{expanded\}/);
+  assert.ok(devices.includes('setExpandedDeviceId(expanded ? null : deviceId)'));
+  assert.match(devices, /Today \{device\.todayWork\} · Total \{device\.counts\.work\}/);
+  assert.match(devices, /Expires \{device\.expiresAt \? formatDate\(device\.expiresAt\) : 'never'\}/);
+  assert.match(devices, /Last seen \{agoLabel\(device\.lastSeenAgoSeconds\)\}/);
+  // Detail content renders only inside the expanded card, which spans
+  // the full grid row; summary cards grid on desktop, list on mobile.
+  assert.match(devices, /\{expanded && \(/);
+  assert.match(devices, /sm:grid-cols-2 xl:grid-cols-3/);
+  assert.match(devices, /sm:col-span-2 xl:col-span-3/);
+  // Search by name/account + status filter.
+  assert.match(devices, /const \[deviceSearch, setDeviceSearch\]/);
+  assert.match(devices, /const \[deviceStatusFilter, setDeviceStatusFilter\]/);
+  assert.match(devices, /filteredDevices\.map/);
+  // Ranking table collapsed by default too.
+  assert.match(devices, /Progress ranking \(today\)/);
+  assert.doesNotMatch(devices, /<details[^>]*open[^>]*>\s*<summary[^>]*>\s*Progress ranking/);
+});
+
+test('expanded device sections are collapsible, closed except summary stats', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  for (const label of ['User info', 'Account info', 'Sidebar counts', 'Controls']) {
+    assert.ok(devices.includes(`>${label}<`) || devices.includes(label), label);
+  }
+  // Each section is a closed-by-default details (no open attribute on
+  // these summaries); only the stat tiles stay visible when expanded.
+  assert.doesNotMatch(devices, /<details[^>]*\bopen\b[^>]*>\s*<summary[^>]*>\s*(User info|Account info|Sidebar counts|Controls)/);
+  assert.match(devices, /Compact stat tiles/);
+  // Baseline stays its own closed collapsible.
+  assert.match(devices, /Previous counts before bookmarklet — edit only if wrong/);
 });

@@ -7,6 +7,8 @@ export type ThinkingMode = 'off' | 'auto' | 'minimal' | 'low' | 'medium' | 'high
 export interface AuthStatus {
   authRequired: boolean;
   authenticated: boolean;
+  adminPasswordSeparate?: boolean;
+  adminPasswordWarning?: string | null;
 }
 
 export interface ModelLimitRule {
