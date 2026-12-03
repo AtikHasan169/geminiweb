@@ -503,6 +503,11 @@ async function route(req, res) {
   if (method === 'POST' && (pathname === '/api/generate' || pathname === '/api/generate/fast')) {
     if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
     const fast = pathname.endsWith('/fast');
+    // Client disconnect must cancel the backend generation: otherwise
+    // the orphan keeps holding a backend slot for minutes, the queue
+    // backs up behind it, and every retry also dies as "Failed to fetch".
+    const clientCtrl = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) clientCtrl.abort(); });
     try {
       await requireBackend();
       const rawBody = await readBody(req);
@@ -511,7 +516,7 @@ async function route(req, res) {
       );
       const live = await liveModelIds();
       if (parsed.stream) {
-        const stream = await handleGenerateStream(parsed, { fast, liveModels: live.ids });
+        const stream = await handleGenerateStream(parsed, { fast, liveModels: live.ids, signal: clientCtrl.signal });
         await relaySse(stream.response, req, res, { ...cors, ...stream.headers }, (text, thoughts) => {
           usage.recordCompleted(
             stream.activeModel, stream.promptTokens,
@@ -520,9 +525,10 @@ async function route(req, res) {
         });
         return;
       }
-      const { payload, headers } = await handleGenerate(parsed, { fast, liveModels: live.ids });
+      const { payload, headers } = await handleGenerate(parsed, { fast, liveModels: live.ids, signal: clientCtrl.signal });
       sendJson(res, 200, payload, { ...cors, ...headers });
     } catch (err) {
+      if (res.destroyed || res.writableEnded) return;
       if (err.status === 429) {
         sendJson(res, 429, {
           detail: err.message,
@@ -1002,6 +1008,12 @@ const server = http.createServer((req, res) => {
   });
 });
 
+// Node's default requestTimeout (300 s) destroys the socket of any
+// generation still running at 5 minutes — the browser only saw
+// "Failed to fetch". Non-stream generations now carry their own
+// 240 s deadline and answer 504; streams with data flowing may run
+// to Railway's 15-minute ceiling.
+server.requestTimeout = 900_000;
 server.listen(PORT, () => {
   console.log(`[geminiweb] listening on :${PORT} (backend ${BACKEND_VERSION})`);
   // Cold-load cookie + usage state from MongoDB into memory, and start

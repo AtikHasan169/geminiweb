@@ -24,18 +24,18 @@ const server = http.createServer((req, res) => {
   const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
   if (req.url === '/') return send(200, { capabilities: { account_proxy_binding: true } });
   if (req.url === '/admin/api/cookies' && req.method === 'GET') {
-    return send(200, { enabled: pool.length, total: pool.length, items: pool.map((id) => ({ id })) });
+    return send(200, { enabled: pool.filter((e) => e.status !== 'disabled').length, total: pool.length, items: pool });
   }
   if (req.url === '/admin/api/cookies' && req.method === 'POST') {
     adds += 1;
     const id = nextId++;
-    pool.push(id);
+    pool.push({ id });
     return send(200, { id });
   }
   const del = req.url.match(/^\/admin\/api\/cookies\/(\d+)$/);
   if (del && req.method === 'DELETE') {
     deleted.push(Number(del[1]));
-    pool = pool.filter((id) => id !== Number(del[1]));
+    pool = pool.filter((e) => e.id !== Number(del[1]));
     return send(200, { ok: true });
   }
   if (/^\/admin\/api\/cookies\/\d+\/check$/.test(req.url)) {
@@ -130,4 +130,36 @@ test('no MongoDB: ephemeral storage is flagged truthfully', async () => {
   const status = await cookies.initCookieStore({ env: {}, force: true });
   assert.equal(status.ephemeralStorage, true);
   assert.equal(status.storedInMongo, false);
+});
+
+test('disabled pool entry is not trusted as synced; stored cookie is re-added', async () => {
+  const store = resetDeploy(cookies.encodeCookieDoc(storedRecord(), 'test-secret'));
+  pool = [{ id: 99, status: 'disabled' }];
+  nextId = 100;
+  const out = await cookies.syncCookieToBackend({ store, env });
+  assert.equal(out.synced, true);
+  assert.equal(adds, 1, 'disabled entry must trigger a fresh add');
+  assert.deepEqual(pool, [{ id: 100 }], 'disabled entry pruned, enabled entry kept');
+});
+
+test('check-failed sync is retried after the retry window, not synced forever', async () => {
+  const store = resetDeploy(cookies.encodeCookieDoc(storedRecord(), 'test-secret'));
+  process.env.GEMINIWEB_COOKIE_CHECK_RETRY_MS = '60';
+  try {
+    checkOk = false;
+    const first = await cookies.syncCookieToBackend({ store, env });
+    assert.equal(first.synced, true);
+    assert.equal(adds, 1);
+    const immediate = await cookies.syncCookieToBackend({ store, env });
+    assert.equal(immediate.synced, false, 'recent check failure must not re-add on every call');
+    assert.equal(adds, 1);
+    await new Promise((r) => setTimeout(r, 90));
+    checkOk = true;
+    const retried = await cookies.syncCookieToBackend({ store, env });
+    assert.equal(retried.synced, true);
+    assert.equal(adds, 2, 'after the window the stored cookie is re-added and re-checked');
+    assert.equal(pool.length, 1);
+  } finally {
+    delete process.env.GEMINIWEB_COOKIE_CHECK_RETRY_MS;
+  }
 });

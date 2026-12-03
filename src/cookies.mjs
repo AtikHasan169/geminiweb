@@ -272,6 +272,20 @@ let lastSyncFailureAt = 0;
 let lastSyncError = null;
 let lastSyncAt = null;
 let poolSynced = false;
+// A sync whose backend check failed keeps its pool entry (generation may
+// still work) but must not count as synced forever: after the retry
+// window the stored cookie is re-added and re-checked. Trusting the
+// entry by ID presence alone (even disabled) left image generation
+// failing after redeploy with no self-heal.
+let checkFailedCookieId = null;
+let checkFailedAt = 0;
+function cookieCheckRetryMs() {
+  const n = Number(process.env.GEMINIWEB_COOKIE_CHECK_RETRY_MS || 300_000);
+  return Number.isFinite(n) && n >= 0 ? n : 300_000;
+}
+function isEnabledPoolEntry(entry) {
+  return Boolean(entry) && entry.status !== 'disabled' && entry.enabled !== false;
+}
 // Serializes sync/import/clear: concurrent boot + Admin syncs each added a
 // pool entry and pruned the other's, leaving Pool Empty after deploy.
 let cookieOpChain = Promise.resolve();
@@ -307,6 +321,8 @@ export function resetCookieCacheForTests() {
   lastSyncError = null;
   lastSyncAt = null;
   poolSynced = false;
+  checkFailedCookieId = null;
+  checkFailedAt = 0;
   cookieOpChain = Promise.resolve();
 }
 
@@ -455,7 +471,7 @@ export function cookieStatus(extra = {}) {
   };
 }
 
-async function addCookieToBackend(header, authUser, { keepOnCheckFail = false } = {}) {
+async function addCookieToBackend(header, authUser, { keepOnCheckFail = false, checkTimeoutMs = 60_000 } = {}) {
   const setup = readLocalSetup();
   if (!setup) throw Object.assign(new Error('Backend is not configured.'), { status: 500 });
   const statusRes = await fetch(`${setup.origin}/`, { signal: AbortSignal.timeout(5000) });
@@ -484,7 +500,7 @@ async function addCookieToBackend(header, authUser, { keepOnCheckFail = false } 
   }
   let checkData = null;
   try {
-    const checkRes = await adminRequest(`cookies/${id}/check`, { method: 'POST', timeoutMs: 60_000 });
+    const checkRes = await adminRequest(`cookies/${id}/check`, { method: 'POST', timeoutMs: checkTimeoutMs });
     checkData = await checkRes.json().catch(() => ({}));
   } catch (err) {
     checkData = { ok: false, detail: `check timed out: ${err.message}` };
@@ -550,9 +566,7 @@ export async function cookiePoolStatus() {
   try {
     const entries = await listPoolEntries();
     if (!entries) return { poolConfigured: false, poolCount: 0, poolCookieId: null };
-    const enabled = entries.filter(
-      (entry) => entry && entry.status !== 'disabled' && entry.enabled !== false,
-    );
+    const enabled = entries.filter(isEnabledPoolEntry);
     const ours = record?.cookieId != null
       ? enabled.find((entry) => entry.id === record.cookieId)
       : null;
@@ -589,12 +603,23 @@ async function syncCookieToBackendInner(options = {}) {
   if (!readLocalSetup()) return { synced: false, reason: 'backend-not-configured' };
   if (!options.force) {
     try {
-      const ids = await listPoolIds();
-      if (ids && record.cookieId !== null && ids.includes(record.cookieId)) {
-        poolSynced = true;
-        return { synced: false, reason: 'already-in-pool' };
+      const entries = await listPoolEntries();
+      if (!entries) return { synced: false, reason: 'pool-list-unknown' };
+      const ours = record.cookieId !== null
+        ? entries.find((entry) => entry?.id === record.cookieId)
+        : null;
+      if (ours && isEnabledPoolEntry(ours)) {
+        if (checkFailedCookieId === ours.id &&
+            Date.now() - checkFailedAt < cookieCheckRetryMs()) {
+          return { synced: false, reason: 'check-recently-failed' };
+        }
+        if (checkFailedCookieId !== ours.id) {
+          poolSynced = true;
+          return { synced: false, reason: 'already-in-pool' };
+        }
+        // Check failed for this entry and the retry window passed:
+        // fall through and re-add + re-check the stored cookie.
       }
-      if (!ids) return { synced: false, reason: 'pool-list-unknown' };
       // A failed sync (stored cookie rejected upstream) is not retried on
       // every Admin status load; the check call can take a minute.
       if (Date.now() - lastSyncFailureAt < 60_000) {
@@ -608,7 +633,9 @@ async function syncCookieToBackendInner(options = {}) {
   let id;
   let checkFailed = false;
   try {
-    ({ id, checkFailed } = await addCookieToBackend(record.cookie_header, authUser, { keepOnCheckFail: true }));
+    // Cap the check on the sync path: requireBackend() awaits this
+    // before generating, so a 60 s check would eat the generate budget.
+    ({ id, checkFailed } = await addCookieToBackend(record.cookie_header, authUser, { keepOnCheckFail: true, checkTimeoutMs: 20_000 }));
   } catch (err) {
     lastSyncFailureAt = Date.now();
     lastSyncError = mongoErrorMessage(err);
@@ -617,7 +644,15 @@ async function syncCookieToBackendInner(options = {}) {
   lastSyncFailureAt = 0;
   lastSyncAt = new Date().toISOString();
   lastSyncError = checkFailed ? 'Backend check failed; stored cookie kept in pool.' : null;
-  poolSynced = true;
+  if (checkFailed) {
+    checkFailedCookieId = id;
+    checkFailedAt = Date.now();
+    poolSynced = false;
+  } else {
+    checkFailedCookieId = null;
+    checkFailedAt = 0;
+    poolSynced = true;
+  }
   await prunePoolExcept(id);
   const now = new Date().toISOString();
   await persistRecord(
@@ -625,7 +660,7 @@ async function syncCookieToBackendInner(options = {}) {
     { ...options, awaitWrite: false },
   );
   console.log('[cookies] synced stored cookie into backend pool');
-  return { synced: true, cookieId: id };
+  return { synced: true, cookieId: id, checkFailed };
 }
 
 export function syncCookieToBackend(options = {}) {
@@ -744,6 +779,8 @@ async function importCookieInner(body, options = {}) {
     secure_1psidts: psidts,
   }, { ...options, awaitWrite: true });
   poolSynced = true;
+  checkFailedCookieId = null;
+  checkFailedAt = 0;
   lastSyncError = null;
 
   let availableModels = null;
@@ -773,9 +810,12 @@ export async function refreshCookie() {
     // our cookie may not be in it. Re-sync when the pool lost it.
     let inPool = false;
     try {
-      const ids = await listPoolIds();
-      inPool = Boolean(ids && s.cookieId !== null && ids.includes(s.cookieId));
-      if (ids && !inPool && s.cookie_header) {
+      const entries = await listPoolEntries();
+      const ours = entries && s.cookieId !== null
+        ? entries.find((entry) => entry?.id === s.cookieId)
+        : null;
+      inPool = Boolean(ours && isEnabledPoolEntry(ours) && checkFailedCookieId !== ours.id);
+      if (entries && !inPool && s.cookie_header) {
         await syncCookieToBackend({ force: true });
         inPool = true;
       }

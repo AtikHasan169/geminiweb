@@ -241,7 +241,7 @@ export async function ensureBackend() {
 }
 
 // Call the backend's OpenAI-compatible /v1 API (Bearer apiKey).
-export async function backendRequest(pathname, { method = 'GET', body = null, timeoutMs = 0, stream = false } = {}) {
+export async function backendRequest(pathname, { method = 'GET', body = null, timeoutMs = 0, stream = false, signal = null } = {}) {
   const setup = readLocalSetup();
   if (!setup) throw new Error('backend is not configured');
   const headers = {
@@ -255,10 +255,26 @@ export async function backendRequest(pathname, { method = 'GET', body = null, ti
   }
   const init = { method, headers, redirect: 'error' };
   if (payload !== undefined) init.body = payload;
-  if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
-  const res = await fetch(`${setup.baseURL}${pathname}`, init);
-  if (stream) return res;
-  return res;
+  if (stream) {
+    // Stream timeout bounds time-to-headers only; once chunks flow the
+    // caller's relay/cancel owns the body lifetime. A whole-body timeout
+    // would kill long legitimate streams.
+    const ctrl = new AbortController();
+    const timer = timeoutMs > 0
+      ? setTimeout(() => ctrl.abort(new DOMException('The operation timed out.', 'TimeoutError')), timeoutMs)
+      : null;
+    init.signal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
+    try {
+      return await fetch(`${setup.baseURL}${pathname}`, init);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  const signals = [];
+  if (timeoutMs > 0) signals.push(AbortSignal.timeout(timeoutMs));
+  if (signal) signals.push(signal);
+  if (signals.length) init.signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  return fetch(`${setup.baseURL}${pathname}`, init);
 }
 
 // Call the backend's admin API (Bearer adminToken).

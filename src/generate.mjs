@@ -8,7 +8,6 @@
 import { randomUUID } from 'node:crypto';
 import { backendRequest } from './binary.mjs';
 import {
-  BACKEND_REQUEST_TIMEOUT_MS,
   DEFAULT_TEMPORARY,
   MAX_SINGLE_FILE_BYTES,
   MAX_TOTAL_BYTES,
@@ -276,26 +275,67 @@ const BACKEND_CONCURRENCY = (() => {
   const n = Number(process.env.GEMINIWEB_BACKEND_CONCURRENCY || 4);
   return Number.isInteger(n) && n >= 1 && n <= 20 ? n : 4;
 })();
-const SLOT_QUEUE_WAIT_MS = 180_000;
+const SLOT_QUEUE_WAIT_MS = 120_000;
 const SLOT_RETRY_BUDGET_MS = 120_000;
+// Total wall-clock budget for one generation (queue + backend attempts +
+// inner[31] retries). The old per-attempt 570 s backend timeout, stacked
+// with queue wait and retries, ran far past Node's default 300 s
+// requestTimeout and Railway's 5-minute no-data edge limit: the socket
+// was destroyed mid-generation and the browser only saw "Failed to
+// fetch" while the orphan kept holding a backend slot. Bound the whole
+// call and answer a proper 504 instead.
+export function generateDeadlineMs() {
+  const n = Number(process.env.GEMINIWEB_GENERATE_TIMEOUT_MS || 240_000);
+  return Number.isFinite(n) && n >= 1000 ? n : 240_000;
+}
+function generationTimeoutError() {
+  return httpError(504,
+    'Gemini generation timed out. The pooled Google cookie may be expired/invalid or the model is unavailable; check Admin cookie Pool status, or try again / another model.',
+    { code: 'GENERATION_TIMEOUT' });
+}
+function normalizeBackendError(err, signal) {
+  if (signal?.aborted || err?.name === 'AbortError') {
+    return err?.name === 'AbortError' ? err : new DOMException('The operation was aborted.', 'AbortError');
+  }
+  if (err?.name === 'TimeoutError') return generationTimeoutError();
+  return err;
+}
 
 let activeBackendCalls = 0;
 const backendWaiters = [];
 
-function acquireBackendSlot(waitMs) {
+function acquireBackendSlot(waitMs, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  }
   if (activeBackendCalls < BACKEND_CONCURRENCY && backendWaiters.length === 0) {
     activeBackendCalls += 1;
     return Promise.resolve(makeSlotRelease());
   }
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, reject, timer: null };
+    const waiter = { resolve, reject, timer: null, onAbort: null };
+    const settle = () => {
+      clearTimeout(waiter.timer);
+      if (signal && waiter.onAbort) signal.removeEventListener('abort', waiter.onAbort);
+    };
+    waiter.settle = settle;
     waiter.timer = setTimeout(() => {
       const idx = backendWaiters.indexOf(waiter);
       if (idx !== -1) backendWaiters.splice(idx, 1);
+      settle();
       reject(httpError(429,
         'Backend generation queue timed out waiting for a free slot; retry shortly.',
         { code: 'BACKEND_SLOT_QUEUE_TIMEOUT' }));
     }, Math.max(0, waitMs));
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = backendWaiters.indexOf(waiter);
+        if (idx !== -1) backendWaiters.splice(idx, 1);
+        settle();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+    }
     backendWaiters.push(waiter);
   });
 }
@@ -308,7 +348,7 @@ function makeSlotRelease() {
     activeBackendCalls -= 1;
     while (backendWaiters.length > 0 && activeBackendCalls < BACKEND_CONCURRENCY) {
       const waiter = backendWaiters.shift();
-      clearTimeout(waiter.timer);
+      waiter.settle?.();
       activeBackendCalls += 1;
       waiter.resolve(makeSlotRelease());
     }
@@ -360,27 +400,37 @@ function wrapStreamResponse(res, release) {
   });
 }
 
-async function binaryRequest(body, { stream = false, timeoutMs } = {}) {
+async function binaryRequest(body, { stream = false, timeoutMs, deadlineAt, signal = null } = {}) {
   const startedAt = Date.now();
+  const deadline = deadlineAt || startedAt + (timeoutMs || generateDeadlineMs());
   // Callers with a short budget (identity OCR: 20 s) must not queue past
   // the point where their own timeout abandons the call — a queued call
-  // that later runs anyway would burn a slot as an orphan.
-  const waitMs = timeoutMs
-    ? Math.min(SLOT_QUEUE_WAIT_MS, Math.floor(timeoutMs / 2))
-    : SLOT_QUEUE_WAIT_MS;
-  const release = await acquireBackendSlot(waitMs);
+  // that later runs anyway would burn a slot as an orphan. Queue wait is
+  // at most half the remaining budget so generation keeps the rest.
+  const remainingAtStart = deadline - startedAt;
+  if (remainingAtStart <= 0) throw generationTimeoutError();
+  const waitMs = Math.min(SLOT_QUEUE_WAIT_MS, Math.floor(remainingAtStart / 2));
+  const release = await acquireBackendSlot(waitMs, signal);
   let transferred = false;
   try {
-    const retryDeadline = startedAt + (timeoutMs
-      ? Math.max(0, timeoutMs - 2000)
-      : SLOT_RETRY_BUDGET_MS);
+    const retryDeadline = Math.min(deadline - 1000, startedAt + SLOT_RETRY_BUDGET_MS);
     for (let attempt = 0; ; attempt += 1) {
-      const res = await backendRequest('/chat/completions', {
-        method: 'POST',
-        body,
-        timeoutMs: timeoutMs || BACKEND_REQUEST_TIMEOUT_MS,
-        stream,
-      });
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw generationTimeoutError();
+      let res;
+      try {
+        res = await backendRequest('/chat/completions', {
+          method: 'POST',
+          body,
+          // Non-stream: remaining budget covers headers + body read.
+          // Stream: time-to-headers only (see binary.mjs).
+          timeoutMs: remaining,
+          stream,
+          signal,
+        });
+      } catch (err) {
+        throw normalizeBackendError(err, signal);
+      }
       if (res.ok) {
         if (stream) {
           transferred = true;
@@ -451,7 +501,10 @@ export async function withUpstreamRetry(fn, fallbackFn = null) {
   }
 }
 
-export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs }) {
+export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs, deadlineMs, deadlineAt, signal = null }) {
+  // One deadline shared by the first attempt, inner[31] retry and the
+  // fallback model — retries must not each get a fresh 570 s.
+  const deadline = deadlineAt || Date.now() + (timeoutMs || deadlineMs || generateDeadlineMs());
   const attempt = async (id, effort) => {
     const body = { model: id, messages, stream: false };
     if (effort && effort !== 'none') body.reasoning_effort = effort;
@@ -460,8 +513,12 @@ export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode,
         ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
         : { type: 'json_object' };
     }
-    const res = await binaryRequest(body, { timeoutMs });
-    return res.json();
+    const res = await binaryRequest(body, { deadlineAt: deadline, signal });
+    try {
+      return await res.json();
+    } catch (err) {
+      throw normalizeBackendError(err, signal);
+    }
   };
   const baseId = String(modelId || '').replace(/-thinking(-medium)?$/, '');
   const fallbackFn = baseId && baseId !== FALLBACK_BINARY_MODEL
@@ -474,7 +531,7 @@ export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode,
   return withUpstreamRetry(() => attempt(modelId, reasoningEffort), fallbackFn);
 }
 
-export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema }) {
+export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, signal = null }) {
   const body = { model: modelId, messages, stream: true };
   if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
   if (jsonMode) {
@@ -482,7 +539,7 @@ export async function binaryChatStream({ modelId, reasoningEffort, messages, jso
       ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
       : { type: 'json_object' };
   }
-  return binaryRequest(body, { stream: true });
+  return binaryRequest(body, { stream: true, signal });
 }
 
 export function messageTextAndThoughts(openAiResponse) {
@@ -508,6 +565,7 @@ export async function runStatelessGenerate({
   temporary = null,
   liveModels = [],
   timeoutMs,
+  signal = null,
 }) {
   let effectivePrompt = prompt;
   if (jsonMode) {
@@ -526,6 +584,7 @@ export async function runStatelessGenerate({
     ? Boolean(temporary) : DEFAULT_TEMPORARY;
 
   let fallbackModel = null;
+  const deadlineAt = Date.now() + (timeoutMs || generateDeadlineMs());
   const call = async (text, extraMessages = []) => {
     const openAi = await binaryChat({
       modelId: binaryModelId,
@@ -533,7 +592,8 @@ export async function runStatelessGenerate({
       messages: [...openAIMessages(text, images), ...extraMessages],
       jsonMode,
       jsonSchema,
-      timeoutMs,
+      deadlineAt,
+      signal,
     });
     if (openAi?.__fallbackModel) fallbackModel = openAi.__fallbackModel;
     return messageTextAndThoughts(openAi);
@@ -571,7 +631,7 @@ export async function runStatelessGenerate({
 // ---------------------------------------------------------------------------
 // Gateway /api/generate and /api/generate/fast
 // ---------------------------------------------------------------------------
-export async function handleGenerate(parsed, { fast = false, liveModels = [] } = {}) {
+export async function handleGenerate(parsed, { fast = false, liveModels = [], signal = null } = {}) {
   const startedAt = Date.now();
   const promptTokens = estimateTokens(parsed.prompt);
   const reserveTarget = selectTargetModel(
@@ -587,6 +647,7 @@ export async function handleGenerate(parsed, { fast = false, liveModels = [] } =
     jsonSchema: parsed.jsonSchema,
     temporary: parsed.temporary,
     liveModels,
+    signal,
   });
   const headers = usage.recordCompleted(
     gen.model,
@@ -614,7 +675,7 @@ export async function handleGenerate(parsed, { fast = false, liveModels = [] } =
 
 // Streaming superset: relays the binary's OpenAI SSE chunks. Usage is
 // counted from the relayed text by the caller via recordStreamUsage.
-export async function handleGenerateStream(parsed, { fast = false, liveModels = [] } = {}) {
+export async function handleGenerateStream(parsed, { fast = false, liveModels = [], signal = null } = {}) {
   const promptTokens = estimateTokens(parsed.prompt);
   const target = selectTargetModel(parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
   checkReserveOrThrow(target.activeModel, promptTokens);
@@ -636,6 +697,7 @@ export async function handleGenerateStream(parsed, { fast = false, liveModels = 
     messages: openAIMessages(prompt, parsed.images),
     jsonMode: parsed.jsonMode,
     jsonSchema: parsed.jsonSchema,
+    signal,
   });
   return {
     response,

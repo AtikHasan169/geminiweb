@@ -129,11 +129,16 @@ const mock = http.createServer((req, res) => {
       }
       const queued = responseQueue.shift();
       const payload = queued || defaultChatResponse(body);
+      let finished = false;
       const finish = () => {
+        if (finished) return;
+        finished = true;
         activeChats -= 1;
+        if (res.destroyed || res.writableEnded) return;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
       };
+      res.on('close', () => { if (!finished) { finished = true; activeChats -= 1; } });
       if (chatDelayMs > 0) setTimeout(finish, chatDelayMs);
       else finish();
       return;
@@ -533,5 +538,54 @@ test('stream holds its slot until the body is cancelled, then queued work procee
   const outs = await Promise.all(chats);
   assert.equal(outs.length, 4);
   assert.equal(completed, 4);
+  resetMockControls();
+});
+
+test('generation deadline returns 504 instead of hanging past the client timeout', async () => {
+  resetMockControls();
+  chatDelayMs = 400;
+  const started = Date.now();
+  await assert.rejects(() => chat('slow deadline', { deadlineMs: 120 }), (err) => {
+    assert.equal(err.status, 504);
+    assert.match(err.message, /timed out/i);
+    return true;
+  });
+  assert.ok(Date.now() - started < 350, 'deadline must cut the backend call');
+  chatDelayMs = 0;
+  const out = await chat('after deadline');
+  assert.equal(out.choices[0].message.content, 'echo: after deadline');
+  resetMockControls();
+});
+
+test('client abort while queued removes the waiter and never reaches the backend', async () => {
+  resetMockControls();
+  chatDelayMs = 300;
+  const before = chatCalls;
+  const running = [chat('abort fill 1'), chat('abort fill 2'), chat('abort fill 3'), chat('abort fill 4')];
+  await sleep(30);
+  const ctrl = new AbortController();
+  const queued = chat('abort queued', { signal: ctrl.signal });
+  await sleep(30);
+  ctrl.abort();
+  await assert.rejects(() => queued, (err) => err.name === 'AbortError');
+  await Promise.all(running);
+  await sleep(30);
+  assert.equal(chatCalls - before, 4, 'aborted queued call must not run as an orphan');
+  resetMockControls();
+});
+
+test('client abort while running frees the slot promptly', async () => {
+  resetMockControls();
+  chatDelayMs = 400;
+  const ctrl = new AbortController();
+  const started = Date.now();
+  const running = chat('abort running', { signal: ctrl.signal });
+  await sleep(40);
+  ctrl.abort();
+  await assert.rejects(() => running, (err) => err.name === 'AbortError');
+  assert.ok(Date.now() - started < 300, 'abort must cut the backend call');
+  chatDelayMs = 0;
+  const out = await chat('after abort');
+  assert.equal(out.choices[0].message.content, 'echo: after abort');
   resetMockControls();
 });
