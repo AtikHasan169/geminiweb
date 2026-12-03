@@ -911,6 +911,8 @@ for block in msg.content:
   }
 
   const isAdminLocked = !authLoaded || (authState.authRequired && !authState.authenticated);
+  // Website Identity Check is Admin-login only (panel uses device token).
+  const isIdentityLocked = !authLoaded || !authState.authRequired || !authState.authenticated;
 
   const statusLabel = !cookieStatus
     ? liveDiscovered
@@ -1017,6 +1019,7 @@ for block in msg.content:
           <PlaygroundView
             authState={authState}
             adminToken={adminToken}
+            identityLocked={isIdentityLocked}
             models={models}
             liveDiscovered={liveDiscovered}
             loadingModels={loadingModels}

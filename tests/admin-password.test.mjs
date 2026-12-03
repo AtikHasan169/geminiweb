@@ -94,6 +94,43 @@ test('separate: login accepts ADMIN_PASSWORD only, session opens Admin + API', a
   assert.equal(models.status, 200);
 });
 
+test('separate: identity endpoints need admin session or device token, not API key', async () => {
+  const identityPaths = [
+    ['GET', '/api/nid/health'],
+    ['GET', '/api/brn/health'],
+    ['POST', '/api/nid/start'],
+    ['POST', '/api/brn/start'],
+    ['POST', '/api/nid/guess'],
+    ['POST', '/api/brn/guess'],
+    ['POST', '/api/nid/validate'],
+    ['POST', '/api/brn/validate'],
+    ['POST', '/api/nid/epassport'],
+  ];
+  const call = (method, path, headers = {}) => fetch(`${separate.base}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: method === 'POST' ? '{}' : undefined,
+  });
+
+  for (const [method, path] of identityPaths) {
+    assert.equal((await call(method, path)).status, 401, `unauth ${path}`);
+    assert.equal((await call(method, path, bearer(API_KEY))).status, 401, `API key ${path}`);
+    assert.equal((await call(method, path, { 'x-api-key': API_KEY })).status, 401, `x-api-key ${path}`);
+    assert.equal((await call(method, path, bearer(ADMIN_PASS))).status, 401,
+      `admin password without session ${path}`);
+    assert.equal((await call(method, path, bearer('FCP-AAAA-AAAA-AAAA'))).status, 401,
+      `activation key ${path}`);
+  }
+
+  const res = await login(separate.base, ADMIN_PASS);
+  assert.equal(res.status, 200);
+  const { adminToken } = await res.json();
+  assert.equal((await call('GET', '/api/nid/health', bearer(adminToken))).status, 200);
+  assert.equal((await call('GET', '/api/brn/health', bearer(adminToken))).status, 200);
+  const epassport = await call('POST', '/api/nid/epassport', bearer(adminToken));
+  assert.notEqual(epassport.status, 401, 'admin session passes identity gate');
+});
+
 test('separate: auth/status reports separate admin, no warning, unauth admin 401', async () => {
   const status = await (await fetch(`${separate.base}/api/auth/status`)).json();
   assert.equal(status.authRequired, true);

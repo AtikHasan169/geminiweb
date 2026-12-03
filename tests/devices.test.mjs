@@ -358,7 +358,7 @@ async function withServer(fn) {
   try {
     for (let i = 0; i < 50; i += 1) {
       try {
-        const res = await fetch(`${base}/api/nid/health`);
+        const res = await fetch(`${base}/api/health`);
         if (res.ok) break;
       } catch { /* not up yet */ }
       await new Promise((r) => setTimeout(r, 100));
@@ -398,8 +398,22 @@ test('server: admin devices require auth; device routes fail closed without Mong
     assert.equal(status.status, 401);
     assert.equal((await status.json()).code, 'token_invalid');
 
-    // A present-but-invalid device token blocks generate/identity routes;
-    // without the header those routes keep their existing behaviour.
+    // Identity routes require an admin session or valid device token:
+    // no credential and the API key alone are both 401.
+    const unauthIdentity = await fetch(`${base}/api/nid/epassport`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthIdentity.status, 401);
+    const apiKeyIdentity = await fetch(`${base}/api/nid/epassport`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(apiKeyIdentity.status, 401);
+
+    // A present-but-invalid device token blocks generate/identity routes.
     const gen = await fetch(`${base}/api/generate`, {
       method: 'POST',
       headers: { ...auth, 'Content-Type': 'application/json', 'x-device-token': 'garbage' },

@@ -72,7 +72,7 @@ async function withServer(env, fn) {
   try {
     for (let i = 0; i < 50; i++) {
       try {
-        const res = await fetch(`${base}/api/nid/health`);
+        const res = await fetch(`${base}/api/health`);
         if (res.ok) break;
       } catch { /* not up yet */ }
       await new Promise((r) => setTimeout(r, 100));
@@ -192,6 +192,20 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /name_english/);
   assert.match(card, /<details/);
   assert.match(card, /Raw response/);
+  // Website Identity Check is admin-login only: App computes the lock
+  // (including before auth status loads), Playground passes it through,
+  // and the card shows a locked message instead of the check forms.
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /const isIdentityLocked = !authLoaded \|\| !authState\.authRequired \|\| !authState\.authenticated/);
+  assert.match(app, /identityLocked=\{isIdentityLocked\}/);
+  assert.match(pg, /identityLocked/);
+  assert.match(pg, /<IdentityCheckCard adminToken=\{adminToken\} locked=\{identityLocked\} \/>/);
+  assert.match(card, /locked/);
+  assert.match(card, /Identity Check is locked/);
+  assert.match(card, /Log in with the Admin password/);
+  assert.match(card, /API key or activation key alone does not unlock/);
+  // Unlocked calls carry the admin session token.
+  assert.match(card, /Authorization: `Bearer \$\{adminToken\}`/);
 });
 
 test('refresh restores the current view from hash, query, or storage', () => {
@@ -334,4 +348,61 @@ test('expanded device sections are collapsible, closed except summary stats', ()
   assert.match(devices, /Compact stat tiles/);
   // Baseline stays its own closed collapsible.
   assert.match(devices, /Previous counts before bookmarklet — edit only if wrong/);
+});
+
+test('bhata username/mobile/email are masked by default, reveal only in Account info', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+
+  // The mask itself: only the last four alphanumeric characters show;
+  // short values reveal nothing.
+  const maskSource = devices.match(/function maskSensitiveValue[\s\S]*?\n}\n/);
+  assert.ok(maskSource, 'maskSensitiveValue exists');
+  const mask = new Function(
+    `${maskSource[0].replace('(value: string | null | undefined): string | null', '(value)')}; return maskSensitiveValue;`,
+  )();
+  assert.equal(mask('1234567890'), '••••7890');
+  assert.equal(mask('+8801000000000'), '••••0000');
+  assert.equal(mask('person@example.com'), '••••ecom');
+  assert.equal(mask('1234'), '••••');
+  assert.equal(mask(''), null);
+  assert.equal(mask(null), null);
+
+  // Summary/header/ranking/history all share bhataLabel: name, masked
+  // username, role and area only — never the raw username or user id.
+  const labelSource = devices.match(/function bhataLabel[\s\S]*?\n}\n/);
+  assert.ok(labelSource, 'bhataLabel exists');
+  assert.match(labelSource[0], /maskSensitiveValue\(user\.username\)/);
+  assert.match(labelSource[0], /user\.name \|\| user\.fullName/);
+  assert.match(labelSource[0], /user\.role/);
+  assert.match(labelSource[0], /user\.area/);
+  assert.doesNotMatch(labelSource[0], /user\.id/);
+  assert.equal((devices.match(/bhataLabel\(device\.lastBhataUser\)/g) || []).length, 2,
+    'ranking + expanded header use the masked label');
+  assert.match(devices, /bhataLabel\(entry\)/, 'account history uses the masked label');
+
+  // Search matches name/area/role and masked suffixes only; raw sensitive
+  // values are not in the haystack, so search results cannot expose them.
+  const haystack = devices.match(/const haystack = \[[\s\S]*?\]\.filter\(Boolean\)/);
+  assert.ok(haystack, 'search haystack exists');
+  assert.match(haystack[0], /maskSensitiveValue\(device\.lastBhataUser\?\.username\)/);
+  assert.match(haystack[0], /maskSensitiveValue\(device\.lastBhataUser\?\.mobile\)/);
+  assert.match(haystack[0], /maskSensitiveValue\(device\.lastBhataUser\?\.email\)/);
+  assert.doesNotMatch(haystack[0], /^\s*device\.lastBhataUser\?\.(username|mobile|email),$/m);
+
+  // Account info: the three sensitive fields are marked sensitive, shown
+  // masked unless explicitly revealed, with a per-field Show/Hide button.
+  for (const field of ['username', 'mobile', 'email']) {
+    assert.match(devices, new RegExp(`sensitiveField: '${field}'`), field);
+  }
+  assert.match(devices, /revealed \? value : maskSensitiveValue\(value\)/);
+  assert.match(devices, /aria-pressed=\{revealed\}/);
+  assert.match(devices, /\{revealed \? 'Hide' : 'Show'\}/);
+  assert.match(devices, /toggleRevealedAccountField\(revealKey\)/);
+  // Closing Account info or collapsing/changing device hides reveals again.
+  assert.match(devices, /hideRevealedAccountFields\(device\.id\)/);
+  assert.match(devices, /function toggleExpandedDevice[\s\S]*?hideRevealedAccountFields\(\)/);
+  // Name/role/area stay plain visible fields.
+  assert.match(devices, /\{ label: 'Full name'/);
+  assert.match(devices, /\{ label: 'Role'/);
+  assert.match(devices, /\{ label: 'Area'/);
 });

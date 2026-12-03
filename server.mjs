@@ -23,6 +23,7 @@ import {
   authenticate,
   authRequired,
   clearSessionCookieHeader,
+  hasAdminSession,
   issueSessionToken,
   sessionCookieHeader,
 } from './src/auth.mjs';
@@ -295,19 +296,40 @@ async function route(req, res) {
   const readJson = async () => parseJsonBody(await readBody(req));
   const query = Object.fromEntries(url.searchParams);
 
-  // Optional device-token guard: when the bookmarklet panel sends
-  // x-device-token on a generate/identity route it must be a currently
-  // valid device token (invalid/off/expired/replaced -> 403). Requests
-  // without the header keep their existing behaviour untouched.
+  // Device-token guard: when the bookmarklet panel sends x-device-token
+  // on a generate route it must be a currently valid device token
+  // (invalid/off/expired/replaced -> 403).
+  //
+  // Identity routes are stricter: only an Admin login session (website)
+  // or a valid active panel device token may use them. The API key,
+  // either password sent directly, and activation keys alone get 401.
   const deviceToken = req.headers['x-device-token'];
+  const identityPath = /^\/api\/(?:nid|brn)(?:\/|$)/.test(pathname);
   const guardedPath = method === 'POST' && (
     pathname === '/api/generate' || pathname === '/api/generate/fast'
     || pathname === '/v1/chat/completions'
     || pathname === '/v1/messages' || pathname === '/v1/messages/count_tokens'
     || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
-    || /^\/api\/(?:nid|brn)\/(?:start|guess|validate|epassport)$/.test(pathname)
   );
-  if (guardedPath && deviceToken) {
+  if (identityPath) {
+    if (!hasAdminSession(req)) {
+      if (!deviceToken) {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'Identity check requires Admin login or an active panel device.',
+          code: 'unauthorized',
+          detail: 'Identity check requires Admin login or an active panel device.',
+        }, cors);
+        return;
+      }
+      const check = await deviceValidateToken(deviceToken);
+      if (!check.ok) {
+        const status = check.payload.code === 'store_unavailable' ? 503 : 403;
+        sendJson(res, status, check.payload, cors);
+        return;
+      }
+    }
+  } else if (guardedPath && deviceToken) {
     const check = await deviceValidateToken(deviceToken);
     if (!check.ok) {
       const status = check.payload.code === 'store_unavailable' ? 503 : 403;
@@ -1080,7 +1102,7 @@ async function route(req, res) {
     return;
   }
 
-  // -- Identity check (no auth by design) -----------------------------------
+  // -- Identity check (Admin session or panel device token only) ------------
   if (pathname === '/api/nid/health' && method === 'GET') {
     sendJson(res, 200, { ok: true }, cors);
     return;

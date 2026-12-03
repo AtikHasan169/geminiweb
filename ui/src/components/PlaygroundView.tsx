@@ -658,6 +658,7 @@ const PRESET_LABELS: Array<{ id: PresetKey; label: string }> = [
 interface PlaygroundViewProps {
   authState: AuthStatus;
   adminToken?: string | null;
+  identityLocked: boolean;
   models: PublicModelInfo[];
   liveDiscovered: boolean;
   loadingModels: boolean;
@@ -672,6 +673,7 @@ interface PlaygroundViewProps {
 export function PlaygroundView({
   authState,
   adminToken,
+  identityLocked,
   models,
   liveDiscovered,
   loadingModels,
@@ -1580,7 +1582,7 @@ export function PlaygroundView({
         </div>
       </section>
 
-      <IdentityCheckCard />
+      <IdentityCheckCard adminToken={adminToken} locked={identityLocked} />
 
       {/* Unified Split Postman Request / Response Workbench */}
       <div className="grid grid-cols-1 items-stretch divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-[minmax(420px,48%)_1fr] lg:divide-x lg:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0D1320]">

@@ -321,15 +321,35 @@ test('no python-bundle route; identity error shapes + 404/405', async () => {
   const bundle = await fetch(`${BASE}/api/python-bundle`, { headers: auth });
   assert.equal(bundle.status, 404);
 
-  const badJson = await fetch(`${BASE}/api/nid/guess`, {
+  const unauthIdentity = await fetch(`${BASE}/api/nid/guess`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad',
+  });
+  assert.equal(unauthIdentity.status, 401);
+  const apiKeyIdentity = await fetch(`${BASE}/api/nid/guess`, {
+    method: 'POST', headers: jsonAuth, body: '{bad',
+  });
+  assert.equal(apiKeyIdentity.status, 401, 'API key alone does not unlock identity');
+
+  const loginRes = await fetch(`${BASE}/api/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
+  assert.equal(loginRes.status, 200);
+  const { adminToken } = await loginRes.json();
+  const sessionAuth = {
+    Authorization: `Bearer ${adminToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const badJson = await fetch(`${BASE}/api/nid/guess`, {
+    method: 'POST', headers: sessionAuth, body: '{bad',
   });
   assert.equal(badJson.status, 400);
   assert.deepEqual(await badJson.json(),
     { ok: false, error: 'Invalid JSON body.', code: 'bad_request' });
 
   const noSession = await fetch(`${BASE}/api/nid/validate`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: sessionAuth,
     body: JSON.stringify({ nid: '1234567890' }),
   });
   assert.deepEqual(await noSession.json(),

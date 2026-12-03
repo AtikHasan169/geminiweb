@@ -1,5 +1,5 @@
 import { memo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, IdCard, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertCircle, CheckCircle2, IdCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 
 type Method = 'nid-epassport' | 'nid-captcha' | 'brn';
 
@@ -16,12 +16,19 @@ const primaryBtnClass =
 const ghostBtnClass =
   'inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800';
 
-async function postJson(path: string, body?: unknown): Promise<Record<string, unknown>> {
+async function postJson(
+  path: string,
+  body: unknown,
+  adminToken?: string | null,
+): Promise<Record<string, unknown>> {
   let res: Response;
   try {
     res = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
       body: JSON.stringify(body ?? {}),
     });
   } catch {
@@ -133,7 +140,7 @@ function str(value: unknown): string {
   return value === null || value === undefined ? '' : String(value);
 }
 
-function EpassportNidCheck() {
+function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
   const [nid, setNid] = useState('');
   const [dob, setDob] = useState('');
   const [running, setRunning] = useState(false);
@@ -155,7 +162,7 @@ function EpassportNidCheck() {
     }
     setRunning(true);
     try {
-      setData(await postJson('/api/nid/epassport', { nid: cleanNid, dob: dob.trim() }));
+      setData(await postJson('/api/nid/epassport', { nid: cleanNid, dob: dob.trim() }, adminToken));
     } catch (err) {
       setError(err as ApiError);
     } finally {
@@ -221,7 +228,7 @@ function EpassportNidCheck() {
   );
 }
 
-function CaptchaCheck({ kind }: { kind: 'nid' | 'brn' }) {
+function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: string | null }) {
   const isNid = kind === 'nid';
   const numberLabel = isNid ? 'NID number' : 'BRN number';
   const [number, setNumber] = useState('');
@@ -243,7 +250,7 @@ function CaptchaCheck({ kind }: { kind: 'nid' | 'brn' }) {
     setData(null);
     setStarting(true);
     try {
-      const started = await postJson(`/api/${kind}/start`);
+      const started = await postJson(`/api/${kind}/start`, {}, adminToken);
       const sid = str(started.session_id);
       setSessionId(sid);
       setCaptchaImage(str(started.captcha_image));
@@ -251,7 +258,7 @@ function CaptchaCheck({ kind }: { kind: 'nid' | 'brn' }) {
       captchaRef.current = '';
       if (sid) {
         setGuessing(true);
-        postJson(`/api/${kind}/guess`, { session_id: sid })
+        postJson(`/api/${kind}/guess`, { session_id: sid }, adminToken)
           .then((guess) => {
             const value = str(guess.captcha_guess);
             if (value && captchaRef.current === '') setCaptcha(value);
@@ -300,7 +307,7 @@ function CaptchaCheck({ kind }: { kind: 'nid' | 'brn' }) {
         captcha: captcha.trim(),
       };
       body[isNid ? 'nid' : 'brn'] = cleanNumber;
-      setData(await postJson(`/api/${kind}/validate`, body));
+      setData(await postJson(`/api/${kind}/validate`, body, adminToken));
     } catch (err) {
       setError(err as ApiError);
     } finally {
@@ -431,8 +438,16 @@ const METHODS: Array<{ id: Method; label: string }> = [
   { id: 'brn', label: 'BRN (captcha)' },
 ];
 
-// Memoized: no props, so playground stream updates must not re-render it.
-export const IdentityCheckCard = memo(function IdentityCheckCard() {
+// Memoized on lock/token props, so playground stream updates must not
+// re-render it. Website use is Admin-login only; the panel uses its
+// device token against the same endpoints.
+export const IdentityCheckCard = memo(function IdentityCheckCard({
+  adminToken,
+  locked,
+}: {
+  adminToken?: string | null;
+  locked: boolean;
+}) {
   const [method, setMethod] = useState<Method>('nid-epassport');
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#0D1320]">
@@ -448,6 +463,7 @@ export const IdentityCheckCard = memo(function IdentityCheckCard() {
             </p>
           </div>
         </div>
+        {!locked && (
         <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-slate-200/80 bg-slate-100 p-1 dark:border-slate-800 dark:bg-[#070B12]">
           {METHODS.map((item) => (
             <button
@@ -464,10 +480,24 @@ export const IdentityCheckCard = memo(function IdentityCheckCard() {
             </button>
           ))}
         </div>
+        )}
       </div>
-      {method === 'nid-epassport' && <EpassportNidCheck />}
-      {method === 'nid-captcha' && <CaptchaCheck kind="nid" />}
-      {method === 'brn' && <CaptchaCheck kind="brn" />}
+      {locked ? (
+        <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-sm text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
+          <Lock className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            <strong>Identity Check is locked.</strong> Log in with the Admin password to use it
+            on the website. The API key or activation key alone does not unlock it; activated
+            panel devices can still check from the panel.
+          </span>
+        </div>
+      ) : (
+        <>
+          {method === 'nid-epassport' && <EpassportNidCheck adminToken={adminToken} />}
+          {method === 'nid-captcha' && <CaptchaCheck kind="nid" adminToken={adminToken} />}
+          {method === 'brn' && <CaptchaCheck kind="brn" adminToken={adminToken} />}
+        </>
+      )}
     </section>
   );
 });

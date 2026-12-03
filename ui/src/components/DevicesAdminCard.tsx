@@ -184,10 +184,22 @@ function agoLabel(seconds: number | null): string {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
+type SensitiveAccountField = 'username' | 'mobile' | 'email';
+
+// Bhata usernames can be NID-like, so sensitive account values are masked
+// by default everywhere in Admin. Only the last four alphanumeric
+// characters remain visible; very short values are hidden completely.
+function maskSensitiveValue(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const compact = String(value).trim().replace(/[^a-zA-Z0-9]/g, '');
+  if (compact.length <= 4) return '••••';
+  return `••••${compact.slice(-4)}`;
+}
+
 function bhataLabel(user: BhataUser | null): string {
   if (!user) return 'unknown account';
-  const parts = [user.name || user.fullName, user.username,
-    user.id ? `id ${user.id}` : null, user.role].filter(Boolean);
+  const parts = [user.name || user.fullName, maskSensitiveValue(user.username),
+    user.role, user.area].filter(Boolean);
   return parts.length ? parts.join(' · ') : 'unknown account';
 }
 
@@ -234,8 +246,36 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   const [expandedDeviceId, setExpandedDeviceId] = useState<string | null>(() => readExpandedDevice());
   const [deviceSearch, setDeviceSearch] = useState('');
   const [deviceStatusFilter, setDeviceStatusFilter] = useState('all');
+  // Explicit per-field reveals inside Account info only. The value is part
+  // of the in-memory key so a changed account is masked again by default.
+  const [revealedAccountFields, setRevealedAccountFields] = useState<Set<string>>(new Set());
+
+  function revealedAccountFieldKey(
+    deviceId: string,
+    field: SensitiveAccountField,
+    value: string,
+  ): string {
+    return `${deviceId}:${field}:${value}`;
+  }
+
+  function toggleRevealedAccountField(key: string) {
+    setRevealedAccountFields((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function hideRevealedAccountFields(deviceId?: string) {
+    setRevealedAccountFields((prev) => {
+      if (!deviceId) return new Set();
+      return new Set([...prev].filter((key) => !key.startsWith(`${deviceId}:`)));
+    });
+  }
 
   function toggleExpandedDevice(deviceId: string, expanded: boolean) {
+    hideRevealedAccountFields();
     setExpandedDeviceId(expanded ? null : deviceId);
     const next = expanded ? null : deviceId;
     try {
@@ -407,10 +447,14 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
       device.name,
       device.lastBhataUser?.name,
       device.lastBhataUser?.fullName,
-      device.lastBhataUser?.username,
+      maskSensitiveValue(device.lastBhataUser?.username),
+      maskSensitiveValue(device.lastBhataUser?.mobile),
+      maskSensitiveValue(device.lastBhataUser?.email),
+      device.lastBhataUser?.role,
       device.lastBhataUser?.area,
       device.lastBhataUser?.union,
       device.lastBhataUser?.upazila,
+      device.lastBhataUser?.district,
     ].filter(Boolean).join(' ').toLowerCase();
     return haystack.includes(q);
   });
@@ -560,13 +604,13 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
               aria-label="Search devices by name or bhata account"
               placeholder="Search name / bhata user / area…"
               value={deviceSearch}
-              onChange={(e) => setDeviceSearch(e.target.value)}
+              onChange={(e) => { hideRevealedAccountFields(); setDeviceSearch(e.target.value); }}
               className={inputClass}
             />
             <select
               aria-label="Filter devices by status"
               value={deviceStatusFilter}
-              onChange={(e) => setDeviceStatusFilter(e.target.value)}
+              onChange={(e) => { hideRevealedAccountFields(); setDeviceStatusFilter(e.target.value); }}
               className={inputClass}
             >
               <option value="all">All statuses</option>
@@ -768,7 +812,12 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                   </details>
 
                   {/* Account info (collapsible) */}
-                  <details className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]">
+                  <details
+                    className="group rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]"
+                    onToggle={(e) => {
+                      if (!e.currentTarget.open) hideRevealedAccountFields(device.id);
+                    }}
+                  >
                     <summary className="flex min-h-[44px] cursor-pointer items-center justify-between text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
                       Account info
                       <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
@@ -776,32 +825,56 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     <div className="pb-3">
                     <dl className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-3">
                       {([
-                        ['Username', device.lastBhataUser?.username],
-                        ['Full name', device.lastBhataUser?.fullName || device.lastBhataUser?.name],
-                        ['User ID', device.lastBhataUser?.id],
-                        ['Mobile', device.lastBhataUser?.mobile],
-                        ['Email', device.lastBhataUser?.email],
-                        ['Role', device.lastBhataUser?.role],
-                        ['Area', device.lastBhataUser?.area],
-                        ['Union', device.lastBhataUser?.union],
-                        ['Upazila', device.lastBhataUser?.upazila],
-                        ['District', device.lastBhataUser?.district],
-                      ] as [string, string | null | undefined][]).map(([label, value]) => (
+                        { label: 'Username', value: device.lastBhataUser?.username, sensitiveField: 'username' },
+                        { label: 'Full name', value: device.lastBhataUser?.fullName || device.lastBhataUser?.name },
+                        { label: 'User ID', value: device.lastBhataUser?.id },
+                        { label: 'Mobile', value: device.lastBhataUser?.mobile, sensitiveField: 'mobile' },
+                        { label: 'Email', value: device.lastBhataUser?.email, sensitiveField: 'email' },
+                        { label: 'Role', value: device.lastBhataUser?.role },
+                        { label: 'Area', value: device.lastBhataUser?.area },
+                        { label: 'Union', value: device.lastBhataUser?.union },
+                        { label: 'Upazila', value: device.lastBhataUser?.upazila },
+                        { label: 'District', value: device.lastBhataUser?.district },
+                      ] as {
+                        label: string;
+                        value: string | null | undefined;
+                        sensitiveField?: SensitiveAccountField;
+                      }[]).map(({ label, value, sensitiveField }) => {
+                        const revealKey = sensitiveField && value
+                          ? revealedAccountFieldKey(device.id, sensitiveField, value)
+                          : null;
+                        const revealed = revealKey ? revealedAccountFields.has(revealKey) : false;
+                        const displayValue = sensitiveField
+                          ? (revealed ? value : maskSensitiveValue(value))
+                          : value;
+                        return (
                         <div
                           key={label}
                           className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-[#111827]"
                         >
-                          <dt className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
-                            {label}
+                          <dt className="flex items-center justify-between gap-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                            <span>{label}</span>
+                            {revealKey && (
+                              <button
+                                type="button"
+                                aria-label={`${revealed ? 'Hide' : 'Show'} ${label.toLowerCase()}`}
+                                aria-pressed={revealed}
+                                onClick={() => toggleRevealedAccountField(revealKey)}
+                                className="inline-flex min-h-[32px] shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold tracking-normal text-slate-700 normal-case shadow-sm transition-colors hover:border-emerald-400 hover:text-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-400 dark:hover:text-emerald-300"
+                              >
+                                {revealed ? 'Hide' : 'Show'}
+                              </button>
+                            )}
                           </dt>
                           <dd className="mt-0.5 text-[13px] font-medium break-words [overflow-wrap:anywhere] text-slate-800 dark:text-slate-100">
-                            {value || '—'}
+                            {displayValue || '—'}
                           </dd>
                         </div>
-                      ))}
+                        );
+                      })}
                     </dl>
                   {device.bhataAccountHistory.length > 1 && (
-                    <p className="text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
+                    <p className="mt-3 text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
                       Account history:{' '}
                       {device.bhataAccountHistory.map((entry) =>
                         `${bhataLabel(entry)} (${formatDate(entry.firstSeenAt)} – ${formatDate(entry.lastSeenAt)})`,

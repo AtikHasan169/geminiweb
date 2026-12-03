@@ -166,6 +166,23 @@ export function requireAuth(req, url) {
   return a.authenticated ? null : a;
 }
 
+// Identity Check on the website is Admin-login only: a valid issued
+// session token (Bearer, cookie, or X-Admin-Token) is required. The API
+// key, either password sent directly, and activation keys never count
+// as an admin session.
+export function hasAdminSession(req) {
+  const headers = req.headers || {};
+  const cookies = parseCookies(headers.cookie || headers.Cookie || '');
+  const candidates = [cookies.gateway_session || ''];
+  const authHeader = headers.authorization || headers.Authorization || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    candidates.push(authHeader.slice(7).trim());
+  }
+  const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';
+  if (adminToken) candidates.push(String(adminToken).trim());
+  return candidates.some((token) => token && verifySessionToken(token));
+}
+
 function isHttps(req) {
   if (!req) return false;
   const proto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();

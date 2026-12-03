@@ -23,20 +23,21 @@ whole point — the Python reimplementation's image path hangs.
 | `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
 | `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
-| `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
-| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
+| `GET /api/nid/health`, `POST /api/nid/start\|guess\|validate`, `GET /api/brn/health`, `POST /api/brn/start\|guess\|validate` | NID/BRN identity check (Admin session or valid panel `x-device-token` only; stateless HMAC sessions, OCR via the wrapper itself) |
+| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate keys (shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 
 Auth: `APP_PASSWORD` is the API/panel key (`Authorization: Bearer`,
-`X-API-Key` / `x-goog-api-key`, `?key=`) for generate/models/identity
-only. `ADMIN_PASSWORD` is the Admin login (`POST /api/login` →
-`gateway_session` cookie / session token, also accepted as
-`X-Admin-Token`); an admin session can also use the API. When
+`X-API-Key` / `x-goog-api-key`, `?key=`) for generate/models only — it
+does not unlock Identity Check. `ADMIN_PASSWORD` is the Admin login
+(`POST /api/login` → `gateway_session` cookie / session token, also
+accepted as `X-Admin-Token`); an admin session can also use the API
+and website Identity Check. Identity endpoints accept only that admin
+session or a valid active panel `x-device-token`. When
 `ADMIN_PASSWORD` is unset the API key still opens Admin (legacy) and
-`/api/auth/status` + the Admin UI warn to set it. When neither is set,
-no auth is required.
+`/api/auth/status` + the Admin UI warn to set it.
 
 ## e-Passport NID check
 

@@ -4,14 +4,17 @@ import assert from 'node:assert/strict';
 
 process.env.APP_PASSWORD = 'test-password-123';
 
-const { authRequired, authenticate, issueSessionToken, verifySessionToken, sessionCookieHeader } =
-  await import('../src/auth.mjs');
+const {
+  authRequired, authenticate, hasAdminSession, issueSessionToken,
+  verifySessionToken, sessionCookieHeader,
+} = await import('../src/auth.mjs');
 
-function req({ auth, apiKey, cookie, query } = {}) {
+function req({ auth, apiKey, cookie, query, adminToken } = {}) {
   const headers = {};
   if (auth) headers.authorization = auth;
   if (apiKey) headers['x-api-key'] = apiKey;
   if (cookie) headers.cookie = cookie;
+  if (adminToken) headers['x-admin-token'] = adminToken;
   const url = query ? new URL(`http://x/?${query}`) : null;
   return { headers, url };
 }
@@ -33,6 +36,18 @@ test('session token round-trips and is accepted as Bearer + cookie', () => {
   assert.equal(verifySessionToken(token), true);
   assert.equal(authenticate(req({ auth: `Bearer ${token}` })).authenticated, true);
   assert.equal(authenticate(req({ cookie: `gateway_session=${encodeURIComponent(token)}` })).authenticated, true);
+});
+
+test('admin session check accepts session tokens only, never API/password keys', () => {
+  const token = issueSessionToken();
+  assert.equal(hasAdminSession(req({ auth: `Bearer ${token}` })), true);
+  assert.equal(hasAdminSession(req({ cookie: `gateway_session=${encodeURIComponent(token)}` })), true);
+  assert.equal(hasAdminSession(req({ adminToken: token })), true);
+  assert.equal(hasAdminSession(req({ auth: 'Bearer test-password-123' })), false);
+  assert.equal(hasAdminSession(req({ apiKey: 'test-password-123' })), false);
+  assert.equal(hasAdminSession(req({ query: 'key=test-password-123' })), false);
+  assert.equal(hasAdminSession(req({ auth: 'Bearer FCP-AAAA-AAAA-AAAA' })), false);
+  assert.equal(hasAdminSession(req({})), false);
 });
 
 test('tampered and malformed tokens are rejected', () => {
