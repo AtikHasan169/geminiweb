@@ -448,6 +448,14 @@ async function binaryRequest(body, { stream = false, timeoutMs, deadlineAt, sign
       err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
       err.code = err.status === 401 || err.status === 403
         ? 'GOOGLE_COOKIES_INVALID' : 'GENERATION_ERROR';
+      if (/no SNlM0e in page|cookie expired or not signed in/i.test(message)) {
+        // Backend pool holds an account but Google no longer accepts the
+        // stored snapshot (rotated out / device-bound session). No code
+        // path can revive it: rotation read-back does not exist in the
+        // backend admin API, so say exactly what the user must do.
+        err.message = 'Pooled Google cookie expired or not signed in. Paste a fresh full cookie in Admin -> Cookie pool (image extraction needs a signed-in account).';
+        err.code = 'GOOGLE_COOKIES_INVALID';
+      }
       if (!isBackendSlotFullError(err)) throw err;
       const delay = slotRetryDelayMs(attempt);
       if (Date.now() + delay > retryDeadline) throw err;

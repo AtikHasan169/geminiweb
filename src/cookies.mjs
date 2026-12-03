@@ -632,10 +632,11 @@ async function syncCookieToBackendInner(options = {}) {
   const authUser = record.authUser ? Number.parseInt(record.authUser, 10) : 0;
   let id;
   let checkFailed = false;
+  let checkDetail = '';
   try {
     // Cap the check on the sync path: requireBackend() awaits this
     // before generating, so a 60 s check would eat the generate budget.
-    ({ id, checkFailed } = await addCookieToBackend(record.cookie_header, authUser, { keepOnCheckFail: true, checkTimeoutMs: 20_000 }));
+    ({ id, checkFailed, detail: checkDetail } = await addCookieToBackend(record.cookie_header, authUser, { keepOnCheckFail: true, checkTimeoutMs: 20_000 }));
   } catch (err) {
     lastSyncFailureAt = Date.now();
     lastSyncError = mongoErrorMessage(err);
@@ -643,7 +644,7 @@ async function syncCookieToBackendInner(options = {}) {
   }
   lastSyncFailureAt = 0;
   lastSyncAt = new Date().toISOString();
-  lastSyncError = checkFailed ? 'Backend check failed; stored cookie kept in pool.' : null;
+  lastSyncError = checkFailed ? `Backend check failed${checkDetail ? `: ${checkDetail}` : ''}; stored cookie kept in pool. Paste a fresh cookie in Admin if it says expired/not signed in.` : null;
   if (checkFailed) {
     checkFailedCookieId = id;
     checkFailedAt = Date.now();

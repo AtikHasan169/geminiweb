@@ -44,6 +44,7 @@ let activeChats = 0;
 let maxActiveChats = 0;
 let transientSlot429 = 0;
 let transient500 = 0;
+let transientExpiredCookie = 0;
 let streamHold = false;
 let heldStreamRes = null;
 const SLOT_429 = 'direct IP slot full: concurrent limit reached (configure proxies to scale)';
@@ -54,6 +55,7 @@ function resetMockControls() {
   maxActiveChats = 0;
   transientSlot429 = 0;
   transient500 = 0;
+  transientExpiredCookie = 0;
   streamHold = false;
   heldStreamRes = null;
 }
@@ -95,6 +97,12 @@ const mock = http.createServer((req, res) => {
         transientSlot429 -= 1;
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: SLOT_429 } }));
+        return;
+      }
+      if (transientExpiredCookie > 0) {
+        transientExpiredCookie -= 1;
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'upstream error: cookie \u6c60\u91cc 1 \u4e2a\u8d26\u53f7\u90fd\u4e0d\u53ef\u7528\uff08\u6700\u540e\u4e00\u4e2a\uff1ano SNlM0e in page (cookie expired or not signed in)\uff09' } }));
         return;
       }
       if (transient500 > 0) {
@@ -587,5 +595,17 @@ test('client abort while running frees the slot promptly', async () => {
   chatDelayMs = 0;
   const out = await chat('after abort');
   assert.equal(out.choices[0].message.content, 'echo: after abort');
+  resetMockControls();
+});
+
+test('expired pooled cookie error maps to clear re-paste guidance', async () => {
+  resetMockControls();
+  transientExpiredCookie = 1;
+  await assert.rejects(() => chat('expired cookie'), (err) => {
+    assert.equal(err.code, 'GOOGLE_COOKIES_INVALID');
+    assert.match(err.message, /expired or not signed in/i);
+    assert.match(err.message, /Admin.*Cookie pool/i);
+    return true;
+  });
   resetMockControls();
 });
