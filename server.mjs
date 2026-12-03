@@ -25,6 +25,14 @@ import {
   sessionCookieHeader,
 } from './src/auth.mjs';
 import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
+import {
+  backendStateStatus,
+  backupBackendState,
+  scheduleBackendStateBackup,
+  setBackendStatePoolCheck,
+  startBackendStateWorker,
+  stopBackendStateWorker,
+} from './src/backend-state.mjs';
 import { clearCookie, cookiePoolStatus, cookieStatus, ensureCookieInPool, flushCookieWrites, importCookie, initCookieStore, refreshCookie, syncCookieToBackend } from './src/cookies.mjs';
 import {
   checkReserveOrThrow,
@@ -89,6 +97,10 @@ function staticDir() {
 // ---------------------------------------------------------------------------
 let backendReady = false;
 let backendStartAttempt = null;
+// Pool reality for snapshot eligibility (local backend only, no Mongo).
+setBackendStatePoolCheck(async () => (
+  backendReady ? cookiePoolStatus() : { poolCount: null }
+));
 
 function kickBackendStart() {
   if (backendStartAttempt) return backendStartAttempt;
@@ -100,6 +112,9 @@ function kickBackendStart() {
       try { await syncCookieToBackend(); } catch (err) {
         console.error('[cookies] stored-cookie sync failed:', err.message);
       }
+      // First snapshot after a seed/restore, in the background: from
+      // here the rotated pool state lives in MongoDB, not the volume.
+      scheduleBackendStateBackup('seed-sync');
       return true;
     })
     .catch((err) => {
@@ -441,7 +456,7 @@ async function route(req, res) {
       try { await syncCookieToBackend(); } catch { /* status shows pool reality */ }
       pool = await cookiePoolStatus();
     }
-    sendJson(res, 200, cookieStatus(pool), cors);
+    sendJson(res, 200, cookieStatus({ ...pool, backendState: backendStateStatus() }), cors);
     return;
   }
   if (method === 'POST' && pathname === '/api/admin/cookies') {
@@ -467,7 +482,11 @@ async function route(req, res) {
       await requireBackend();
       const result = await importCookie(body);
       liveCache = { ids: null, at: 0 };
-      sendJson(res, 200, result, cors);
+      // Paste is the moment a fresh pool exists: snapshot it to MongoDB
+      // before answering (best-effort; status reports the outcome), so
+      // an immediate redeploy restores it without a volume.
+      await backupBackendState({ reason: 'paste', poolNonEmpty: true });
+      sendJson(res, 200, { ...result, backendState: backendStateStatus() }, cors);
     } catch (err) {
       const extra = err.code === 'GOOGLE_COOKIES_INVALID' ? { code: err.code } : {};
       sendError(res, errorStatus(err), errorDetail(err), extra, cors);
@@ -479,7 +498,8 @@ async function route(req, res) {
     try {
       await requireBackend();
       const result = await refreshCookie();
-      sendJson(res, 200, result, cors);
+      await backupBackendState({ reason: 'cookie-check' });
+      sendJson(res, 200, { ...result, backendState: backendStateStatus() }, cors);
     } catch (err) {
       const extra = err.code === 'GOOGLE_COOKIES_INVALID' ? { code: err.code } : {};
       sendError(res, errorStatus(err), errorDetail(err), extra, cors);
@@ -491,7 +511,9 @@ async function route(req, res) {
     try {
       const result = await clearCookie();
       liveCache = { ids: null, at: 0 };
-      sendJson(res, 200, result, cors);
+      // Explicit clear must not resurrect from the snapshot on redeploy.
+      await backupBackendState({ reason: 'clear', allowEmptyPool: true });
+      sendJson(res, 200, { ...result, backendState: backendStateStatus() }, cors);
     } catch (err) {
       sendError(res, errorStatus(err), errorDetail(err), {}, cors);
     }
@@ -529,7 +551,7 @@ async function route(req, res) {
   if (method === 'GET' && pathname === '/api/backend/status') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const backend = await backendStatus();
-    sendJson(res, 200, { ...backend, version: backend.version || BACKEND_VERSION, ready: backendReady }, cors);
+    sendJson(res, 200, { ...backend, version: backend.version || BACKEND_VERSION, ready: backendReady, backendState: backendStateStatus() }, cors);
     return;
   }
 
@@ -676,6 +698,7 @@ async function route(req, res) {
       const live = await liveModelIds();
       if (parsed.stream) {
         const stream = await handleGenerateStream(parsed, { fast, liveModels: live.ids, signal: clientCtrl.signal });
+        scheduleBackendStateBackup('generate');
         await relaySse(stream.response, req, res, { ...cors, ...stream.headers }, (text, thoughts) => {
           usage.recordCompleted(
             stream.activeModel, stream.promptTokens,
@@ -1184,6 +1207,9 @@ server.listen(PORT, () => {
   // the Go backend in the background; the API stays up regardless.
   kickStorageInit();
   kickBackendStart();
+  // Upload backend DB rotations to MongoDB in the background (60 s);
+  // normal requests never hit MongoDB for cookie state.
+  startBackendStateWorker();
   // Keep the e-Passport portal session alive in-process (refresh before
   // access-token expiry, on the check queue); no separate cron service.
   startEpassportTokenWorker();
@@ -1192,8 +1218,17 @@ server.listen(PORT, () => {
 function shutdown(signal) {
   console.log(`[geminiweb] ${signal} — shutting down`);
   stopEpassportTokenWorker();
+  stopBackendStateWorker();
+  // Best-effort final snapshot while the backend (pool check + WAL) is
+  // still up; bounded so shutdown never hangs on MongoDB.
+  const finalSnapshot = backupBackendState({ reason: 'shutdown' }).catch(() => {});
   server.close(async () => {
-    try { await Promise.all([usage.flushPersist(), flushCookieWrites()]); } catch { /* ignore */ }
+    try {
+      await Promise.race([
+        Promise.all([usage.flushPersist(), flushCookieWrites(), finalSnapshot]),
+        new Promise((r) => setTimeout(r, 4000)),
+      ]);
+    } catch { /* ignore */ }
     stopBackend();
     process.exit(0);
   });

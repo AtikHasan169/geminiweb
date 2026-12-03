@@ -952,6 +952,17 @@ for block in msg.content:
                       Last keep-alive: {new Date(cookieStatus.lastRefreshedAt).toLocaleString()}
                     </span>
                   )}
+                  {cookieStatus?.backendState && (
+                    <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                      Backend DB in MongoDB:{' '}
+                      {cookieStatus.backendState.snapshotPresent
+                        ? `snapshot ${cookieStatus.backendState.lastBackupAt || cookieStatus.backendState.snapshotUpdatedAt ? new Date((cookieStatus.backendState.lastBackupAt || cookieStatus.backendState.snapshotUpdatedAt) as string).toLocaleString() : 'present'}${cookieStatus.backendState.lastRestoreAt ? ` · restored ${new Date(cookieStatus.backendState.lastRestoreAt).toLocaleString()}` : ''}`
+                        : 'no snapshot yet'}
+                      {cookieStatus.backendState.lastError
+                        ? ` · ${cookieStatus.backendState.lastError}`
+                        : ''}
+                    </span>
+                  )}
                 </div>
 
                 {cookieStatus?.storedInMongo && cookieStatus?.decryptOk === false && (

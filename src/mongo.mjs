@@ -98,6 +98,23 @@ export function encryptJsonBlob(value, secret) {
 }
 
 export function decryptJsonBlob(blob, secret) {
+  return JSON.parse(decryptBytesBlob(blob, secret).toString('utf8'));
+}
+
+// Same AES-256-GCM blob shape for binary payloads (backend DB snapshot).
+export function encryptBytesBlob(bytes, secret) {
+  const key = crypto.createHash('sha256').update(String(secret), 'utf8').digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.from(bytes)),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, ciphertext]).toString('base64');
+}
+
+export function decryptBytesBlob(blob, secret) {
   const raw = Buffer.from(String(blob), 'base64');
   if (raw.length < 12 + 16) throw new Error('blob too short');
   const iv = raw.subarray(0, 12);
@@ -106,8 +123,7 @@ export function decryptJsonBlob(blob, secret) {
   const key = crypto.createHash('sha256').update(String(secret), 'utf8').digest();
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
-  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return JSON.parse(plaintext.toString('utf8'));
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
 // Legacy geminiwebapi cookie_store payload ("STD1:" + urlsafe-base64

@@ -24,6 +24,7 @@ import {
   UPSTREAM_LINUX_X64_SHA256,
   dataPath,
 } from './config.mjs';
+import { restoreBackendState } from './backend-state.mjs';
 
 const CONFIG_NAME = 'config.json';
 const SECRETS_NAME = 'secrets.json';
@@ -213,7 +214,7 @@ async function waitForUp(setup, timeoutMs = BACKEND_START_TIMEOUT_MS) {
 
 // Ensure the backend binary is downloaded and running. Idempotent; concurrent
 // callers share one in-flight attempt.
-export async function ensureBackend() {
+export async function ensureBackend(options = {}) {
   if (ensurePromise) return ensurePromise;
   ensurePromise = (async () => {
     await ensureBinary();
@@ -221,10 +222,21 @@ export async function ensureBackend() {
     const local = readLocalSetup();
     if (!local) throw new Error('backend setup could not be read');
     const state = await backendState(local);
-    if (state === 'up') return local;
+    if (state === 'up') {
+      // Already running on this DB: load snapshot metadata only, never
+      // swap DB files under a live backend.
+      await restoreBackendState({ ...options.backendState, backendRunning: true });
+      return local;
+    }
     if (state === 'foreign') {
       throw new Error(`${local.origin} is already used by another service; change "port" in config.json`);
     }
+    // Cold start: download the backend DB state (rotated cookie pool)
+    // from MongoDB into the ephemeral data dir BEFORE spawning, so the
+    // backend starts from it. Absent/corrupt snapshot or unreachable
+    // MongoDB never blocks the spawn: the cookie-record seed sync in
+    // server.mjs remains the fallback.
+    await restoreBackendState(options.backendState || {});
     child = spawnBackend(local);
     const up = await waitForUp(local);
     if (!up) {

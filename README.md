@@ -65,6 +65,9 @@ Configuration: in Railway, set only these variables for this route (see
 
 - `MONGODB_URI` — **required** for MongoDB storage. Holds ALL gateway
   state: the Google cookie record (`cookie_sessions/active_session`),
+  the backend DB snapshot (`backend_state/gemini_db_snapshot`, the
+  Go backend's `gemini.db` with the Google-rotated cookie pool,
+  gzip + AES-256-GCM encrypted),
   usage counters + limits config (`usage_limits/gateway_usage_state`),
   and the e-Passport panel configuration and session state
   (`epassport_session`, documents `config` and `active_session`). `MONGO_URI` / `MONGODB_URL` are also accepted, as
@@ -94,11 +97,19 @@ the env value applies when the panel field is empty.
 
 MongoDB is a cold-start load + write-back store for everything, not a
 per-request database hit: the cookie record and usage state are loaded
-once into memory at boot (the stored cookie is re-synced into the
-backend pool when the pool does not already hold it), reads and the
-generate hot path use the in-memory cache only, usage counters are
-written back debounced in the background, and admin cookie save/delete
-and usage config/reset await their write. An existing file store
+once into memory at boot, and the backend DB snapshot is downloaded
+into the ephemeral data dir (`/tmp/geminiweb-data` in the Docker image)
+before the backend spawns, so the pool starts with the latest
+Google-rotated cookie. Rotations upload back in the background (60 s
+worker, plus paste/check/generate/shutdown hooks; generate only
+schedules, it never waits on MongoDB). When no snapshot exists yet (or
+it is corrupt), the stored cookie record is re-synced into the backend
+pool as before, and the first snapshot is taken after that seed/paste.
+Reads and the generate hot path use the in-memory cache only, usage
+counters are written back debounced in the background, and admin
+cookie save/delete and usage config/reset await their write. Admin →
+cookie status shows the snapshot's last backup/restore
+(`backendState` in `GET /api/admin/cookies`). An existing file store
 (`data/cookie-status.json` / `data/usage.json`) is migrated to MongoDB
 on first cold load; without MongoDB the file store remains the
 fallback, so the `/data` volume is no longer required when MongoDB is
@@ -150,15 +161,19 @@ sign in with `APP_PASSWORD`, then Admin → paste the Google cookie.
    - `APP_PASSWORD` — **required**, your API + playground password.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
-   - `GEMINIWEB_DATA_DIR=/data` — set when a volume is attached.
+   - `GEMINIWEB_DATA_DIR` — leave unset (the image uses ephemeral
+     `/tmp/geminiweb-data`); set only when a volume is attached.
    - `MONGODB_URI` — **required** for persistent storage (cookie, usage,
      e-Passport); Railway MongoDB's `MONGO_URL` / `MONGO_PUBLIC_URL`
      references also work. Optional `EPASSPORT_STATE_SECRET` encrypts
      the cookie + e-Passport records at rest. The refresh token, phone
      and check key are set in Admin → e-Passport NID — see above.
-4. Optional: a **Volume** mounted at `/data` is no longer required when
-   MongoDB is configured — cookie and usage survive redeploys via
-   MongoDB. Without MongoDB, the volume keeps the file fallback.
+4. No **Volume** is required when MongoDB is configured — the cookie
+   record, usage and the backend DB snapshot (rotated cookie pool)
+   survive redeploys via MongoDB, restored into ephemeral storage at
+   cold start. Remove any old `GEMINIWEB_DATA_DIR=/data` variable and
+   volume if present. Without MongoDB, a volume keeps the file
+   fallback.
 5. Deploy, open the Railway domain, sign in, Admin → paste the Google
    cookie (private window, `gemini.google.com` request — must contain
    `OSID`) → Save & validate. Test with a photo in the Playground.
@@ -181,6 +196,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/usage.mjs` — rate limits + usage counters (MongoDB cold-load + debounced write-back, file fallback)
 - `src/binary.mjs` — download/verify/start the Go backend, admin API client
 - `src/cookies.mjs` — Google cookie parse/import/refresh (MongoDB record, cold-load + write-back, backend-pool re-sync)
+- `src/backend-state.mjs` — backend DB (`gemini.db`) MongoDB snapshot: cold-start restore into ephemeral storage before spawn, background write-back of rotations
 - `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
 - `src/images.mjs` — image input normalisation, multipart parsing
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs

@@ -7,6 +7,7 @@
 // on /api/generate relays the binary's SSE chunks.
 import { randomUUID } from 'node:crypto';
 import { backendRequest } from './binary.mjs';
+import { scheduleBackendStateBackup } from './backend-state.mjs';
 import {
   DEFAULT_TEMPORARY,
   MAX_SINGLE_FILE_BYTES,
@@ -626,6 +627,10 @@ export async function runStatelessGenerate({
       } catch { /* keep the original reply, like geminiwebapi */ }
     }
   }
+  // Successful generate may have rotated the pooled cookie inside
+  // gemini.db: schedule a debounced background snapshot to MongoDB.
+  // The request itself never touches MongoDB for cookie state.
+  scheduleBackendStateBackup('generate');
   return {
     text,
     thoughts,

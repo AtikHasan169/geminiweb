@@ -113,6 +113,16 @@ export interface CookieStatus {
   lastSyncError?: string | null;
   lastSyncAt?: string | null;
   availableModels?: string[] | null;
+  backendState?: {
+    mongoConfigured?: boolean;
+    snapshotPresent?: boolean;
+    restoreOutcome?: string | null;
+    lastBackupAt?: string | null;
+    lastRestoreAt?: string | null;
+    snapshotUpdatedAt?: string | null;
+    sizeBytes?: number | null;
+    lastError?: string | null;
+  } | null;
 }
 
 export interface PythonExportFile {

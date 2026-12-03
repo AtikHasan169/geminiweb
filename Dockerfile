@@ -20,15 +20,21 @@ COPY scripts ./scripts
 # bundle, and node:22-slim ships without one — without it every check of
 # a cookie fails with "x509: certificate signed by unknown authority".
 # (Node itself bundles Mozilla roots, so the download below works either
-# way; the Go binary does not.)
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# way; the Go binary does not.) sqlite3 provides the online-backup
+# capture of the live backend DB for the MongoDB snapshot.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates sqlite3 && rm -rf /var/lib/apt/lists/*
 
 # Download + SHA-256-verify the gemini-web2api-go backend binary at build time.
 RUN node scripts/download-binary.mjs
 
-# Runtime data (binary copy, config/secrets, backend DB, usage counters).
-# On Railway, attach a Volume mounted at /data and set GEMINIWEB_DATA_DIR=/data.
-ENV GEMINIWEB_DATA_DIR=/data
+# Runtime data (config/secrets, backend DB, usage counters) lives in the
+# ephemeral container filesystem: MongoDB is the durable store. At cold
+# start the backend DB snapshot (rotated cookie pool) is downloaded from
+# MongoDB into this dir before the backend spawns, and rotations upload
+# back in the background — no Railway Volume needed. The binary itself
+# stays in the image layer where the build downloaded it.
+ENV GEMINIWEB_DATA_DIR=/tmp/geminiweb-data
+ENV GEMINIWEB_BINARY_PATH=/app/data/bin/gemini-web2api-go
 ENV NODE_ENV=production
 
 EXPOSE 8080
