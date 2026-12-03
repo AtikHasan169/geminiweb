@@ -1,6 +1,7 @@
 // Activation-key device control for the Family Card Pro bookmarklet panel.
 //
-// One admin-created device = one activation key (FCP-XXXX-XXXX-XXXX).
+// One admin-created device = one activation key. New keys are short
+// (FCP-XXXXXX); legacy FCP-XXXX-XXXX-XXXX keys keep working.
 // The panel activates with the key + a per-browser installationId and
 // gets a signed device token; activating again (cache clear, new
 // browser) rebinds the SAME device (counts/expiry preserved) and bumps
@@ -22,7 +23,8 @@ export const DEVICE_COLLECTION = 'bookmarklet_devices';
 
 // Unambiguous alphabet: no 0/O, 1/I/L.
 const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/;
+const KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
+const LEGACY_KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/;
 const EVENT_COUNT_FIELD = {
   autofill: 'work',
   extract: 'extract',
@@ -52,25 +54,41 @@ const indexedCollections = new WeakSet();
 
 export function generateDeviceKey() {
   const chars = [];
-  while (chars.length < 12) {
-    for (const byte of crypto.randomBytes(24)) {
+  while (chars.length < 6) {
+    for (const byte of crypto.randomBytes(12)) {
       // Rejection sampling keeps every alphabet char equally likely.
       if (byte < 248) chars.push(KEY_ALPHABET[byte % KEY_ALPHABET.length]);
-      if (chars.length === 12) break;
+      if (chars.length === 6) break;
     }
   }
-  const raw = chars.join('');
-  return `FCP-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+  return `FCP-${chars.join('')}`;
 }
 
-// Accept the key as typed/pasted: any case, spaces, missing dashes.
+// Accept the key as typed/pasted: any case, spaces, missing dashes, and
+// the FCP prefix optional. Both the new short key and legacy long keys
+// normalize to the exact stored form that was hashed at create time.
 export function normalizeDeviceKey(key) {
   if (typeof key !== 'string') return '';
   const compact = key.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (compact.length !== 15 || !compact.startsWith('FCP')) return '';
-  const raw = compact.slice(3);
-  const normalized = `FCP-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
-  return KEY_RE.test(normalized) ? normalized : '';
+  const raw = compact.startsWith('FCP') ? compact.slice(3) : compact;
+  if (raw.length === 6) {
+    const normalized = `FCP-${raw}`;
+    return KEY_RE.test(normalized) ? normalized : '';
+  }
+  if (raw.length === 12) {
+    const normalized = `FCP-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+    return LEGACY_KEY_RE.test(normalized) ? normalized : '';
+  }
+  return '';
+}
+
+function keyDisplayParts(key) {
+  // For a short key, showing the first characters plus last4 would reveal
+  // nearly the whole key in the Admin list; show only FCP- + last4.
+  return {
+    keyPrefix: KEY_RE.test(key) ? 'FCP-' : key.slice(0, 8),
+    keyLast4: key.slice(-4),
+  };
 }
 
 export function hashDeviceKey(normalizedKey) {
@@ -220,6 +238,8 @@ export function createDeviceService(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const rateLimitMax = options.rateLimitMaxFailures ?? 10;
   const rateLimitWindowMs = options.rateLimitWindowMs ?? 10 * 60_000;
+  const generateKey = typeof options.generateKey === 'function'
+    ? options.generateKey : generateDeviceKey;
   const failuresByIp = new Map();
   // Serialize all operations in-process: activation/event/admin are
   // read-modify-write on one document, and the queue keeps concurrent
@@ -1049,10 +1069,10 @@ export function createDeviceService(options = {}) {
       expiresAt = parsed.expiresAt;
     }
     return enqueue(() => withStore(async (col) => {
-      // Regenerate on the (astronomically unlikely) hash collision so the
-      // unique index never rejects a create.
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const key = generateDeviceKey();
+      // Short keys make collision checks matter: retry on any existing
+      // key hash so the unique index never rejects a create.
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const key = generateKey();
         const keyHash = hashDeviceKey(key);
         if (await col.findOne({ keyHash })) continue;
         const nowIso = new Date(now()).toISOString();
@@ -1060,8 +1080,7 @@ export function createDeviceService(options = {}) {
           _id: crypto.randomUUID(),
           name,
           keyHash,
-          keyPrefix: key.slice(0, 8),
-          keyLast4: key.slice(-4),
+          ...keyDisplayParts(key),
           status: 'active',
           expiresAt,
           createdAt: nowIso,
@@ -1224,14 +1243,13 @@ export function createDeviceService(options = {}) {
     return enqueue(() => withStore(async (col) => {
       const doc = await col.findOne({ _id: id });
       if (!doc) return errorResult(404, 'not_found', 'Device not found.');
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const key = generateDeviceKey();
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const key = generateKey();
         const keyHash = hashDeviceKey(key);
         const clash = await col.findOne({ keyHash });
         if (clash && clash._id !== id) continue;
         doc.keyHash = keyHash;
-        doc.keyPrefix = key.slice(0, 8);
-        doc.keyLast4 = key.slice(-4);
+        Object.assign(doc, keyDisplayParts(key));
         // Old key and old browser token die immediately.
         doc.sessionVersion = (Number(doc.sessionVersion) || 0) + 1;
         doc.installationId = null;

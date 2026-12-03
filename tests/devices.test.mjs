@@ -8,10 +8,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDeviceService } from '../src/devices.mjs';
+import {
+  createDeviceService, generateDeviceKey, hashDeviceKey, normalizeDeviceKey,
+} from '../src/devices.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/;
+const KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
+const LEGACY_KEY_RE = /^FCP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/;
 
 class FakeCollection {
   constructor() { this.docs = new Map(); }
@@ -93,7 +96,8 @@ test('admin create returns key once, stores only its hash, list has no plaintext
   assert.equal(device.name, 'Karim phone');
   assert.equal(device.status, 'active');
   assert.equal(device.keyLast4, key.slice(-4));
-  assert.ok(device.keyPrefix.startsWith('FCP-'));
+  assert.equal(device.keyPrefix, 'FCP-',
+    'short-key prefix must not reveal the first key characters');
   assert.deepEqual(device.counts, { work: 0, extract: 0, identityCheck: 0 });
   // 30 days from the injected clock.
   assert.equal(device.expiresAt, '2027-01-02T00:00:00.000Z');
@@ -125,6 +129,53 @@ test('admin create validates name and expiry input', async () => {
   assert.equal((await service.adminCreate({ name: 'x', days: -2 })).status, 400);
   const noExpiry = await service.adminCreate({ name: 'x', expiresAt: null });
   assert.equal(noExpiry.payload.device.expiresAt, null);
+});
+
+test('new keys are short FCP-XXXXXX; legacy long keys still normalize and activate', async () => {
+  for (let i = 0; i < 50; i += 1) assert.match(generateDeviceKey(), KEY_RE);
+  assert.equal(normalizeDeviceKey('fcp-abcdef'), 'FCP-ABCDEF');
+  assert.equal(normalizeDeviceKey('FCP ABC DEF'), 'FCP-ABCDEF');
+  assert.equal(normalizeDeviceKey('abcdef'), 'FCP-ABCDEF');
+  assert.equal(normalizeDeviceKey('fcp-abcd-efgh-jkmn'), 'FCP-ABCD-EFGH-JKMN');
+  assert.equal(normalizeDeviceKey('FCPABCDEFGHJKMN'), 'FCP-ABCD-EFGH-JKMN');
+  assert.equal(normalizeDeviceKey('abcdefghjkmn'), 'FCP-ABCD-EFGH-JKMN');
+  assert.equal(normalizeDeviceKey('FCP-ABCDE0'), '');
+  assert.equal(normalizeDeviceKey('FCP-ABCDE'), '');
+  assert.match('FCP-ABCD-EFGH-JKMN', LEGACY_KEY_RE);
+
+  const { collection, service } = makeService();
+  const created = await service.adminCreate({ name: 'Legacy key device', expiresAt: null });
+  assert.match(created.payload.key, KEY_RE);
+  const doc = [...collection.docs.values()][0];
+  const legacyKey = 'FCP-ABCD-EFGH-JKMN';
+  doc.keyHash = hashDeviceKey(legacyKey);
+  doc.keyPrefix = legacyKey.slice(0, 8);
+  doc.keyLast4 = legacyKey.slice(-4);
+  const activated = await service.activate(
+    { key: 'fcp abcd efgh jkmn', installationId: 'install-legacy' },
+    { ip: '10.0.0.9' },
+  );
+  assert.equal(activated.status, 200, JSON.stringify(activated.payload));
+});
+
+test('short-key collision is checked and retried on create and regenerate', async () => {
+  const keys = [
+    'FCP-ABCDEF', // first create
+    'FCP-ABCDEF', // second create: collision, retry
+    'FCP-GHJKMN', // second create succeeds
+    'FCP-ABCDEF', // regenerate second: collision with first, retry
+    'FCP-PQRSTU', // regenerate succeeds
+  ];
+  const { collection, service } = makeService({ generateKey: () => keys.shift() });
+  const first = await service.adminCreate({ name: 'First', expiresAt: null });
+  const second = await service.adminCreate({ name: 'Second', expiresAt: null });
+  assert.equal(first.payload.key, 'FCP-ABCDEF');
+  assert.equal(second.payload.key, 'FCP-GHJKMN');
+  assert.equal(collection.docs.size, 2);
+  const regen = await service.adminRegenerate(second.payload.device.id);
+  assert.equal(regen.status, 200);
+  assert.equal(regen.payload.key, 'FCP-PQRSTU');
+  assert.match(regen.payload.key, KEY_RE);
 });
 
 test('activate, status and events with idempotent eventIds', async () => {
