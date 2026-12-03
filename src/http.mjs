@@ -96,18 +96,36 @@ export function errorDetail(err) {
 export function sseHeaders() {
   return {
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   };
+}
+
+// Open the SSE response immediately: disable Nagle (small deltas must not
+// wait for a full TCP segment), flush headers, and send a comment frame so
+// proxies/edges start forwarding instead of buffering until first content.
+// Callers may do this before the upstream request so the client sees the
+// stream open while the backend is still thinking.
+export function startSse(res, cors = {}) {
+  try { res.socket?.setNoDelay(true); } catch { /* ignore */ }
+  res.writeHead(200, { ...sseHeaders(), ...cors });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': connected\n\n');
 }
 
 // Relay an upstream SSE response to the client. The upstream body is a
 // WHATWG ReadableStream (no .on()), so consume it with async iteration.
 // NOTE: stream chunks are Uint8Array — Uint8Array.toString() gives a
 // comma-joined list of byte values, NOT text. Decode via Buffer first.
-export async function relaySse(upstreamRes, req, res, cors, onComplete = null) {
-  res.writeHead(200, { ...sseHeaders(), ...cors });
+export async function relaySse(upstreamRes, req, res, cors, onComplete = null, { alreadyStarted = false } = {}) {
+  if (!alreadyStarted) startSse(res, cors);
+  // Heartbeat comment during long thought phases with no deltas, so edges
+  // do not buffer/close and the client knows the stream is alive.
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) { try { res.write(': ping\n\n'); } catch { /* ignore */ } }
+  }, 15_000);
+  heartbeat.unref?.();
   let sawDone = false;
   let clientGone = false;
   let tail = '';
@@ -147,6 +165,7 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null) {
   } catch {
     // Upstream aborted mid-stream; end with what we have.
   }
+  clearInterval(heartbeat);
   if (!res.writableEnded) {
     if (!sawDone) res.write('data: [DONE]\n\n');
     res.end();

@@ -786,6 +786,34 @@ export default function App() {
     }
   }
 
+  // AI Limit toggle: saves immediately (persisted server-side), no Save
+  // button needed. Off = our rate/usage limits never block requests
+  // (Google upstream limits still apply). Default keeps prior behavior.
+  async function handleToggleAiLimit(next: boolean) {
+    setLimitsEnabled(next);
+    setUsageFeedback(null);
+    try {
+      const res = await fetch('/api/admin/usage/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...buildAdminHeaders() },
+        body: JSON.stringify({ enabled: next }),
+      });
+      if (res.status === 401) { handleUnauthorized(); return; }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const snap = (await res.json()) as UsageSnapshot;
+      syncUsageFormFromSnapshot(snap);
+      setUsageFeedback({
+        type: 'ok',
+        text: next
+          ? 'AI Limit ON — gateway rate/usage limits enforced.'
+          : 'AI Limit OFF — no gateway limit (Google upstream limit still applies).',
+      });
+    } catch (err) {
+      setLimitsEnabled(!next);
+      setUsageFeedback({ type: 'err', text: `Failed to save AI Limit toggle: ${(err as Error).message}` });
+    }
+  }
+
   async function handleSaveUsageLimits(e: FormEvent) {
     e.preventDefault();
     if (savingLimits) return;
@@ -1492,12 +1520,13 @@ for block in msg.content:
                       <input
                         type="checkbox"
                         checked={limitsEnabled}
-                        onChange={(e) => setLimitsEnabled(e.target.checked)}
+                        onChange={(e) => void handleToggleAiLimit(e.target.checked)}
                         className="h-4 w-4 rounded border-slate-300 text-emerald-600"
                       />
                       <span>
-                        Enforce HTTP 429 Rate Limits when quotas are reached (uncheck to track
-                        usage without blocking requests)
+                        AI Limit {limitsEnabled ? 'ON' : 'OFF'} — enforce gateway rate/usage
+                        limits (off = no artificial limit; Google upstream limit still applies).
+                        Saves immediately.
                       </span>
                     </label>
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">

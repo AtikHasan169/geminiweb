@@ -42,7 +42,7 @@ test('relay forwards an upstream SSE body with exactly one [DONE]', async () => 
   assert.equal(res.headers['Content-Type'], 'text/event-stream');
   assert.equal(res.ended, true);
   const text = Buffer.concat(res.chunks).toString('utf8');
-  assert.equal(text, SSE_BODY);
+  assert.equal(text, `: connected\n\n${SSE_BODY}`);
   assert.equal(text.split('[DONE]').length - 1, 1);
 });
 
@@ -57,7 +57,7 @@ test('relay still sees [DONE] when it is split across tiny chunks', async () => 
   const res = mockRes();
   await relaySse(new Response(stream), mockReq(), res, {});
   const text = Buffer.concat(res.chunks).toString('utf8');
-  assert.equal(text, SSE_BODY);
+  assert.equal(text, `: connected\n\n${SSE_BODY}`);
   assert.equal(text.split('[DONE]').length - 1, 1);
 });
 
@@ -66,6 +66,6 @@ test('relay appends one [DONE] when the upstream never sends one', async () => {
   const res = mockRes();
   await relaySse(new Response(partial), mockReq(), res, {});
   const text = Buffer.concat(res.chunks).toString('utf8');
-  assert.equal(text, `${partial}data: [DONE]\n\n`);
+  assert.equal(text, `: connected\n\n${partial}data: [DONE]\n\n`);
   assert.equal(text.split('[DONE]').length - 1, 1);
 });

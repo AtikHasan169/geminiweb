@@ -136,7 +136,7 @@ test('playground Stream + Temporary toggles are visible and wired', () => {
   assert.match(pg, /running && !response/);
   // Live publishes are throttled and keep raw SSE out of state until the
   // end, so a delta does not re-render/re-highlight the whole playground.
-  assert.match(pg, /now - lastPublishAt < 100/);
+  assert.match(pg, /now - lastPublishAt < 50/);
   assert.match(pg, /rawText: '',\s*prettyText: '',/);
 });
 

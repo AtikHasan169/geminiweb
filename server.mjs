@@ -59,7 +59,7 @@ import {
 } from './src/identity.mjs';
 import {
   corsHeaders, errorDetail, errorStatus, parseJsonBody, readBody,
-  relaySse, sendError, sendJson, sseHeaders,
+  relaySse, sendError, sendJson, sseHeaders, startSse,
 } from './src/http.mjs';
 import {
   epassportAdminReset,
@@ -724,12 +724,20 @@ async function route(req, res) {
     // backs up behind it, and every retry also dies as "Failed to fetch".
     const clientCtrl = new AbortController();
     res.on('close', () => { if (!res.writableEnded) clientCtrl.abort(); });
+    let sseStarted = false;
     try {
       await requireBackend();
       const rawBody = await readBody(req);
       const parsed = await parseGenerateInput(
         req, req.headers['content-type'] || '', rawBody, { query, headers: req.headers }, fast,
       );
+      if (parsed.stream) {
+        // Open the stream NOW, before model lookup / backend queue /
+        // upstream thinking: the client used to see nothing until the
+        // backend sent headers, which felt like late streaming.
+        startSse(res, cors);
+        sseStarted = true;
+      }
       const live = await liveModelIds();
       if (parsed.stream) {
         const stream = await handleGenerateStream(parsed, { fast, liveModels: live.ids, signal: clientCtrl.signal });
@@ -739,13 +747,20 @@ async function route(req, res) {
             stream.activeModel, stream.promptTokens,
             estimateTokens(text), estimateTokens(thoughts),
           );
-        });
+        }, { alreadyStarted: true });
         return;
       }
       const { payload, headers } = await handleGenerate(parsed, { fast, liveModels: live.ids, signal: clientCtrl.signal });
       sendJson(res, 200, payload, { ...cors, ...headers });
     } catch (err) {
       if (res.destroyed || res.writableEnded) return;
+      if (sseStarted) {
+        // Headers already sent: deliver the error as an SSE event.
+        res.write(`data: ${JSON.stringify({ error: { message: errorDetail(err), code: err.code || 'GENERATION_ERROR' } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
       if (err.status === 429) {
         sendJson(res, 429, {
           detail: err.message,

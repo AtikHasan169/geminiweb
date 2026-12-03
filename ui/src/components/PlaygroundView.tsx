@@ -722,7 +722,7 @@ export function PlaygroundView({
   const [snippetLang, setSnippetLang] = useState<'curl' | 'python' | 'node'>('curl');
   const [respTab, setRespTab] = useState<'pretty' | 'raw' | 'headers'>('pretty');
   const [wrapLines, setWrapLines] = useState(true);
-  const [showThoughtsTrace, setShowThoughtsTrace] = useState(true);
+  const [showThoughtsTrace, setShowThoughtsTrace] = useState(false);
 
   // Execution & Response state
   const [running, setRunning] = useState(false);
@@ -1240,9 +1240,19 @@ export function PlaygroundView({
         // delta, which feels like slow streaming on a tablet. Raw text
         // stays in the local variable until the final publish below.
         let lastPublishAt = 0;
+        let publishTimer: ReturnType<typeof setTimeout> | null = null;
         const publishLive = (force = false) => {
           const now = performance.now();
-          if (!force && now - lastPublishAt < 100) return;
+          if (!force && now - lastPublishAt < 50) {
+            // Trailing publish: without it a chunk landing inside the
+            // throttle window stayed invisible until the NEXT chunk,
+            // which made sparse streams feel late.
+            if (!publishTimer) {
+              publishTimer = setTimeout(() => { publishTimer = null; publishLive(true); }, 50);
+            }
+            return;
+          }
+          if (publishTimer) { clearTimeout(publishTimer); publishTimer = null; }
           lastPublishAt = now;
           setResponse({
             status: res.status,
