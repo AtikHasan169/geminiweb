@@ -19,8 +19,14 @@ let pool = [];
 let nextId = 1;
 let checkOk = true;
 let adds = 0;
+let lastAddBody = null;
 const deleted = [];
 const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => { req.rawBody = Buffer.concat(chunks).toString('utf8'); handle(req, res); });
+});
+function handle(req, res) {
   const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
   if (req.url === '/') return send(200, { capabilities: { account_proxy_binding: true } });
   if (req.url === '/admin/api/cookies' && req.method === 'GET') {
@@ -28,6 +34,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/admin/api/cookies' && req.method === 'POST') {
     adds += 1;
+    try { lastAddBody = JSON.parse(req.rawBody || '{}'); } catch { lastAddBody = null; }
     const id = nextId++;
     pool.push({ id });
     return send(200, { id });
@@ -44,7 +51,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/v1/models') return send(200, { data: [{ id: 'gemini-3.6-flash' }] });
   res.writeHead(404); res.end();
-});
+}
 await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
 after(() => new Promise((r) => server.close(r)));
 
@@ -72,7 +79,7 @@ function storedRecord() {
 function resetDeploy(storeDoc) {
   cookies.resetCookieCacheForTests();
   fs.rmSync(path.join(tmpDir, 'cookie-status.json'), { force: true });
-  pool = []; nextId = 1; adds = 0; deleted.length = 0; checkOk = true;
+  pool = []; nextId = 1; adds = 0; lastAddBody = null; deleted.length = 0; checkOk = true;
   return mockStore(storeDoc);
 }
 
@@ -162,4 +169,13 @@ test('check-failed sync is retried after the retry window, not synced forever', 
   } finally {
     delete process.env.GEMINIWEB_COOKIE_CHECK_RETRY_MS;
   }
+});
+
+test('authuser survives Mongo encode/decode and sync re-add (blank=0 rule kept)', async () => {
+  const record = { ...storedRecord(), authUser: '2' };
+  const store = resetDeploy(cookies.encodeCookieDoc(record, 'test-secret'));
+  const out = await cookies.syncCookieToBackend({ store, env });
+  assert.equal(out.synced, true);
+  assert.equal(lastAddBody.authuser, 2, 'sync must re-add with the stored authuser, not default 0');
+  assert.equal(cookies.cookieStatus().authUser, '2');
 });
