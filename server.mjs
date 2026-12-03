@@ -54,7 +54,7 @@ import {
 import { estimateTokens, usage } from './src/usage.mjs';
 import { THINKING_MODES, buildPublicModels, normalizeThinkingMode, publicModel } from './src/models.mjs';
 import {
-  brnGuess, brnStart, brnValidate, identityConfigured,
+  brnGuess, brnStart, brnValidate, identityConfigured, mobileNidCheck,
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
 import {
@@ -1177,6 +1177,31 @@ async function route(req, res) {
     return;
   }
 
+  // Income Tax mobile-vs-NID check: {nid, dob, mobile}. Same identity
+  // guard as above (Admin session or panel device token only, since
+  // the path sits under /api/nid/).
+  if (pathname === '/api/nid/mobile' && method === 'POST') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    if (!isPlainObject(body)) {
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    try {
+      const result = await mobileNidCheck(body);
+      sendJson(res, 200, { ok: true, ...result }, cors);
+    } catch (err) {
+      sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'upstream_error' }, cors);
+    }
+    return;
+  }
+
   // -- Fallback: API paths 404/405 like FastAPI, UI paths serve the SPA -----
   const apiPath = pathname.startsWith('/api/') || pathname.startsWith('/v1/') ||
     pathname.startsWith('/v1beta/') || pathname.startsWith('/claude/') ||
@@ -1193,7 +1218,7 @@ async function route(req, res) {
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
-      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile',
       '/api/device/activate', '/api/device/status', '/api/device/event',
       '/api/device/heartbeat',
       '/api/admin/devices',

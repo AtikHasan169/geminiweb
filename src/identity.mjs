@@ -14,6 +14,7 @@ import {
   IDENTITY_SESSION_TTL_S,
   IDENTITY_UPSTREAM_TIMEOUT_MS,
   NID_BASE_URL,
+  TIN_BASE_URL,
 } from './config.mjs';
 import { binaryChat } from './generate.mjs';
 import { binaryModelFor, selectModel } from './models.mjs';
@@ -607,4 +608,68 @@ export async function brnValidate(body) {
   }
   const html = await res.text();
   return { result: parseBrnResult(html) };
+}
+
+// ---------------------------------------------------------------------------
+// Mobile-vs-NID (secure.incometax.gov.bd TIN application)
+// POST /TinApplication/VerifyMobileAgainstNid, form-encoded
+// NID + DOB (YYYY-MM-DD) + mobileNumber (+8801...). Success answers
+// {success:true,id,name} — the name the NID/mobile belongs to;
+// failure answers {success:false,ErrorMessage,errorFor}. The upstream
+// id is not forwarded. Nothing here logs NID/DOB/mobile.
+// ---------------------------------------------------------------------------
+export function normalizeTinMobile(raw) {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  let intl = '';
+  if (/^8801[3-9]\d{8}$/.test(digits)) intl = '+' + digits;
+  else if (/^01[3-9]\d{8}$/.test(digits)) intl = '+88' + digits;
+  return intl;
+}
+
+export async function mobileNidCheck(body, fetchImpl = fetch) {
+  const nid = String((body && body.nid) || '').replace(/\D+/g, '');
+  const dob = String((body && body.dob) || '').trim();
+  const mobileNumber = normalizeTinMobile(body && (body.mobile ?? body.mobileNumber));
+  if (!/^(?:\d{10}|\d{13}|\d{17})$/.test(nid)
+      || !/^\d{4}-\d{2}-\d{2}$/.test(dob) || !mobileNumber) {
+    throw Object.assign(
+      new Error('nid, dob (YYYY-MM-DD) and a valid mobile number are required.'),
+      { status: 400, code: 'bad_request' },
+    );
+  }
+  const form = new URLSearchParams({ NID: nid, DOB: dob, mobileNumber });
+  let res;
+  try {
+    res = await fetchImpl(`${TIN_BASE_URL}/TinApplication/VerifyMobileAgainstNid`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: TIN_BASE_URL,
+        Referer: `${TIN_BASE_URL}/TinApplication/Index`,
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36',
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),
+    });
+  } catch {
+    throw Object.assign(new Error('Income Tax site unreachable.'), { status: 502, code: 'upstream_error' });
+  }
+  let payload;
+  try {
+    payload = JSON.parse(await res.text());
+  } catch {
+    throw Object.assign(new Error('Income Tax site returned an unparseable response.'), { status: 502, code: 'upstream_error' });
+  }
+  if (payload && payload.success === true && typeof payload.name === 'string' && payload.name.trim()) {
+    return { success: true, name: payload.name.replace(/\s+/g, ' ').trim() };
+  }
+  if (payload && payload.success === false) {
+    return {
+      success: false,
+      error: typeof payload.ErrorMessage === 'string' ? payload.ErrorMessage.slice(0, 200) : 'Invalid National ID (NID)',
+      errorFor: typeof payload.errorFor === 'string' ? payload.errorFor.slice(0, 40) : '',
+    };
+  }
+  throw Object.assign(new Error('Income Tax site returned an unexpected response.'), { status: 502, code: 'upstream_error' });
 }

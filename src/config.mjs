@@ -118,6 +118,8 @@ export const NID_BASE_URL =
   process.env.NID_BASE_URL || 'https://services.nidw.gov.bd';
 export const BRN_BASE_URL =
   process.env.BRN_BASE_URL || 'https://everify.bdris.gov.bd';
+export const TIN_BASE_URL =
+  process.env.TIN_BASE_URL || 'https://secure.incometax.gov.bd';
 
 export function dataPath(name) {
   return path.join(DATA_DIR, name);

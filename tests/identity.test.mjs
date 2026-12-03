@@ -296,4 +296,45 @@ test('BRN validate rejects non-numeric dates', async () => {
   );
 });
 
+// Mobile-vs-NID (Income Tax TIN): synthetic values only.
+test('mobile NID check forwards form-encoded and returns holder name', async () => {
+  let seen = null;
+  const fetchImpl = async (url, init) => {
+    seen = { url: String(url), init };
+    return new Response(JSON.stringify({ success: true, id: 42, name: 'SYNTHETIC PERSON' }),
+      { status: 200, headers: new Headers({ 'Content-Type': 'application/json' }) });
+  };
+  const out = await identity.mobileNidCheck(
+    { nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, fetchImpl);
+  assert.deepEqual(out, { success: true, name: 'SYNTHETIC PERSON' });
+  assert.ok(seen.url.endsWith('/TinApplication/VerifyMobileAgainstNid'));
+  const form = new URLSearchParams(seen.init.body);
+  assert.equal(form.get('NID'), '1234567890');
+  assert.equal(form.get('DOB'), '1990-01-15');
+  assert.equal(form.get('mobileNumber'), '+8801712345678');
+  assert.equal(seen.init.headers['Content-Type'], 'application/x-www-form-urlencoded');
+});
+
+test('mobile NID check failure shape and validation', async () => {
+  const fetchImpl = async () => new Response(
+    JSON.stringify({ success: false, ErrorMessage: 'Invalid National ID (NID)', errorFor: 'NID' }),
+    { status: 200, headers: new Headers({ 'Content-Type': 'application/json' }) });
+  const out = await identity.mobileNidCheck(
+    { nid: '1234567890', dob: '1990-01-15', mobile: '+8801712345678' }, fetchImpl);
+  assert.deepEqual(out, { success: false, error: 'Invalid National ID (NID)', errorFor: 'NID' });
+  await assert.rejects(
+    () => identity.mobileNidCheck({ nid: '123', dob: '1990-01-15', mobile: '01712345678' }, fetchImpl),
+    (err) => err.code === 'bad_request' && err.status === 400,
+  );
+  await assert.rejects(
+    () => identity.mobileNidCheck({ nid: '1234567890', dob: '15-01-1990', mobile: '01712345678' }, fetchImpl),
+    (err) => err.code === 'bad_request',
+  );
+  const down = async () => { throw new Error('down'); };
+  await assert.rejects(
+    () => identity.mobileNidCheck({ nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, down),
+    (err) => err.code === 'upstream_error' && err.status === 502,
+  );
+});
+
 after(() => { globalThis.fetch = realFetch; });
