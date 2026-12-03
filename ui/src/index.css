@@ -2,8 +2,22 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
   body {
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
   code,
@@ -11,6 +25,24 @@
   .font-mono {
     font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background: rgb(16 185 129 / 0.28);
+  }
+
+  /* Quiet, theme-consistent scrollbars for the wide admin tables. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(148 163 184 / 0.55) transparent;
+  }
+
+  .dark * {
+    scrollbar-color: rgb(71 85 105 / 0.8) transparent;
+  }
+
+  summary::-webkit-details-marker {
+    color: rgb(16 185 129);
   }
 }
 

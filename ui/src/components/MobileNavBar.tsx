@@ -34,9 +34,9 @@ export function MobileNavBar({ activeView, onSelectView }: MobileNavBarProps) {
               type="button"
               onClick={() => onSelectView(id)}
               aria-current={active ? 'page' : undefined}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-1 px-1 transition-colors ${
+              className={`m-1 flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl px-1 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none ${
                 active
-                  ? 'text-emerald-600 dark:text-emerald-400'
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
                   : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >

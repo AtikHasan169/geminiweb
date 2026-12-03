@@ -111,6 +111,18 @@ interface DevicesAdminCardProps {
 
 type ExpiryMode = 'days' | 'date' | 'none';
 
+const OPEN_DEVICES_STORAGE_KEY = 'gemini_gateway_open_devices';
+
+function readOpenDetails(): Set<string> {
+  try {
+    const raw = window.sessionStorage.getItem(OPEN_DEVICES_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return new Set(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
 const SIDEBAR_LABELS: { key: keyof SidebarCounts; label: string }[] = [
   { key: 'draftNew', label: 'Draft new (খসড়া নতুন)' },
   { key: 'draftTransferred', label: 'Draft transferred (খসড়া স্থানান্তরিত)' },
@@ -208,6 +220,21 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   const [copied, setCopied] = useState(false);
   const [expiryInputs, setExpiryInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [openDetails, setOpenDetails] = useState<Set<string>>(() => readOpenDetails());
+
+  function handleDetailsToggle(deviceId: string, open: boolean) {
+    setOpenDetails((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(deviceId);
+      else next.delete(deviceId);
+      try {
+        window.sessionStorage.setItem(OPEN_DEVICES_STORAGE_KEY, JSON.stringify([...next]));
+      } catch {
+        // Ignore storage unavailability
+      }
+      return next;
+    });
+  }
 
   const headers = useCallback(
     (extra: Record<string, string> = {}): Record<string, string> => ({
@@ -338,12 +365,12 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
     });
 
   const inputClass =
-    'min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
-  const labelClass = 'mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300';
+    'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
+  const labelClass = 'mb-1.5 block text-xs leading-snug font-medium break-words text-slate-700 dark:text-slate-300';
   const smallButtonClass =
-    'inline-flex min-h-[36px] items-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-emerald-400 hover:text-emerald-700 disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-400 dark:hover:text-emerald-300';
+    'inline-flex min-h-[40px] items-center justify-center rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-sm transition-colors hover:border-emerald-400 hover:text-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-400 dark:hover:text-emerald-300';
   const smallInputClass =
-    'min-h-[36px] w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100';
+    'min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100';
 
   const ranked = devices
     ? [...devices].sort((a, b) =>
@@ -352,17 +379,17 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
     : [];
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
       <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
         <div className="flex items-start gap-2.5">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
             <MonitorSmartphone className="h-4 w-4" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">
               Devices
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               Activation keys for the Family Card Pro panel. One key binds one browser;
               activating again replaces the previous browser. Stored in MongoDB.
             </p>
@@ -375,12 +402,12 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
       </div>
 
       {shownKey && (
-        <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 dark:border-emerald-900/70 dark:bg-emerald-950/60">
+        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 dark:border-emerald-900/70 dark:bg-emerald-950/60">
           <p className="text-xs font-medium text-emerald-800 dark:text-emerald-200">
             Activation key for “{shownKey.deviceName}” — shown only once, copy it now:
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <code className="rounded-md bg-white px-3 py-2 font-mono text-sm font-bold tracking-wide text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
+            <code className="max-w-full rounded-lg bg-white px-3 py-2 font-mono text-sm font-bold tracking-wide break-all text-slate-900 ring-1 ring-emerald-100 dark:bg-[#090D16] dark:text-slate-100 dark:ring-emerald-900/60">
               {shownKey.key}
             </code>
             <button
@@ -400,7 +427,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
         </div>
       )}
 
-      <form onSubmit={handleCreate} className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <form onSubmit={handleCreate} className="mb-6 grid gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2 sm:gap-4 sm:p-4 lg:grid-cols-4 dark:border-slate-700 dark:bg-[#090D16]">
         <div>
           <label htmlFor="device-name" className={labelClass}>Device name</label>
           <input
@@ -455,7 +482,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
           <button
             type="submit"
             disabled={creating || !name.trim()}
-            className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
           >
             <KeyRound className="h-4 w-4" />
             {creating ? 'Creating…' : 'Create device + key'}
@@ -466,7 +493,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
       {feedback && (
         <div
           role={feedback.type === 'err' ? 'alert' : 'status'}
-          className={`mb-4 rounded-lg border px-3.5 py-2.5 text-xs ${
+          className={`mb-4 rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
             feedback.type === 'err'
               ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
               : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
@@ -477,53 +504,53 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
       )}
 
       {devices === null ? (
-        <p className="text-sm text-slate-500 dark:text-slate-400">Loading devices…</p>
+        <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500 dark:border-slate-700 dark:text-slate-400">Loading devices…</p>
       ) : devices.length === 0 ? (
-        <p className="text-sm text-slate-500 dark:text-slate-400">
+        <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500 dark:border-slate-700 dark:text-slate-400">
           No devices yet. Create one above to get an activation key.
         </p>
       ) : (
         <>
-          <div className="mb-6 overflow-x-auto">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <div className="mb-6 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+            <h3 className="px-3.5 pt-3.5 pb-1 text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
               Progress ranking (today)
             </h3>
-            <table className="w-full min-w-[720px] text-left text-xs">
+            <table className="w-full min-w-[760px] text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                  <th className="py-2 pr-3 font-medium">Device / bhata user</th>
-                  <th className="py-2 pr-3 font-medium">Today</th>
-                  <th className="py-2 pr-3 font-medium">Yesterday</th>
-                  <th className="py-2 pr-3 font-medium">7-day avg</th>
-                  <th className="py-2 pr-3 font-medium">Best day</th>
-                  <th className="py-2 pr-3 font-medium">Streak</th>
-                  <th className="py-2 pr-3 font-medium">Extract/work</th>
-                  <th className="py-2 pr-3 font-medium">Identity</th>
-                  <th className="py-2 pr-3 font-medium">Last 7 days</th>
-                  <th className="py-2 font-medium">Notes</th>
+                <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Device / bhata user</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Today</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Yesterday</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">7-day avg</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Best day</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Streak</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Extract/work</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Identity</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Last 7 days</th>
+                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Notes</th>
                 </tr>
               </thead>
               <tbody>
                 {ranked.map((device) => (
-                  <tr key={device.id} className="border-b border-slate-100 dark:border-slate-800">
-                    <td className="py-2 pr-3">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">{device.name}</span>
-                      <span className="block text-slate-500 dark:text-slate-400">
+                  <tr key={device.id} className="border-b border-slate-100 transition-colors last:border-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+                    <td className="min-w-[190px] px-3 py-2.5 align-top">
+                      <span className="font-semibold break-words text-slate-900 dark:text-slate-100">{device.name}</span>
+                      <span className="mt-0.5 block leading-relaxed break-words text-slate-500 dark:text-slate-400">
                         {bhataLabel(device.lastBhataUser)} · {device.online ? 'Online' : 'Offline'} ({agoLabel(device.lastSeenAgoSeconds)})
                       </span>
                     </td>
-                    <td className="py-2 pr-3 tabular-nums">{device.progress.todayWork}</td>
-                    <td className="py-2 pr-3 tabular-nums">{device.progress.yesterdayWork}</td>
-                    <td className="py-2 pr-3 tabular-nums">{device.progress.sevenDayAverageWork}</td>
-                    <td className="py-2 pr-3 tabular-nums">
+                    <td className="px-3 py-2.5 align-top text-sm font-bold tabular-nums text-slate-900 dark:text-white">{device.progress.todayWork}</td>
+                    <td className="px-3 py-2.5 align-top tabular-nums">{device.progress.yesterdayWork}</td>
+                    <td className="px-3 py-2.5 align-top tabular-nums">{device.progress.sevenDayAverageWork}</td>
+                    <td className="px-3 py-2.5 align-top tabular-nums">
                       {device.progress.bestDay
                         ? `${device.progress.bestDay.work} (${device.progress.bestDay.date})` : '—'}
                     </td>
-                    <td className="py-2 pr-3 tabular-nums">{device.progress.streakDays}d</td>
-                    <td className="py-2 pr-3 tabular-nums">{fmt(device.progress.extractToAutofillRatio)}</td>
-                    <td className="py-2 pr-3 tabular-nums">{device.progress.identityChecks}</td>
-                    <td className="py-2 pr-3"><TrendBars days={device.progress.last7Days} /></td>
-                    <td className="py-2 text-slate-600 dark:text-slate-300">
+                    <td className="px-3 py-2.5 align-top tabular-nums">{device.progress.streakDays}d</td>
+                    <td className="px-3 py-2.5 align-top tabular-nums">{fmt(device.progress.extractToAutofillRatio)}</td>
+                    <td className="px-3 py-2.5 align-top tabular-nums">{device.progress.identityChecks}</td>
+                    <td className="px-3 py-2.5 align-top"><TrendBars days={device.progress.last7Days} /></td>
+                    <td className="min-w-[150px] px-3 py-2.5 align-top leading-relaxed text-slate-600 dark:text-slate-300">
                       {[
                         device.progress.flags.noWorkToday ? 'No work yet today' : null,
                         device.progress.flags.slowToday ? 'Slower than usual today' : null,
@@ -536,362 +563,525 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
             </table>
           </div>
 
-          <ul className="space-y-3">
+          <ul className={`grid items-start gap-4 ${devices.length > 1 ? 'xl:grid-cols-2' : ''}`}>
             {devices.map((device) => (
               <li
                 key={device.id}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 dark:border-slate-700 dark:bg-[#090D16]"
+                className="@container overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 shadow-sm dark:border-slate-700 dark:bg-[#090D16]"
               >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {device.name}
-                  </span>
-                  <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(device.status)}`}>
-                    {device.status}
-                  </span>
-                  <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                    device.online
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
-                      : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
-                  }`}>
-                    {device.online ? 'Online' : 'Offline'} · {agoLabel(device.lastSeenAgoSeconds)}
-                  </span>
-                  <code className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                    {device.keyPrefix}…{device.keyLast4}
-                  </code>
-                </div>
-                <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                  Bhata account: {bhataLabel(device.lastBhataUser)}
-                  {' · '}Work {device.counts.work} (unique families {device.fingerprintCount})
-                  {' · '}Extract {device.counts.extract}
-                  {' · '}Identity check {device.counts.identityCheck}
-                  {' · '}Today work {device.todayWork}
-                  {' · '}Submitted new today {fmtSigned(device.submittedNewChangeToday)}
-                  {' · '}since activation {fmtSigned(device.submittedNewChangeSinceActivation)}
-                  {' · '}Expires {device.expiresAt ? formatDate(device.expiresAt) : 'never'}
-                  {' · '}Last seen {formatDate(device.lastSeenAt)}
-                  {' · '}Last work {formatDate(device.lastWorkAt)}
-                  {' · '}Browser {device.installationId ? `${device.installationId}…` : 'not bound'}
-                  {device.boundAt ? ` (bound ${formatDate(device.boundAt)})` : ''}
-                </p>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                  Sidebar counts (draft new / draft transferred / submitted new /
-                  submitted transferred / unlisted): now {countsLine(device.sidebarCounts)}
-                  {' · '}Previous (before activation) {countsLine(device.baseline?.counts ?? null)}
-                  {device.baseline ? ` at ${formatDate(device.baseline.at)}` : ''}
-                  {' · '}Change {signedCountsLine(device.sidebarCountsDelta)}
-                  {' · '}Updated {formatDate(device.sidebarCountsUpdatedAt)}
-                </p>
-                <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-3 lg:grid-cols-5">
-                  {([
-                    ['Username', device.lastBhataUser?.username],
-                    ['Full name', device.lastBhataUser?.fullName || device.lastBhataUser?.name],
-                    ['User ID', device.lastBhataUser?.id],
-                    ['Mobile', device.lastBhataUser?.mobile],
-                    ['Email', device.lastBhataUser?.email],
-                    ['Role', device.lastBhataUser?.role],
-                    ['Area', device.lastBhataUser?.area],
-                    ['Union', device.lastBhataUser?.union],
-                    ['Upazila', device.lastBhataUser?.upazila],
-                    ['District', device.lastBhataUser?.district],
-                  ] as [string, string | null | undefined][]).map(([label, value]) => (
-                    <div key={label}>
-                      <dt className="text-slate-500 dark:text-slate-400">{label}</dt>
-                      <dd className="font-medium text-slate-700 dark:text-slate-200">{value || '—'}</dd>
+                <div className="space-y-4 px-3.5 py-4 sm:px-4">
+                  {/* Header: name, account, status, key */}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 basis-56">
+                      <span className="block text-[15px] font-bold tracking-tight break-words text-slate-900 dark:text-slate-100">
+                        {device.name}
+                      </span>
+                      <span className="mt-0.5 block text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
+                        {bhataLabel(device.lastBhataUser)}
+                      </span>
+                      <code className="mt-2 inline-block max-w-full rounded-md bg-white px-2 py-1 font-mono text-[11px] break-all text-slate-500 ring-1 ring-slate-200 dark:bg-[#111827] dark:text-slate-400 dark:ring-slate-700">
+                        Key {device.keyPrefix}…{device.keyLast4}
+                      </code>
                     </div>
-                  ))}
-                </dl>
-                <p className="mt-1 text-xs font-medium text-slate-700 dark:text-slate-200">
-                  {device.progress.beforeAfter.headline
-                    || 'Before vs after: set previous days to see the improvement rate.'}
-                  {device.progress.beforeAfter.perDayChange !== null
-                    && ` (${fmtSigned(device.progress.beforeAfter.perDayChange)}/day)`}
-                </p>
-                {device.bhataAccountHistory.length > 1 && (
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    Account history:{' '}
-                    {device.bhataAccountHistory.map((entry) =>
-                      `${bhataLabel(entry)} (${formatDate(entry.firstSeenAt)} – ${formatDate(entry.lastSeenAt)})`,
-                    ).join(' · ')}
-                  </p>
-                )}
-
-                <details className="mt-2.5">
-                  <summary className="cursor-pointer text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                    Progress, rates and daily stats
-                  </summary>
-                  <div className="mt-3 space-y-4">
-                    <p className="text-xs text-slate-600 dark:text-slate-300">
-                      Today {device.progress.todayWork} vs yesterday {device.progress.yesterdayWork}
-                      {' · '}7-day average {device.progress.sevenDayAverageWork}/day
-                      {' · '}Active days {device.progress.activeDays}
-                      {' · '}Streak {device.progress.streakDays} day(s)
-                      {' · '}Trend {device.progress.trend}
-                    </p>
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-[640px] text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                            <th className="py-1.5 pr-3 font-medium">Count</th>
-                            <th className="py-1.5 pr-3 font-medium">Previous</th>
-                            <th className="py-1.5 pr-3 font-medium">Now</th>
-                            <th className="py-1.5 pr-3 font-medium">Change</th>
-                            <th className="py-1.5 pr-3 font-medium">Before rate/day</th>
-                            <th className="py-1.5 pr-3 font-medium">After rate/day</th>
-                            <th className="py-1.5 font-medium">Rate change</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {device.rateTable.map((row) => (
-                            <tr key={row.key} className="border-b border-slate-100 dark:border-slate-800">
-                              <td className="py-1.5 pr-3">{RATE_LABELS[row.key] || row.key}</td>
-                              <td className="py-1.5 pr-3 tabular-nums">{fmt(row.previous)}</td>
-                              <td className="py-1.5 pr-3 tabular-nums">{fmt(row.now)}</td>
-                              <td className="py-1.5 pr-3 tabular-nums">{fmtSigned(row.change)}</td>
-                              <td className="py-1.5 pr-3 tabular-nums">{fmt(row.beforeRatePerDay)}</td>
-                              <td className="py-1.5 pr-3 tabular-nums">{fmt(row.afterRatePerDay)}</td>
-                              <td className="py-1.5 tabular-nums">{fmtSigned(row.rateChange)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                        Panel rows: previous rate is 0 — there was no bookmarklet before.
-                      </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
+                        {device.status}
+                      </span>
+                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold tracking-wide uppercase ${
+                        device.online
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
+                      }`}>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${device.online ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                        {device.online ? 'Online' : 'Offline'} · {agoLabel(device.lastSeenAgoSeconds)}
+                      </span>
                     </div>
+                  </div>
 
-                    <form
-                      className="flex flex-wrap items-end gap-2"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const data = new FormData(e.currentTarget);
-                        const workingDays = String(data.get('workingDays') || '').trim();
-                        const startDate = String(data.get('startDate') || '').trim();
-                        const payload = workingDays
-                          ? { previousWorkingDays: Number(workingDays) }
-                          : { previousWork: { startDate } };
-                        void act(device, 'previous-work',
-                          () => patch(device, payload),
-                          `Saved previous work for “${device.name}”.`);
-                      }}
-                    >
-                      <div>
-                        <label className={labelClass}>Previous working days</label>
-                        <input
-                          name="workingDays"
-                          type="number"
-                          min="1"
-                          defaultValue={device.previousWork?.workingDays ?? ''}
-                          placeholder="e.g. 10"
-                          className={smallInputClass}
-                        />
-                      </div>
-                      <div>
-                        <label className={labelClass}>or previous work start date</label>
-                        <input
-                          name="startDate"
-                          type="date"
-                          defaultValue={device.previousWork?.startDate ?? ''}
-                          className={smallInputClass}
-                        />
-                      </div>
-                      <button type="submit" disabled={busy !== null} className={smallButtonClass}>
-                        Save previous days
-                      </button>
-                    </form>
-
-                    <form
-                      key={`${device.id}-${device.baseline?.at || 'none'}`}
-                      className="space-y-2"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const data = new FormData(e.currentTarget);
-                        const counts: Record<string, number | null> = {};
-                        for (const { key } of SIDEBAR_LABELS) {
-                          const raw = String(data.get(key) || '').trim();
-                          counts[key] = raw === '' ? null : Number(raw);
-                        }
-                        const date = String(data.get('baselineDate') || '').trim();
-                        void act(device, 'baseline',
-                          () => patch(device, {
-                            baseline: { counts, ...(date ? { date } : {}) },
-                          }),
-                          `Saved Previous (before activation) baseline for “${device.name}”.`);
-                      }}
-                    >
-                      <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                        Edit Previous (before activation) baseline
-                      </p>
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-                        {SIDEBAR_LABELS.map(({ key, label }) => (
-                          <div key={key}>
-                            <label className={labelClass}>{label}</label>
-                            <input
-                              name={key}
-                              type="number"
-                              min="0"
-                              defaultValue={device.baseline?.counts[key] ?? ''}
-                              className={smallInputClass}
-                            />
-                          </div>
-                        ))}
-                        <div>
-                          <label className={labelClass}>Baseline date</label>
-                          <input name="baselineDate" type="date" className={smallInputClass} />
+                  {/* Compact stat tiles */}
+                  <div className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-4">
+                    {([
+                      ['Work', device.counts.work, `${device.fingerprintCount} unique families`],
+                      ['Extract', device.counts.extract, 'panel extracts'],
+                      ['Checks', device.counts.identityCheck, 'identity checks'],
+                      ['Today', device.todayWork, `submitted new ${fmtSigned(device.submittedNewChangeToday)} today`],
+                    ] as [string, number, string][]).map(([label, value, sub]) => (
+                      <div
+                        key={label}
+                        className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]"
+                      >
+                        <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                          {label}
+                        </div>
+                        <div className="mt-0.5 text-xl leading-tight font-bold tabular-nums text-slate-900 dark:text-white">
+                          {value}
+                        </div>
+                        <div className="mt-0.5 text-[11px] leading-snug break-words text-slate-500 dark:text-slate-400">
+                          {sub}
                         </div>
                       </div>
-                      <button type="submit" disabled={busy !== null} className={smallButtonClass}>
-                        Save baseline
-                      </button>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Day-by-day data before first activation cannot be recovered from
-                        sidebar totals alone, so no past daily rows are shown for that period.
-                      </p>
-                    </form>
+                    ))}
+                  </div>
 
-                    {device.dailyStats.length > 0 && (
-                      <div className="overflow-x-auto">
-                        <table className="w-full min-w-[720px] text-left text-xs">
+                  {/* Meta line items */}
+                  <dl className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-xs @sm:grid-cols-2 @3xl:grid-cols-4">
+                    {([
+                      ['Submitted since activation', fmtSigned(device.submittedNewChangeSinceActivation)],
+                      ['Expires', device.expiresAt ? formatDate(device.expiresAt) : 'never'],
+                      ['Last seen', formatDate(device.lastSeenAt)],
+                      ['Last work', formatDate(device.lastWorkAt)],
+                      [
+                        'Browser',
+                        device.installationId
+                          ? `${device.installationId}…${device.boundAt ? ` (bound ${formatDate(device.boundAt)})` : ''}`
+                          : 'not bound',
+                      ],
+                    ] as [string, string][]).map(([label, value]) => (
+                      <div key={label} className="min-w-0">
+                        <dt className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                          {label}
+                        </dt>
+                        <dd className="mt-0.5 font-medium break-words [overflow-wrap:anywhere] text-slate-700 tabular-nums dark:text-slate-200">
+                          {value}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+
+                  {/* Bhata account grid */}
+                  <div>
+                    <h4 className="mb-2 text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                      Bhata account
+                    </h4>
+                    <dl className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-3">
+                      {([
+                        ['Username', device.lastBhataUser?.username],
+                        ['Full name', device.lastBhataUser?.fullName || device.lastBhataUser?.name],
+                        ['User ID', device.lastBhataUser?.id],
+                        ['Mobile', device.lastBhataUser?.mobile],
+                        ['Email', device.lastBhataUser?.email],
+                        ['Role', device.lastBhataUser?.role],
+                        ['Area', device.lastBhataUser?.area],
+                        ['Union', device.lastBhataUser?.union],
+                        ['Upazila', device.lastBhataUser?.upazila],
+                        ['District', device.lastBhataUser?.district],
+                      ] as [string, string | null | undefined][]).map(([label, value]) => (
+                        <div
+                          key={label}
+                          className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-[#111827]"
+                        >
+                          <dt className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                            {label}
+                          </dt>
+                          <dd className="mt-0.5 text-[13px] font-medium break-words [overflow-wrap:anywhere] text-slate-800 dark:text-slate-100">
+                            {value || '—'}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+
+                  {/* Sidebar counts: now / previous / change per count */}
+                  <div>
+                    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                      <h4 className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                        Sidebar counts
+                      </h4>
+                      <span className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                        Updated {formatDate(device.sidebarCountsUpdatedAt)}
+                        {device.baseline ? ` · Previous at ${formatDate(device.baseline.at)}` : ''}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @lg:grid-cols-3 @5xl:grid-cols-5">
+                      {SIDEBAR_LABELS.map(({ key, label }) => {
+                        const change = device.sidebarCountsDelta?.[key] ?? null;
+                        return (
+                          <div
+                            key={key}
+                            className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]"
+                          >
+                            <div className="text-[11px] leading-snug font-medium break-words text-slate-500 dark:text-slate-400">
+                              {label}
+                            </div>
+                            <div className="mt-1 text-lg leading-tight font-bold tabular-nums text-slate-900 dark:text-white">
+                              {fmt(device.sidebarCounts?.[key])}
+                            </div>
+                            <div className="mt-1 space-y-0.5 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                              <div>Previous {fmt(device.baseline?.counts[key])}</div>
+                              <div
+                                className={
+                                  change === null || change === 0
+                                    ? ''
+                                    : change > 0
+                                      ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                                      : 'font-semibold text-red-600 dark:text-red-400'
+                                }
+                              >
+                                Change {fmtSigned(change)}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <p className="rounded-xl border border-emerald-100 bg-emerald-50/70 px-3 py-2.5 text-xs leading-relaxed font-medium break-words text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    {device.progress.beforeAfter.headline
+                      || 'Before vs after: set previous days to see the improvement rate.'}
+                    {device.progress.beforeAfter.perDayChange !== null
+                      && ` (${fmtSigned(device.progress.beforeAfter.perDayChange)}/day)`}
+                  </p>
+                  {device.bhataAccountHistory.length > 1 && (
+                    <p className="text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
+                      Account history:{' '}
+                      {device.bhataAccountHistory.map((entry) =>
+                        `${bhataLabel(entry)} (${formatDate(entry.firstSeenAt)} – ${formatDate(entry.lastSeenAt)})`,
+                      ).join(' · ')}
+                    </p>
+                  )}
+
+                  <details
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-1 dark:border-slate-700 dark:bg-[#111827]"
+                    open={openDetails.has(device.id)}
+                    onToggle={(e) => { if (e.target === e.currentTarget) handleDetailsToggle(device.id, e.currentTarget.open); }}
+                  >
+                    <summary className="flex min-h-[44px] cursor-pointer items-center text-xs font-semibold text-emerald-700 select-none dark:text-emerald-300">
+                      Progress, rates and daily stats
+                    </summary>
+                    <div className="space-y-4 pb-3">
+                      <p className="rounded-lg bg-slate-50 px-3 py-2.5 text-xs leading-relaxed text-slate-600 tabular-nums dark:bg-[#090D16] dark:text-slate-300">
+                        Today {device.progress.todayWork} vs yesterday {device.progress.yesterdayWork}
+                        {' · '}7-day average {device.progress.sevenDayAverageWork}/day
+                        {' · '}Active days {device.progress.activeDays}
+                        {' · '}Streak {device.progress.streakDays} day(s)
+                        {' · '}Trend {device.progress.trend}
+                      </p>
+                      <ul className="space-y-2 @3xl:hidden">
+                        {device.rateTable.map((row) => (
+                          <li key={row.key} className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
+                            <div className="text-xs font-semibold break-words text-slate-800 dark:text-slate-100">
+                              {RATE_LABELS[row.key] || row.key}
+                            </div>
+                            <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs tabular-nums">
+                              {([
+                                ['Previous', fmt(row.previous)],
+                                ['Now', fmt(row.now)],
+                                ['Change', fmtSigned(row.change)],
+                                ['Before rate/day', fmt(row.beforeRatePerDay)],
+                                ['After rate/day', fmt(row.afterRatePerDay)],
+                                ['Rate change', fmtSigned(row.rateChange)],
+                              ] as [string, string][]).map(([label, value]) => (
+                                <div key={label} className="flex items-baseline justify-between gap-2">
+                                  <dt className="text-slate-500 dark:text-slate-400">{label}</dt>
+                                  <dd className="font-semibold text-slate-800 dark:text-slate-100">{value}</dd>
+                                </div>
+                              ))}
+                            </dl>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="hidden overflow-x-auto rounded-xl border border-slate-200 @3xl:block dark:border-slate-700">
+                        <table className="w-full min-w-[640px] text-left text-xs">
                           <thead>
-                            <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                              <th className="py-1.5 pr-3 font-medium">Date (Dhaka)</th>
-                              <th className="py-1.5 pr-3 font-medium">Sidebar counts</th>
-                              <th className="py-1.5 pr-3 font-medium">Change that day</th>
-                              <th className="py-1.5 pr-3 font-medium">Change since activation</th>
-                              <th className="py-1.5 pr-3 font-medium">Work / Extract / Identity</th>
-                              <th className="py-1.5 font-medium">Last seen</th>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Count</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Previous</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Now</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Before rate/day</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">After rate/day</th>
+                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Rate change</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {[...device.dailyStats].reverse().map((day) => (
-                              <tr key={day.date} className="border-b border-slate-100 dark:border-slate-800">
-                                <td className="py-1.5 pr-3 tabular-nums">{day.date}</td>
-                                <td className="py-1.5 pr-3 tabular-nums">{countsLine(day.sidebarCounts)}</td>
-                                <td className="py-1.5 pr-3 tabular-nums">{signedCountsLine(day.changeThatDay)}</td>
-                                <td className="py-1.5 pr-3 tabular-nums">{signedCountsLine(day.changeSinceActivation)}</td>
-                                <td className="py-1.5 pr-3 tabular-nums">
-                                  {day.counts.work} / {day.counts.extract} / {day.counts.identityCheck}
-                                </td>
-                                <td className="py-1.5">{formatDate(day.lastSeenAt)}</td>
+                            {device.rateTable.map((row) => (
+                              <tr key={row.key} className="border-b border-slate-100 transition-colors last:border-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+                                <td className="px-3 py-2.5 font-medium break-words">{RATE_LABELS[row.key] || row.key}</td>
+                                <td className="px-3 py-2.5 tabular-nums">{fmt(row.previous)}</td>
+                                <td className="px-3 py-2.5 font-semibold tabular-nums">{fmt(row.now)}</td>
+                                <td className="px-3 py-2.5 tabular-nums">{fmtSigned(row.change)}</td>
+                                <td className="px-3 py-2.5 tabular-nums">{fmt(row.beforeRatePerDay)}</td>
+                                <td className="px-3 py-2.5 tabular-nums">{fmt(row.afterRatePerDay)}</td>
+                                <td className="px-3 py-2.5 tabular-nums">{fmtSigned(row.rateChange)}</td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       </div>
-                    )}
-                  </div>
-                </details>
+                      <p className="-mt-2 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        Panel rows: previous rate is 0 — there was no bookmarklet before.
+                      </p>
 
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  {device.status === 'off' ? (
+                      <form
+                        className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-[#090D16]"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const data = new FormData(e.currentTarget);
+                          const workingDays = String(data.get('workingDays') || '').trim();
+                          const startDate = String(data.get('startDate') || '').trim();
+                          const payload = workingDays
+                            ? { previousWorkingDays: Number(workingDays) }
+                            : { previousWork: { startDate } };
+                          void act(device, 'previous-work',
+                            () => patch(device, payload),
+                            `Saved previous work for “${device.name}”.`);
+                        }}
+                      >
+                        <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          Previous work (before bookmarklet)
+                        </p>
+                        <div className="grid grid-cols-1 items-end gap-2 @sm:grid-cols-2 @3xl:grid-cols-[1fr_1fr_auto]">
+                        <div className="min-w-0">
+                          <label className={labelClass}>Previous working days</label>
+                          <input
+                            name="workingDays"
+                            type="number"
+                            min="1"
+                            defaultValue={device.previousWork?.workingDays ?? ''}
+                            placeholder="e.g. 10"
+                            className={smallInputClass}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <label className={labelClass}>or previous work start date</label>
+                          <input
+                            name="startDate"
+                            type="date"
+                            defaultValue={device.previousWork?.startDate ?? ''}
+                            className={smallInputClass}
+                          />
+                        </div>
+                        <button type="submit" disabled={busy !== null} className={`${smallButtonClass} w-full @3xl:w-auto`}>
+                          Save previous days
+                        </button>
+                        </div>
+                      </form>
+
+                      <details className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1 dark:border-slate-700 dark:bg-[#090D16]">
+                        <summary className="flex min-h-[44px] cursor-pointer items-center text-xs font-semibold text-slate-700 select-none dark:text-slate-200">
+                          Previous counts before bookmarklet — edit only if wrong
+                        </summary>
+                      <form
+                        key={`${device.id}-${device.baseline?.at || 'none'}`}
+                        className="space-y-3 pb-3"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const data = new FormData(e.currentTarget);
+                          const counts: Record<string, number | null> = {};
+                          for (const { key } of SIDEBAR_LABELS) {
+                            const raw = String(data.get(key) || '').trim();
+                            counts[key] = raw === '' ? null : Number(raw);
+                          }
+                          const date = String(data.get('baselineDate') || '').trim();
+                          void act(device, 'baseline',
+                            () => patch(device, {
+                              baseline: { counts, ...(date ? { date } : {}) },
+                            }),
+                            `Saved Previous (before activation) baseline for “${device.name}”.`);
+                        }}
+                      >
+                        <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          Edit Previous (before activation) baseline
+                        </p>
+                        <div className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @lg:grid-cols-3 @5xl:grid-cols-6">
+                          {SIDEBAR_LABELS.map(({ key, label }) => (
+                            <div key={key} className="min-w-0">
+                              <label className={labelClass}>{label}</label>
+                              <input
+                                name={key}
+                                type="number"
+                                min="0"
+                                defaultValue={device.baseline?.counts[key] ?? ''}
+                                className={smallInputClass}
+                              />
+                            </div>
+                          ))}
+                          <div className="min-w-0">
+                            <label className={labelClass}>Baseline date</label>
+                            <input name="baselineDate" type="date" className={smallInputClass} />
+                          </div>
+                        </div>
+                        <button type="submit" disabled={busy !== null} className={smallButtonClass}>
+                          Save baseline
+                        </button>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Day-by-day data before first activation cannot be recovered from
+                          sidebar totals alone, so no past daily rows are shown for that period.
+                        </p>
+                      </form>
+                      </details>
+
+                      {device.dailyStats.length > 0 && (
+                        <>
+                        <ul className="space-y-2 @4xl:hidden">
+                          {[...device.dailyStats].reverse().map((day) => (
+                            <li key={day.date} className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
+                              <div className="text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-100">
+                                {day.date} <span className="font-normal text-slate-500 dark:text-slate-400">(Dhaka)</span>
+                              </div>
+                              <dl className="mt-2 space-y-1.5 text-xs tabular-nums">
+                                {([
+                                  ['Sidebar counts', countsLine(day.sidebarCounts)],
+                                  ['Change that day', signedCountsLine(day.changeThatDay)],
+                                  ['Change since activation', signedCountsLine(day.changeSinceActivation)],
+                                  ['Work / Extract / Identity', `${day.counts.work} / ${day.counts.extract} / ${day.counts.identityCheck}`],
+                                  ['Last seen', formatDate(day.lastSeenAt)],
+                                ] as [string, string][]).map(([label, value]) => (
+                                  <div key={label} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                                    <dt className="text-slate-500 dark:text-slate-400">{label}</dt>
+                                    <dd className="font-semibold break-words text-slate-800 dark:text-slate-100">{value}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="hidden overflow-x-auto rounded-xl border border-slate-200 @4xl:block dark:border-slate-700">
+                          <table className="w-full min-w-[720px] text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Date (Dhaka)</th>
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Sidebar counts</th>
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change that day</th>
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change since activation</th>
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Work / Extract / Identity</th>
+                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Last seen</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {[...device.dailyStats].reverse().map((day) => (
+                                <tr key={day.date} className="border-b border-slate-100 transition-colors last:border-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+                                  <td className="px-3 py-2.5 font-medium whitespace-nowrap tabular-nums">{day.date}</td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{countsLine(day.sidebarCounts)}</td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{signedCountsLine(day.changeThatDay)}</td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{signedCountsLine(day.changeSinceActivation)}</td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">
+                                    {day.counts.work} / {day.counts.extract} / {day.counts.identityCheck}
+                                  </td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{formatDate(day.lastSeenAt)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        </>
+                      )}
+                    </div>
+                  </details>
+
+                  {/* Actions */}
+                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3.5 dark:border-slate-700">
+                    {device.status === 'off' ? (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        className={smallButtonClass}
+                        onClick={() => void act(device, 'on',
+                          () => patch(device, { status: 'active' }),
+                          `Turned “${device.name}” on.`)}
+                      >
+                        Turn on
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        className={smallButtonClass}
+                        onClick={() => void act(device, 'off',
+                          () => patch(device, { status: 'off' }),
+                          `Turned “${device.name}” off.`)}
+                      >
+                        Turn off
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy !== null}
                       className={smallButtonClass}
-                      onClick={() => void act(device, 'on',
-                        () => patch(device, { status: 'active' }),
-                        `Turned “${device.name}” on.`)}
+                      onClick={() => {
+                        const base = Math.max(
+                          Date.now(),
+                          device.expiresAt ? Date.parse(device.expiresAt) : 0,
+                        );
+                        void act(device, 'extend',
+                          () => patch(device, {
+                            expiresAt: new Date(base + 30 * 24 * 60 * 60 * 1000).toISOString(),
+                          }),
+                          `Extended “${device.name}” by 30 days.`);
+                      }}
                     >
-                      Turn on
+                      Extend +30 days
                     </button>
-                  ) : (
+                    <input
+                      type="date"
+                      aria-label={`Set expiry date for ${device.name}`}
+                      value={expiryInputs[device.id] || ''}
+                      onChange={(e) => setExpiryInputs((prev) => ({ ...prev, [device.id]: e.target.value }))}
+                      className="min-h-[40px] min-w-[150px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 sm:flex-none dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100"
+                    />
                     <button
                       type="button"
-                      disabled={busy !== null}
+                      disabled={busy !== null || !expiryInputs[device.id]}
                       className={smallButtonClass}
-                      onClick={() => void act(device, 'off',
-                        () => patch(device, { status: 'off' }),
-                        `Turned “${device.name}” off.`)}
-                    >
-                      Turn off
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    className={smallButtonClass}
-                    onClick={() => {
-                      const base = Math.max(
-                        Date.now(),
-                        device.expiresAt ? Date.parse(device.expiresAt) : 0,
-                      );
-                      void act(device, 'extend',
+                      onClick={() => void act(device, 'expiry',
                         () => patch(device, {
-                          expiresAt: new Date(base + 30 * 24 * 60 * 60 * 1000).toISOString(),
+                          expiresAt: new Date(`${expiryInputs[device.id]}T23:59:59`).toISOString(),
                         }),
-                        `Extended “${device.name}” by 30 days.`);
-                    }}
-                  >
-                    Extend +30 days
-                  </button>
-                  <input
-                    type="date"
-                    aria-label={`Set expiry date for ${device.name}`}
-                    value={expiryInputs[device.id] || ''}
-                    onChange={(e) => setExpiryInputs((prev) => ({ ...prev, [device.id]: e.target.value }))}
-                    className="min-h-[36px] rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy !== null || !expiryInputs[device.id]}
-                    className={smallButtonClass}
-                    onClick={() => void act(device, 'expiry',
-                      () => patch(device, {
-                        expiresAt: new Date(`${expiryInputs[device.id]}T23:59:59`).toISOString(),
-                      }),
-                      `Set expiry for “${device.name}”.`)}
-                  >
-                    Set expiry
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    className={smallButtonClass}
-                    onClick={() => void act(device, 'no-expiry',
-                      () => patch(device, { expiresAt: null }),
-                      `Removed expiry for “${device.name}”.`)}
-                  >
-                    No expiry
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    className={smallButtonClass}
-                    onClick={() => {
-                      if (!window.confirm(`Regenerate the key for “${device.name}”? The old key and the bound browser stop working immediately.`)) return;
-                      void act(device, 'regenerate',
-                        () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/regenerate`, { method: 'POST' }),
-                        `New key for “${device.name}” — copy it now, it is shown only once.`);
-                    }}
-                  >
-                    Regenerate key
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    className={smallButtonClass}
-                    onClick={() => {
-                      if (!window.confirm(`Unbind “${device.name}”? The current browser stops working until the key is entered again.`)) return;
-                      void act(device, 'unbind',
-                        () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/unbind`, { method: 'POST' }),
-                        `Unbound “${device.name}”.`);
-                    }}
-                  >
-                    Unbind
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    className={`${smallButtonClass} hover:border-red-400 hover:text-red-600 dark:hover:border-red-400 dark:hover:text-red-400`}
-                    onClick={() => {
-                      if (!window.confirm(`Delete device “${device.name}” and its counts? This cannot be undone.`)) return;
-                      void act(device, 'delete',
-                        () => request(`/api/admin/devices/${encodeURIComponent(device.id)}`, { method: 'DELETE' }),
-                        `Deleted “${device.name}”.`);
-                    }}
-                  >
-                    Delete
-                  </button>
+                        `Set expiry for “${device.name}”.`)}
+                    >
+                      Set expiry
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      className={smallButtonClass}
+                      onClick={() => void act(device, 'no-expiry',
+                        () => patch(device, { expiresAt: null }),
+                        `Removed expiry for “${device.name}”.`)}
+                    >
+                      No expiry
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      className={smallButtonClass}
+                      onClick={() => {
+                        if (!window.confirm(`Regenerate the key for “${device.name}”? The old key and the bound browser stop working immediately.`)) return;
+                        void act(device, 'regenerate',
+                          () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/regenerate`, { method: 'POST' }),
+                          `New key for “${device.name}” — copy it now, it is shown only once.`);
+                      }}
+                    >
+                      Regenerate key
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      className={smallButtonClass}
+                      onClick={() => {
+                        if (!window.confirm(`Unbind “${device.name}”? The current browser stops working until the key is entered again.`)) return;
+                        void act(device, 'unbind',
+                          () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/unbind`, { method: 'POST' }),
+                          `Unbound “${device.name}”.`);
+                      }}
+                    >
+                      Unbind
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      className={`${smallButtonClass} border-red-200 text-red-600 hover:border-red-400 hover:text-red-700 dark:border-red-900/70 dark:text-red-400 dark:hover:border-red-400 dark:hover:text-red-300`}
+                      onClick={() => {
+                        if (!window.confirm(`Delete device “${device.name}” and its counts? This cannot be undone.`)) return;
+                        void act(device, 'delete',
+                          () => request(`/api/admin/devices/${encodeURIComponent(device.id)}`, { method: 'DELETE' }),
+                          `Deleted “${device.name}”.`);
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </div>
               </li>
             ))}

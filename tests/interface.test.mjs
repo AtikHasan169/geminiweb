@@ -193,3 +193,94 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /<details/);
   assert.match(card, /Raw response/);
 });
+
+test('refresh restores the current view from hash, query, or storage', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  // Initial view is derived, never hard-coded to the playground: a refresh
+  // on Admin/Models/etc. must land back on that same page.
+  assert.doesNotMatch(app, /useState<StudioView>\('playground'\)/);
+  assert.match(app, /useState<StudioView>\(\(\) => readInitialView\(\)\)/);
+  assert.match(app, /function parseViewValue/);
+  assert.match(app, /window\.location\.hash/);
+  assert.match(app, /searchParams\.get\('view'\)/);
+  assert.match(app, /gemini_gateway_active_view/);
+  // Selecting a view records it in the URL hash + storage, and back/forward
+  // (hashchange) moves the UI with it.
+  assert.match(app, /const selectView = useCallback/);
+  assert.match(app, /#\/\$\{view\}/);
+  assert.match(app, /addEventListener\('hashchange'/);
+  assert.match(app, /onSelectView=\{selectView\}/);
+  assert.doesNotMatch(app, /onSelectView=\{setActiveView\}/);
+});
+
+test('a transient 401 never deletes the stored admin login', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  // The stored token is cleared in exactly one place: explicit sign-out.
+  // A 401 during a redeploy only locks the screen; the retained token is
+  // re-checked on refresh / by the delayed recheck and unlocks again.
+  const clears = app.match(/updateAdminToken\(null\)/g) || [];
+  assert.equal(clears.length, 1, 'token cleared only on explicit logout');
+  const logoutAt = app.indexOf('async function handleLogout');
+  const clearAt = app.indexOf('updateAdminToken(null)');
+  assert.ok(logoutAt > 0 && clearAt > logoutAt && clearAt - logoutAt < 400);
+  assert.match(app, /const handleUnauthorized = useCallback/);
+  assert.match(app, /onUnauthorized=\{handleUnauthorized\}/);
+  assert.doesNotMatch(app, /status\.authRequired && !status\.authenticated && storedToken\) \{\s*updateAdminToken/);
+});
+
+test('refresh restores scroll, theme, and open device detail', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /gemini_gateway_scroll_/);
+  assert.match(app, /sessionStorage\.setItem\(scrollStorageKey/);
+  assert.match(app, /window\.scrollTo\(0, savedScroll\)/);
+  assert.match(app, /gemini_gateway_theme/);
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  assert.match(devices, /gemini_gateway_open_devices/);
+  assert.match(devices, /open=\{openDetails\.has\(device\.id\)\}/);
+  assert.match(devices, /onToggle=\{/);
+});
+
+test('admin and devices stay readable and tappable on mobile', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  // Small action buttons keep a real tap target on phones.
+  assert.match(devices, /min-h-\[40px\][^']*items-center justify-center/);
+  assert.match(devices, /rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6/);
+  assert.match(devices, /overflow-x-auto rounded-xl border/);
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6/);
+  const css = read('ui', 'src', 'index.css');
+  assert.match(css, /color-scheme: dark/);
+  assert.match(css, /-webkit-tap-highlight-color: transparent/);
+});
+
+test('device card is tiles and wrapping grids, not a dot-separated text wall', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  assert.doesNotMatch(devices, /Bhata account: \{bhataLabel/);
+  assert.doesNotMatch(devices, /Sidebar counts \(draft new \//);
+  // Compact stat tiles, account grid that wraps long values, and five
+  // labelled sidebar tiles each showing now / previous / change.
+  assert.match(devices, /\['Work', device\.counts\.work/);
+  assert.match(devices, /\['Today', device\.todayWork/);
+  assert.match(devices, /grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-4/);
+  assert.match(devices, /\[overflow-wrap:anywhere\]/);
+  assert.match(devices, /SIDEBAR_LABELS\.map\(\(\{ key, label \}\) => \{/);
+  assert.match(devices, /Previous \{fmt\(device\.baseline\?\.counts\[key\]\)\}/);
+  assert.match(devices, /Change \{fmtSigned\(change\)\}/);
+});
+
+test('admin/devices responsive: single-column mobile, wider desktop grid', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /max-w-\[1200px\]/);
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  assert.match(devices, /xl:grid-cols-2/);
+  assert.match(devices, /@container/);
+  assert.match(devices, /grid grid-cols-1 gap-2 @sm:grid-cols-2 @lg:grid-cols-3 @5xl:grid-cols-5/);
+  // Rate/daily data is cards on narrow cards, tables only when they fit.
+  assert.match(devices, /@3xl:hidden/);
+  assert.match(devices, /hidden overflow-x-auto[^']*@3xl:block/);
+  assert.match(devices, /@4xl:hidden/);
+  assert.match(devices, /hidden overflow-x-auto[^']*@4xl:block/);
+  // Baseline edit collapsed by default with the plain explanation.
+  assert.match(devices, /Previous counts before bookmarklet — edit only if wrong/);
+  assert.doesNotMatch(devices, /<details[^>]*open[^>]*>\s*<summary[^>]*>\s*Previous counts/);
+});

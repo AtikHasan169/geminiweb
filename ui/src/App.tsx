@@ -35,6 +35,55 @@ import type {
 } from './types.ts';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'gemini_gateway_admin_token';
+const ACTIVE_VIEW_STORAGE_KEY = 'gemini_gateway_active_view';
+const THEME_STORAGE_KEY = 'gemini_gateway_theme';
+const STUDIO_VIEWS: StudioView[] = ['playground', 'models', 'docs', 'admin', 'deploy'];
+
+function parseViewValue(value: string | null | undefined): StudioView | null {
+  if (!value) return null;
+  const cleaned = value.replace(/^#\/?/, '').split(/[/?&]/)[0].trim().toLowerCase();
+  return (STUDIO_VIEWS as string[]).includes(cleaned) ? (cleaned as StudioView) : null;
+}
+
+// Refresh must land back on the page that was open (Admin included), not
+// always on the playground: URL hash first, then ?view=, then the last
+// view this browser used.
+function readInitialView(): StudioView {
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    return (
+      parseViewValue(window.location.hash) ||
+      parseViewValue(searchParams.get('view')) ||
+      parseViewValue(window.localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)) ||
+      'playground'
+    );
+  } catch {
+    return 'playground';
+  }
+}
+
+function readInitialDark(): boolean {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === 'light') return false;
+    if (stored === 'dark') return true;
+  } catch {
+    // Ignore storage unavailability
+  }
+  return true;
+}
+
+function scrollStorageKey(view: StudioView): string {
+  return `gemini_gateway_scroll_${view}`;
+}
+
+function readSavedScroll(view: StudioView): number {
+  try {
+    return Number(window.sessionStorage.getItem(scrollStorageKey(view))) || 0;
+  } catch {
+    return 0;
+  }
+}
 
 // Flicker guard: refreshed data that is identical to what is on screen must
 // keep the previous reference, otherwise every refresh/poll re-renders the
@@ -208,8 +257,8 @@ export default function App() {
   const [authLoaded, setAuthLoaded] = useState(false);
   const [authCheckError, setAuthCheckError] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(() => readStoredAdminToken());
-  const [activeView, setActiveView] = useState<StudioView>('playground');
-  const [isDark, setIsDark] = useState(true);
+  const [activeView, setActiveView] = useState<StudioView>(() => readInitialView());
+  const [isDark, setIsDark] = useState<boolean>(() => readInitialDark());
 
   const [models, setModels] = useState<PublicModelInfo[]>(FALLBACK_MODELS);
   const [liveDiscovered, setLiveDiscovered] = useState(false);
@@ -246,6 +295,60 @@ export default function App() {
     setAdminToken(nextToken);
     writeStoredAdminToken(nextToken);
   }, []);
+
+  const selectView = useCallback((view: StudioView) => {
+    setActiveView(view);
+    try {
+      window.localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, view);
+      const nextHash = `#/${view}`;
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', nextHash);
+      }
+    } catch {
+      // Ignore storage/history unavailability
+    }
+  }, []);
+
+  // A 401 (e.g. one request landing mid-redeploy) must never delete the
+  // stored login: it only locks the screen, then re-checks the retained
+  // token once the server settles and unlocks again if it is still valid.
+  // The stored token is cleared only by explicit sign-out; signing in
+  // again simply overwrites it.
+  const authRecheckTimerRef = useRef<number | null>(null);
+  const lastAuthRecheckAtRef = useRef(0);
+  const refreshCookieStatusRef = useRef<
+    ((tokenOverride?: string | null) => Promise<void>) | null
+  >(null);
+  const handleUnauthorized = useCallback(() => {
+    setAuthState({ authRequired: true, authenticated: false });
+    const now = Date.now();
+    if (authRecheckTimerRef.current !== null) return;
+    if (now - lastAuthRecheckAtRef.current < 15000) return;
+    if (!readStoredAdminToken()) return;
+    lastAuthRecheckAtRef.current = now;
+    authRecheckTimerRef.current = window.setTimeout(() => {
+      authRecheckTimerRef.current = null;
+      const storedToken = readStoredAdminToken();
+      if (!storedToken) return;
+      fetch('/api/auth/status', {
+        headers: { Authorization: `Bearer ${storedToken}` },
+      })
+        .then(async (res) => (res.ok ? ((await res.json()) as AuthStatus) : null))
+        .then((status) => {
+          if (!status || typeof status.authRequired !== 'boolean') return;
+          if (!status.authRequired || status.authenticated) {
+            const refreshed = (status as AuthStatus & { adminToken?: string }).adminToken;
+            if (refreshed) updateAdminToken(refreshed);
+            setAuthState(status);
+            setAuthCheckError(null);
+            void refreshCookieStatusRef.current?.(refreshed || storedToken);
+          }
+        })
+        .catch(() => {
+          // Still unreachable; the retained token is re-checked on refresh.
+        });
+    }, 2500);
+  }, [updateAdminToken]);
 
   const buildAdminHeaders = useCallback(
     (tokenOverride?: string | null): Record<string, string> => {
@@ -341,8 +444,7 @@ export default function App() {
           headers: buildAdminHeaders(tokenOverride),
         });
         if (res.status === 401) {
-          updateAdminToken(null);
-          setAuthState({ authRequired: true, authenticated: false });
+          handleUnauthorized();
           return;
         }
         if (res.ok) {
@@ -354,8 +456,12 @@ export default function App() {
         // Ignore transient network error
       }
     },
-    [buildAdminHeaders, updateAdminToken],
+    [buildAdminHeaders, handleUnauthorized],
   );
+
+  useEffect(() => {
+    refreshCookieStatusRef.current = refreshCookieStatus;
+  }, [refreshCookieStatus]);
 
   useEffect(() => {
     const storedToken = readStoredAdminToken();
@@ -376,7 +482,9 @@ export default function App() {
           setAuthCheckError(null);
           setAuthLoaded(true);
           if (status.authRequired && !status.authenticated && storedToken) {
-            updateAdminToken(null);
+            // Keep the stored login (transient 401 / redeploy): lock for
+            // now and let the delayed re-check unlock if it still works.
+            handleUnauthorized();
           }
           if (!status.authRequired || status.authenticated) {
             void refreshCookieStatus(storedToken);
@@ -391,7 +499,7 @@ export default function App() {
       });
     void fetchModels(false);
     void fetchUsageSnapshot(true);
-  }, [fetchModels, fetchUsageSnapshot, refreshCookieStatus, updateAdminToken]);
+  }, [fetchModels, fetchUsageSnapshot, handleUnauthorized, refreshCookieStatus, updateAdminToken]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -408,11 +516,104 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage unavailability
+    }
   }, [isDark]);
+
+  // Normalise the URL to the restored view once, then follow back/forward.
+  const initialViewRef = useRef(activeView);
+  const initialScrollRef = useRef(readSavedScroll(activeView));
+  const activeViewRef = useRef(activeView);
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, initialViewRef.current);
+      if (parseViewValue(window.location.hash) !== initialViewRef.current) {
+        window.history.replaceState(null, '', `#/${initialViewRef.current}`);
+      }
+    } catch {
+      // Ignore storage/history unavailability
+    }
+    const onHashChange = () => {
+      const view = parseViewValue(window.location.hash);
+      if (!view) return;
+      setActiveView(view);
+      try {
+        window.localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, view);
+      } catch {
+        // Ignore storage unavailability
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  // Remember scroll per view so a refresh returns to the same place.
+  useEffect(() => {
+    if ('scrollRestoration' in window.history) {
+      window.history.scrollRestoration = 'manual';
+    }
+    let ticking = false;
+    const save = () => {
+      try {
+        window.sessionStorage.setItem(scrollStorageKey(activeViewRef.current), String(Math.round(window.scrollY)));
+      } catch {
+        // Ignore storage unavailability
+      }
+    };
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(() => {
+        ticking = false;
+        save();
+      });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', save);
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', save);
+    };
+  }, []);
+
+  const scrollRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!authLoaded || scrollRestoredRef.current) return;
+    scrollRestoredRef.current = true;
+    const savedScroll = initialScrollRef.current;
+    if (savedScroll <= 0) return;
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+    };
+    window.addEventListener('wheel', cancel, { passive: true, once: true });
+    window.addEventListener('touchmove', cancel, { passive: true, once: true });
+    const restore = () => {
+      // Async cards (devices, usage) grow the page after first paint, so
+      // retry briefly; stop if the user scrolls or switches view.
+      if (!cancelled && activeViewRef.current === initialViewRef.current) {
+        window.scrollTo(0, savedScroll);
+      }
+    };
+    const frame = window.requestAnimationFrame(restore);
+    const timers = [window.setTimeout(restore, 350), window.setTimeout(restore, 900)];
+    return () => {
+      window.cancelAnimationFrame(frame);
+      timers.forEach((timer) => window.clearTimeout(timer));
+      window.removeEventListener('wheel', cancel);
+      window.removeEventListener('touchmove', cancel);
+    };
+  }, [authLoaded]);
 
   function openInPlayground(preset: PresetKey, modelId?: string) {
     setLaunchSpec({ preset, model: modelId, nonce: Date.now() });
-    setActiveView('playground');
+    selectView('playground');
   }
 
   async function handleSaveCookies(e: FormEvent) {
@@ -452,8 +653,7 @@ export default function App() {
       }
 
       if (res.status === 401 && body.code !== 'GOOGLE_COOKIES_INVALID') {
-        updateAdminToken(null);
-        setAuthState({ authRequired: true, authenticated: false });
+        handleUnauthorized();
         return;
       }
       if (!res.ok) {
@@ -508,8 +708,7 @@ export default function App() {
         rotated?: boolean;
       };
       if (res.status === 401 && body.code !== 'GOOGLE_COOKIES_INVALID') {
-        updateAdminToken(null);
-        setAuthState({ authRequired: true, authenticated: false });
+        handleUnauthorized();
         return;
       }
       if (!res.ok) {
@@ -541,8 +740,7 @@ export default function App() {
       headers: buildAdminHeaders(),
     });
     if (res.status === 401) {
-      updateAdminToken(null);
-      setAuthState({ authRequired: true, authenticated: false });
+      handleUnauthorized();
       return;
     }
     if (res.ok) {
@@ -575,8 +773,7 @@ export default function App() {
         }),
       });
       if (res.status === 401) {
-        updateAdminToken(null);
-        setAuthState({ authRequired: true, authenticated: false });
+        handleUnauthorized();
         return;
       }
       if (!res.ok) {
@@ -617,8 +814,7 @@ export default function App() {
         headers: buildAdminHeaders(),
       });
       if (res.status === 401) {
-        updateAdminToken(null);
-        setAuthState({ authRequired: true, authenticated: false });
+        handleUnauthorized();
         return;
       }
       if (res.ok) {
@@ -638,6 +834,10 @@ export default function App() {
   }
 
   async function handleLogout() {
+    if (authRecheckTimerRef.current !== null) {
+      window.clearTimeout(authRecheckTimerRef.current);
+      authRecheckTimerRef.current = null;
+    }
     await fetch('/api/logout', { method: 'POST', headers: buildAdminHeaders() });
     updateAdminToken(null);
     setCookieStatus(null);
@@ -753,7 +953,7 @@ for block in msg.content:
     <div className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={selectView}
         primaryActionLabel={activeView === 'admin' ? 'Clear Cookies' : 'Refresh Models'}
         onPrimaryAction={() => {
           if (activeView === 'admin') {
@@ -769,18 +969,18 @@ for block in msg.content:
         }
       />
 
-      <main className="mx-auto max-w-[1400px] space-y-5 px-4 py-4 pb-24 md:space-y-6 md:px-6 md:py-6 md:pb-8">
+      <main className="mx-auto max-w-[1400px] space-y-4 px-3.5 py-4 pb-24 sm:px-4 md:space-y-6 md:px-6 md:py-6 md:pb-8">
         {/* Workspace Toolbar Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4 md:gap-4 dark:border-slate-800">
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-4 md:gap-4 dark:border-slate-800">
           <div className="min-w-0">
-            <h1 className="text-base font-semibold tracking-tight text-slate-900 sm:text-lg dark:text-white">
+            <h1 className="text-lg font-bold tracking-tight text-balance text-slate-900 sm:text-xl dark:text-white">
               {meta.title}
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{meta.subtitle}</p>
+            <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-500 sm:text-[13px] dark:text-slate-400">{meta.subtitle}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+            <span className="max-w-full rounded-full border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] leading-relaxed break-words text-slate-600 shadow-sm dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300">
               {statusLabel}
             </span>
 
@@ -788,7 +988,7 @@ for block in msg.content:
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-red-400 hover:text-red-600 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:border-red-400 hover:text-red-600 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span>Sign Out</span>
@@ -798,7 +998,7 @@ for block in msg.content:
             <button
               type="button"
               onClick={() => setIsDark((d) => !d)}
-              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
@@ -853,7 +1053,7 @@ for block in msg.content:
           (isAdminLocked ? (
             <LoginGate onSuccess={handleLoginSuccess} />
           ) : (
-            <div className="mx-auto max-w-[960px] space-y-6">
+            <div className="mx-auto max-w-[1200px] space-y-4 sm:space-y-6">
               {authCheckError && (
                 <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
                   <strong>Backend API connection error ({authCheckError}).</strong> Check that the
@@ -870,17 +1070,17 @@ for block in msg.content:
                 </div>
               )}
 
-              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
                       <KeyRound className="h-4 w-4" />
                     </div>
                     <div>
-                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">
                         Google Session Cookies
                       </h2>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                      <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                         Live-validated against Gemini and saved in MongoDB (cold-start loaded,
                         written back in the background); server file fallback only when
                         MongoDB is not configured.
@@ -917,7 +1117,7 @@ for block in msg.content:
                 </div>
 
                 {/* MongoDB Connection Status Row */}
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#090D16]">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-relaxed break-words dark:border-slate-800 dark:bg-[#090D16]">
                   <div className="flex items-center gap-2">
                     <Database
                       className={`h-3.5 w-3.5 shrink-0 ${
@@ -1036,7 +1236,7 @@ for block in msg.content:
                         onChange={(e) => setCookieHeader(e.target.value)}
                         placeholder="Paste full Cookie header: __Secure-1PSID=...; __Secure-1PSIDTS=...; NID=..."
                         required
-                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-xs leading-relaxed text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                       />
                     </div>
                   <div>
@@ -1061,7 +1261,7 @@ for block in msg.content:
                   {feedback && (
                     <div
                       role={feedback.type === 'err' ? 'alert' : 'status'}
-                      className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                      className={`rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
                         feedback.type === 'err'
                           ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
                           : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
@@ -1075,7 +1275,7 @@ for block in msg.content:
                     <button
                       type="submit"
                       disabled={!canSubmitCookies}
-                      className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
                     >
                       {saving ? 'Validating & Encrypting...' : 'Save & Validate Cookies'}
                     </button>
@@ -1085,32 +1285,26 @@ for block in msg.content:
 
               <EpassportAdminCard
                 adminToken={adminToken}
-                onUnauthorized={() => {
-                  updateAdminToken(null);
-                  setAuthState({ authRequired: true, authenticated: false });
-                }}
+                onUnauthorized={handleUnauthorized}
               />
 
               <DevicesAdminCard
                 adminToken={adminToken}
-                onUnauthorized={() => {
-                  updateAdminToken(null);
-                  setAuthState({ authRequired: true, authenticated: false });
-                }}
+                onUnauthorized={handleUnauthorized}
               />
 
               {/* Gateway Rate Limits & Per-Model Usage Quotas */}
-              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
                       <Activity className="h-4 w-4" />
                     </div>
                     <div>
-                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">
                         Gateway Rate Limits &amp; Per-Model Usage Quotas
                       </h2>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                      <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                         Persisted in MongoDB when configured (file fallback otherwise) with{' '}
                         <code className="font-mono">X-RateLimit-*</code> headers and HTTP{' '}
                         <code className="font-mono">429</code> enforcement.
@@ -1142,18 +1336,18 @@ for block in msg.content:
 
                 {/* Global Quota Utilization Bars */}
                 <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                       <span>Requests / Min (RPM)</span>
                       <span className="font-mono tabular-nums">
                         {usageSnapshot?.window.minuteResetSeconds ?? 60}s reset
                       </span>
                     </div>
-                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                    <div className="mt-1.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
                       {gReqMin.toLocaleString()} /{' '}
                       {rpmLimitInput > 0 ? rpmLimitInput.toLocaleString() : '∞'}
                     </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
                         className={`h-full transition-all ${getBarColorClass(rpmRatio)}`}
                         style={{ width: `${Math.max(2, Math.round(rpmRatio * 100))}%` }}
@@ -1161,18 +1355,18 @@ for block in msg.content:
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                       <span>Requests / Day (RPD)</span>
                       <span className="font-mono tabular-nums">
                         {usageSnapshot?.window.currentDayUtc || 'UTC'}
                       </span>
                     </div>
-                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                    <div className="mt-1.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
                       {gReqDay.toLocaleString()} /{' '}
                       {rpdLimitInput > 0 ? rpdLimitInput.toLocaleString() : '∞'}
                     </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
                         className={`h-full transition-all ${getBarColorClass(rpdRatio)}`}
                         style={{ width: `${Math.max(2, Math.round(rpdRatio * 100))}%` }}
@@ -1180,18 +1374,18 @@ for block in msg.content:
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                       <span>Tokens / Min (TPM)</span>
                       <span className="font-mono tabular-nums">
                         {Math.round(tpmRatio * 100)}%
                       </span>
                     </div>
-                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                    <div className="mt-1.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
                       {gTokMin.toLocaleString()} /{' '}
                       {tpmLimitInput > 0 ? tpmLimitInput.toLocaleString() : '∞'}
                     </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
                         className={`h-full transition-all ${getBarColorClass(tpmRatio)}`}
                         style={{ width: `${Math.max(2, Math.round(tpmRatio * 100))}%` }}
@@ -1199,18 +1393,18 @@ for block in msg.content:
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                       <span>Tokens / Day (TPD)</span>
                       <span className="font-mono tabular-nums">
                         {Math.round(tpdRatio * 100)}%
                       </span>
                     </div>
-                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                    <div className="mt-1.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
                       {gTokDay.toLocaleString()} /{' '}
                       {tpdLimitInput > 0 ? tpdLimitInput.toLocaleString() : '∞'}
                     </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
                         className={`h-full transition-all ${getBarColorClass(tpdRatio)}`}
                         style={{ width: `${Math.max(2, Math.round(tpdRatio * 100))}%` }}
@@ -1220,7 +1414,7 @@ for block in msg.content:
                 </div>
 
                 <form onSubmit={handleSaveUsageLimits} className="space-y-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#090D16]">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-relaxed break-words dark:border-slate-800 dark:bg-[#090D16]">
                     <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
                       <input
                         type="checkbox"
@@ -1293,15 +1487,15 @@ for block in msg.content:
                   </div>
 
                   {/* Per-Model Quotas & Live Usage Table */}
-                  <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-                    <table className="w-full text-left text-xs">
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full min-w-[720px] text-left text-xs">
                       <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-400">
                         <tr>
-                          <th className="px-3.5 py-2.5 font-semibold">Model ID</th>
-                          <th className="px-3 py-2.5 font-semibold">Daily Usage &amp; Quota Bar</th>
-                          <th className="px-3 py-2.5 font-semibold">Tokens Today</th>
-                          <th className="px-3 py-2.5 font-semibold">RPM Limit</th>
-                          <th className="px-3.5 py-2.5 font-semibold">Daily RPD Limit</th>
+                          <th className="px-3.5 py-3 text-[11px] font-semibold tracking-wide uppercase">Model ID</th>
+                          <th className="px-3 py-3 text-[11px] font-semibold tracking-wide uppercase">Daily Usage &amp; Quota Bar</th>
+                          <th className="px-3 py-3 text-[11px] font-semibold tracking-wide uppercase">Tokens Today</th>
+                          <th className="px-3 py-3 text-[11px] font-semibold tracking-wide uppercase">RPM Limit</th>
+                          <th className="px-3.5 py-3 text-[11px] font-semibold tracking-wide uppercase">Daily RPD Limit</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-mono dark:divide-slate-800">
@@ -1318,7 +1512,7 @@ for block in msg.content:
                             rule.rpdLimit > 0 ? Math.min(1, usedDay / rule.rpdLimit) : 0;
 
                           return (
-                            <tr key={m.id}>
+                            <tr key={m.id} className="transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/40">
                               <td className="px-3.5 py-2.5">
                                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                                   {m.id}
@@ -1364,7 +1558,7 @@ for block in msg.content:
                                       [m.id]: { ...rule, rpmLimit: val },
                                     }));
                                   }}
-                                  className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                                  className="min-h-[40px] w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                                 />
                               </td>
                               <td className="px-3.5 py-2.5">
@@ -1380,7 +1574,7 @@ for block in msg.content:
                                       [m.id]: { ...rule, rpdLimit: val },
                                     }));
                                   }}
-                                  className="w-28 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                                  className="min-h-[40px] w-28 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                                 />
                               </td>
                             </tr>
@@ -1393,7 +1587,7 @@ for block in msg.content:
                   {usageFeedback && (
                     <div
                       role={usageFeedback.type === 'err' ? 'alert' : 'status'}
-                      className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                      className={`rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
                         usageFeedback.type === 'err'
                           ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
                           : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
@@ -1407,7 +1601,7 @@ for block in msg.content:
                     <button
                       type="submit"
                       disabled={savingLimits}
-                      className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
                     >
                       {savingLimits ? 'Saving Limits...' : 'Save Usage Limits'}
                     </button>
@@ -1415,13 +1609,13 @@ for block in msg.content:
                 </form>
               </section>
 
-              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">
                       Quick Protocol Snippets
                     </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                       Call Multipart, OpenAI, Claude, or Gemini Native endpoints with your{' '}
                       <code className="font-mono">APP_PASSWORD</code>.
                     </p>
@@ -1452,7 +1646,7 @@ for block in msg.content:
                   </div>
                 </div>
 
-                <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                <pre className="overflow-x-auto rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
                   {getAdminSnippet(snippetTab)}
                 </pre>
 
@@ -1483,7 +1677,7 @@ for block in msg.content:
           ))}
       </main>
 
-      <MobileNavBar activeView={activeView} onSelectView={setActiveView} />
+      <MobileNavBar activeView={activeView} onSelectView={selectView} />
     </div>
   );
 }

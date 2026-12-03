@@ -24,7 +24,7 @@ export function TopBar({
   primaryActionDisabled,
 }: TopBarProps) {
   return (
-    <header className="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0D1320]">
+    <header className="border-b border-slate-200 bg-white shadow-[0_1px_0_rgb(15_23_42/0.02)] dark:border-slate-800 dark:bg-[#0D1320]">
       <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-4 px-4 py-3 md:gap-8 md:px-6 md:py-3.5">
         <button
           type="button"
@@ -45,7 +45,7 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectView(item.id)}
-                className={`shrink-0 whitespace-nowrap cursor-pointer transition-colors hover:text-slate-900 dark:hover:text-slate-100 ${
+                className={`shrink-0 cursor-pointer rounded-md px-1 py-2 whitespace-nowrap transition-colors hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none dark:hover:text-slate-100 ${
                   active
                     ? 'font-semibold text-slate-950 underline decoration-emerald-500 decoration-2 underline-offset-8 dark:text-white'
                     : ''
@@ -62,7 +62,7 @@ export function TopBar({
             type="button"
             onClick={onPrimaryAction}
             disabled={primaryActionDisabled}
-            className="min-h-[40px] shrink-0 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-45 md:px-4 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            className="min-h-[40px] shrink-0 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 md:px-4 dark:bg-emerald-600 dark:hover:bg-emerald-500"
           >
             {primaryActionLabel}
           </button>

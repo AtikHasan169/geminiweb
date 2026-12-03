@@ -49,13 +49,13 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
   }
 
   return (
-    <div className="mx-auto my-6 w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 sm:my-10 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+    <div className="mx-auto my-6 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:my-10 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
       <div className="mb-4 flex items-center gap-2.5">
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
           <Lock className="h-4 w-4" />
         </div>
         <div>
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Cookie Admin Sign In
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -109,7 +109,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
         <button
           type="submit"
           disabled={submitting}
-          className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+          className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
         >
           {submitting ? 'Signing In...' : 'Unlock Cookie Admin'}
         </button>
