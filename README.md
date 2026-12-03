@@ -26,6 +26,8 @@ whole point — the Python reimplementation's image path hangs.
 | `GET /api/nid/health\|start\|guess\|validate`, `GET /api/brn/health\|start\|guess\|validate` | NID/BRN identity check (stateless HMAC sessions, OCR via the wrapper itself) |
 | `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
+| `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
+| `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate keys (shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 
 Auth (same contract as geminiwebapi): `Authorization: Bearer
 <APP_PASSWORD>` or a session token, `X-Admin-Token: <session token>`,
@@ -183,6 +185,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/images.mjs` — image input normalisation, multipart parsing
 - `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
 - `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
+- `src/devices.mjs` — activation-key device control + bhata progress/daily stats (MongoDB `bookmarklet_devices`)
 - `src/http.mjs` — small HTTP helpers
 - `ui/` — React studio interface (Vite + Tailwind; `npm run build:ui` → `dist/`, built in the Dockerfile and served at `/`)
 - `public/` — static fallback interface, served only when `dist/` has not been built

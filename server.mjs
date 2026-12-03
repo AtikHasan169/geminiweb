@@ -58,6 +58,19 @@ import {
   startEpassportTokenWorker,
   stopEpassportTokenWorker,
 } from './src/epassport.mjs';
+import {
+  deviceActivate,
+  deviceEvent,
+  deviceHeartbeat,
+  deviceStatus,
+  deviceValidateToken,
+  devicesAdminCreate,
+  devicesAdminDelete,
+  devicesAdminList,
+  devicesAdminPatch,
+  devicesAdminRegenerate,
+  devicesAdminUnbind,
+} from './src/devices.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = process.env.GEMINIWEB_PUBLIC_DIR || path.join(__dirname, 'public');
@@ -259,6 +272,27 @@ async function route(req, res) {
 
   const readJson = async () => parseJsonBody(await readBody(req));
   const query = Object.fromEntries(url.searchParams);
+
+  // Optional device-token guard: when the bookmarklet panel sends
+  // x-device-token on a generate/identity route it must be a currently
+  // valid device token (invalid/off/expired/replaced -> 403). Requests
+  // without the header keep their existing behaviour untouched.
+  const deviceToken = req.headers['x-device-token'];
+  const guardedPath = method === 'POST' && (
+    pathname === '/api/generate' || pathname === '/api/generate/fast'
+    || pathname === '/v1/chat/completions'
+    || pathname === '/v1/messages' || pathname === '/v1/messages/count_tokens'
+    || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
+    || /^\/api\/(?:nid|brn)\/(?:start|guess|validate|epassport)$/.test(pathname)
+  );
+  if (guardedPath && deviceToken) {
+    const check = await deviceValidateToken(deviceToken);
+    if (!check.ok) {
+      const status = check.payload.code === 'store_unavailable' ? 503 : 403;
+      sendJson(res, status, check.payload, cors);
+      return;
+    }
+  }
 
   // -- Health (no auth) -----------------------------------------------------
   if (method === 'GET' && pathname === '/api/health') {
@@ -496,6 +530,131 @@ async function route(req, res) {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const backend = await backendStatus();
     sendJson(res, 200, { ...backend, version: backend.version || BACKEND_VERSION, ready: backendReady }, cors);
+    return;
+  }
+
+  // -- Activation-key devices (bookmarklet panel) ----------------------------
+  // Panel-facing: activate with the key, then x-device-token. Admin-facing:
+  // existing admin auth. Keys/tokens are never logged.
+  if (method === 'POST' && pathname === '/api/device/activate') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+      || req.socket?.remoteAddress || 'unknown';
+    const { status, payload } = await deviceActivate(body, { ip });
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/device/status') {
+    // Optional bhata identity + sidebar counts ride the query string (or
+    // x-bhata-user-* headers) on this GET; activate/event carry them in
+    // the JSON body instead.
+    const decode = (value) => {
+      if (!value) return undefined;
+      try { return decodeURIComponent(String(value)); } catch { return String(value); }
+    };
+    const bhataUser = {
+      id: query.bhataUserId || req.headers['x-bhata-user-id'],
+      username: decode(query.bhataUsername || req.headers['x-bhata-username']),
+      name: decode(query.bhataUserName || query.bhataFullName
+        || req.headers['x-bhata-user-name']),
+      role: decode(query.bhataUserRole || req.headers['x-bhata-user-role']),
+      mobile: query.bhataUserMobile,
+      email: decode(query.bhataEmail),
+      area: decode(query.bhataArea),
+      union: decode(query.bhataUnion),
+      upazila: decode(query.bhataUpazila),
+      district: decode(query.bhataDistrict),
+    };
+    const sidebarCounts = {};
+    for (const field of ['draftNew', 'draftTransferred', 'submittedNew',
+      'submittedTransferred', 'unlisted']) {
+      const raw = query[field] ?? query[`sidebar${field[0].toUpperCase()}${field.slice(1)}`];
+      sidebarCounts[field] = raw === undefined || raw === '' ? null : Number(raw);
+    }
+    const { status, payload } = await deviceStatus(deviceToken, { bhataUser, sidebarCounts });
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'POST' && pathname === '/api/device/heartbeat') {
+    let body = {};
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await deviceHeartbeat(deviceToken, body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'POST' && pathname === '/api/device/event') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await deviceEvent(deviceToken, body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (pathname === '/api/admin/devices' && (method === 'GET' || method === 'POST')) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (method === 'GET') {
+      const { status, payload } = await devicesAdminList();
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await devicesAdminCreate(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  const adminDeviceMatch = pathname.match(/^\/api\/admin\/devices\/([^/]+)(?:\/(regenerate|unbind))?$/);
+  if (adminDeviceMatch
+    && ((method === 'PATCH' || method === 'DELETE') && !adminDeviceMatch[2]
+      || method === 'POST' && adminDeviceMatch[2])) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const id = decodeURIComponent(adminDeviceMatch[1]);
+    if (method === 'DELETE') {
+      const { status, payload } = await devicesAdminDelete(id);
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    if (method === 'POST') {
+      const action = adminDeviceMatch[2] === 'regenerate'
+        ? devicesAdminRegenerate : devicesAdminUnbind;
+      const { status, payload } = await action(id);
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await devicesAdminPatch(id, body);
+    sendJson(res, status, payload, cors);
     return;
   }
 
@@ -980,8 +1139,13 @@ async function route(req, res) {
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
       '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+      '/api/device/activate', '/api/device/status', '/api/device/event',
+      '/api/device/heartbeat',
+      '/api/admin/devices',
     ]);
-    if (knownPaths.has(pathname) || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
+    if (knownPaths.has(pathname)
+      || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind))?$/.test(pathname)
+      || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {
       sendError(res, 404, 'Not Found', {}, cors);

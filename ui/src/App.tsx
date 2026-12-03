@@ -14,6 +14,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { DeployGuideView } from './components/DeployGuideView.tsx';
+import { DevicesAdminCard } from './components/DevicesAdminCard.tsx';
 import { EpassportAdminCard } from './components/EpassportAdminCard.tsx';
 import { DocsView } from './components/DocsView.tsx';
 import { LoginGate } from './components/LoginGate.tsx';
@@ -183,9 +184,9 @@ const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
       'Drop-in base URLs, authentication headers, and multi-mode Thinking examples for external automation scripts',
   },
   admin: {
-    title: 'Cookie Admin, e-Passport & Usage Limits',
+    title: 'Cookie Admin, Devices, e-Passport & Usage Limits',
     subtitle:
-      'Cookie store, e-Passport NID config, and usage limits — all in MongoDB when configured',
+      'Cookie store, activation-key devices, e-Passport NID config, and usage limits — all in MongoDB when configured',
   },
   deploy: {
     title: 'Railway Deployment',
@@ -1072,6 +1073,14 @@ for block in msg.content:
               </section>
 
               <EpassportAdminCard
+                adminToken={adminToken}
+                onUnauthorized={() => {
+                  updateAdminToken(null);
+                  setAuthState({ authRequired: true, authenticated: false });
+                }}
+              />
+
+              <DevicesAdminCard
                 adminToken={adminToken}
                 onUnauthorized={() => {
                   updateAdminToken(null);
