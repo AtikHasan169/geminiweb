@@ -436,36 +436,53 @@ function titleCase(s) {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+const BRN_MONTHS = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
 function normalizeBrnDate(s) {
   const t = String(s || '').trim();
   const m = t.match(/^(\d{4})-(\d{2})-(\d{2})/) || t.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
-  if (!m) return t;
-  if (m[0].includes('-')) return `${m[3]}/${m[2]}/${m[1]}`;
+  if (m) {
+    if (m[0].includes('-')) return `${m[3]}/${m[2]}/${m[1]}`;
+    return t;
+  }
+  // BDRIS header dates print as "25 November 2026".
+  const dm = t.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/);
+  if (dm) {
+    const mo = BRN_MONTHS[dm[2].slice(0, 3).toLowerCase()];
+    if (mo) return `${String(dm[1]).padStart(2, '0')}/${String(mo).padStart(2, '0')}/${dm[3]}`;
+  }
   return t;
 }
 
-// Map a BDRIS result-table label to a data field key.
-const BRN_LABEL_MAP = [
-  [/birth\s*registration\s*(no|number)|brn/i, 'brn'],
-  [/date\s*of\s*registration/i, 'dor'],
-  [/date\s*of\s*issue/i, 'doi'],
-  [/date\s*of\s*birth/i, 'dob'],
-  [/sex|gender/i, 'sex'],
-  [/address.*1|present\s*address/i, 'address1'],
-  [/address.*2|permanent\s*address/i, 'address2'],
-  [/name.*bangla|name\s*\(bengali\)/i, 'name_bangla'],
-  [/name.*english/i, 'name_english'],
-  [/place\s*of\s*birth.*bangla/i, 'pob_bangla'],
-  [/place\s*of\s*birth.*english/i, 'pob_english'],
-  [/mother'?s?\s*name.*bangla/i, 'mother_bangla'],
-  [/mother'?s?\s*name.*english/i, 'mother_english'],
-  [/mother'?s?\s*nationality.*bangla/i, 'mother_n_bangla'],
-  [/mother'?s?\s*nationality.*english/i, 'mother_n_english'],
-  [/father'?s?\s*name.*bangla/i, 'father_bangla'],
-  [/father'?s?\s*name.*english/i, 'father_english'],
-  [/father'?s?\s*nationality.*bangla/i, 'father_n_bangla'],
-  [/father'?s?\s*nationality.*english/i, 'father_n_english'],
-];
+
+// Extract the result page's tables as grids of plain-text cells, in
+// document order (stdlib only — no dependency). Rows are <tr>, cells
+// are <td> or <th>; nested markup inside a cell is stripped and
+// internal whitespace collapsed.
+function extractBrnTables(html) {
+  const tables = [];
+  const tableRe = /<table[^>]*>([\s\S]*?)<\/table>/gi;
+  let tm;
+  while ((tm = tableRe.exec(html)) !== null) {
+    const rows = [];
+    const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let rm;
+    while ((rm = rowRe.exec(tm[1])) !== null) {
+      const cells = [];
+      const cellRe = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
+      let cm;
+      while ((cm = cellRe.exec(rm[1])) !== null) {
+        cells.push(stripHtml(cm[1]).replace(/\s+/g, ' '));
+      }
+      rows.push(cells);
+    }
+    tables.push(rows);
+  }
+  return tables;
+}
 
 export function parseBrnResult(html) {
   const text = String(html || '');
@@ -493,26 +510,63 @@ export function parseBrnResult(html) {
   if (dangerMessages.length) {
     return { status: 'FAILED', error: dangerMessages[0] };
   }
-  const data = {};
-  const rowRe = /<tr[^>]*>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>/gi;
-  let m;
-  while ((m = rowRe.exec(text)) !== null) {
-    const label = stripHtml(m[1]);
-    const value = stripHtml(m[2]);
-    if (!label || !value) continue;
-    for (const [re, key] of BRN_LABEL_MAP) {
-      if (re.test(label) && !(key in data)) {
-        data[key] = value;
-        break;
-      }
-    }
-  }
-  if (Object.keys(data).length === 0) {
-    return { status: 'FAILED', error: 'No Record Found' };
-  }
-  for (const d of ['dor', 'doi', 'dob']) {
-    if (data[d]) data[d] = normalizeBrnDate(data[d]);
-  }
+  // BDRIS result pages carry TWO positional tables — labels are Bangla,
+  // so English label matching cannot work and previously returned
+  // SUCCESS with one garbage field and no names, leaving the panel
+  // with nothing to compare. Table 0 is the header (row 2 =
+  // registration date / office / issuance date, row 4 = date of birth /
+  // BRN / sex) and table 1 is the names (row 0 = person, row 1 = place
+  // of birth, row 2 = mother, row 3 = mother nationality, row 4 =
+  // father, row 5 = father nationality; cell [1] = Bangla value,
+  // cell [3] = English value). Never SUCCESS without the names.
+  const tables = extractBrnTables(text);
+  const shapeError = { status: 'FAILED', error: 'Unexpected result page shape from BDRIS.' };
+  if (tables.length < 2) return shapeError;
+  const t1 = tables[0];
+  const t2 = tables[1];
+  if (t1.length < 5 || (t1[2] || []).length < 3 || (t1[4] || []).length < 3) return shapeError;
+  if (t2.length < 6) return shapeError;
+  const rowPair = (rowIdx) => {
+    const row = t2[rowIdx] || [];
+    if (row.length < 4) return null;
+    return [row[1], row[3]];
+  };
+  const pairs = [0, 1, 2, 3, 4, 5].map(rowPair);
+  if (pairs.some((p) => p === null)) return shapeError;
+  const [nameBn, nameEn] = pairs[0];
+  const [pobBn, pobEn] = pairs[1];
+  const [motherBn, motherEn] = pairs[2];
+  const [motherNatBn, motherNatEn] = pairs[3];
+  const [fatherBn, fatherEn] = pairs[4];
+  const [fatherNatBn, fatherNatEn] = pairs[5];
+  // NEVER return SUCCESS without the names — a SUCCESS with no portal
+  // names makes the panel mark the BRN correct while the name check
+  // silently does nothing.
+  if (!nameBn || !fatherBn || !motherBn) return shapeError;
+  const emMatch = text.match(/<em[^>]*>([\s\S]*?)<\/em>/i);
+  const officeEm = emMatch ? stripHtml(emMatch[1]).trim().replace(/\.+$/, '') : '';
+  const sexRaw = titleCase(t1[4][2] || '');
+  const data = {
+    brn: t1[4][1],
+    dor: normalizeBrnDate(t1[2][0]),
+    doi: normalizeBrnDate(t1[2][2]),
+    dob: normalizeBrnDate(t1[4][0]),
+    sex: (sexRaw === 'Male' || sexRaw === 'Female') ? sexRaw : 'Male',
+    address1: titleCase(t1[2][1] || ''),
+    address2: titleCase(officeEm),
+    name_bangla: nameBn,
+    name_english: nameEn,
+    pob_bangla: pobBn && !pobBn.includes('বাংলাদেশ') ? `${pobBn}, বাংলাদেশ` : pobBn,
+    pob_english: pobEn && !pobEn.toLowerCase().includes('bangladesh') ? `${pobEn}, Bangladesh` : pobEn,
+    mother_bangla: motherBn,
+    mother_english: motherEn,
+    mother_n_bangla: motherNatBn || 'বাংলাদেশী',
+    mother_n_english: motherNatEn || 'Bangladeshi',
+    father_bangla: fatherBn,
+    father_english: fatherEn,
+    father_n_bangla: fatherNatBn || 'বাংলাদেশী',
+    father_n_english: fatherNatEn || 'Bangladeshi',
+  };
   for (const k of Object.keys(data)) {
     if (k.endsWith('_english')) data[k] = titleCase(data[k]);
   }

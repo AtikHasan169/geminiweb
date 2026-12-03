@@ -50,12 +50,7 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response('<html><head><meta name="_csrf" content="CSRF-ABC-123"></head></html>', { status: 200, headers });
   }
   if (u.includes('/UBRNVerification/Search')) {
-    return ok('<table class="table-hover">'
-      + '<tr><td>BRN</td><td>20001234567890123</td></tr>'
-      + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
-      + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
-      + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr>'
-      + '<tr><td>Sex</td><td>Male</td></tr></table>');
+    return ok(BRN_RESULT_HTML);
   }
   if (u.includes('/captcha.gif')) {
     brnRequests.push({ url: u, headers: init.headers || {} });
@@ -79,6 +74,26 @@ globalThis.fetch = async (url, init = {}) => {
   }
   throw new Error(`unexpected upstream URL in test: ${u}`);
 };
+
+
+// Real BDRIS result shape: TWO positional tables with Bangla labels.
+// Table 0 header: row 2 = registration date / office / issue date,
+// row 4 = date of birth / BRN / sex. Table 1 names: rows person /
+// place of birth / mother / mother nationality / father / father
+// nationality, cell [1] Bangla value, cell [3] English value.
+const BRN_RESULT_HTML = '<table>'
+  + '<tr><td colspan="3">জন্ম নিবন্ধন তথ্য</td></tr>'
+  + '<tr><td>নিবন্ধনের তারিখ</td><td>নিবন্ধন অফিস</td><td>ইস্যুর তারিখ</td></tr>'
+  + '<tr><td>25 November 2026</td><td>কুষ্টিয়া পৌরসভা</td><td>26 November 2026</td></tr>'
+  + '<tr><td>জন্ম তারিখ</td><td>জন্ম নিবন্ধন নম্বর</td><td>লিঙ্গ</td></tr>'
+  + '<tr><td>15/01/1990</td><td>20001234567890123</td><td>Male</td></tr></table>'
+  + '<table>'
+  + '<tr><td>নাম</td><td>আতিক হাসান</td><td>Name</td><td>atik hasan</td></tr>'
+  + '<tr><td>জন্মস্থান</td><td>কুষ্টিয়া</td><td>Place of Birth</td><td>kushtia</td></tr>'
+  + '<tr><td>মায়ের নাম</td><td>মোছাঃ ফাতেমা বেগম</td><td>Mother Name</td><td>mst fatema begum</td></tr>'
+  + '<tr><td>মায়ের জাতীয়তা</td><td>বাংলাদেশী</td><td>Mother Nationality</td><td>bangladeshi</td></tr>'
+  + '<tr><td>বাবার নাম</td><td>মোঃ আব্দুল হাসান</td><td>Father Name</td><td>md abdul hasan</td></tr>'
+  + '<tr><td>বাবার জাতীয়তা</td><td>বাংলাদেশী</td><td>Father Nationality</td><td>bangladeshi</td></tr></table>';
 
 const identity = await import('../src/identity.mjs');
 
@@ -133,19 +148,31 @@ test('parseFormFields extracts inputs, selects and textareas', () => {
   assert.deepEqual(fields[2], { tag: 'textarea', name: 'c', id: 'c', type: null, value: null });
 });
 
-test('parseBrnResult maps tables, normalises dates, title-cases English names', () => {
-  const ok = identity.parseBrnResult(
-    '<table class="table-hover"><tr><td>BRN</td><td>20001234567890123</td></tr>'
-    + '<tr><td>Date of Birth</td><td>1990-01-15</td></tr>'
-    + '<tr><td>Name (English)</td><td>atik hasan</td></tr>'
-    + '<tr><td>Name (Bangla)</td><td>আতিক হাসান</td></tr></table>',
-  );
+test('parseBrnResult reads the positional Bangla-label BDRIS tables', () => {
+  const ok = identity.parseBrnResult(BRN_RESULT_HTML);
   assert.equal(ok.status, 'SUCCESS');
   assert.equal(ok.data.brn, '20001234567890123');
   assert.equal(ok.data.dob, '15/01/1990');
-  assert.equal(ok.data.name_english, 'Atik Hasan');
+  assert.equal(ok.data.dor, '25/11/2026');
+  assert.equal(ok.data.doi, '26/11/2026');
   assert.equal(ok.data.name_bangla, 'আতিক হাসান');
+  assert.equal(ok.data.name_english, 'Atik Hasan');
+  assert.equal(ok.data.father_bangla, 'মোঃ আব্দুল হাসান');
+  assert.equal(ok.data.father_english, 'Md Abdul Hasan');
+  assert.equal(ok.data.mother_bangla, 'মোছাঃ ফাতেমা বেগম');
+  assert.equal(ok.data.mother_english, 'Mst Fatema Begum');
   assert.deepEqual(identity.parseBrnResult('<p>No Record Found</p>'), { status: 'FAILED', error: 'No Record Found' });
+});
+
+test('parseBrnResult never returns SUCCESS without portal names', () => {
+  // Header-only garbage shape that used to return SUCCESS with
+  // data.dob = "Birth Registration Number Sex" and no names at all,
+  // so the panel showed BRN correct with no mismatch data.
+  const garbage = identity.parseBrnResult(
+    '<table><tr><td>Date of Birth</td><td>Birth Registration Number Sex</td></tr></table>',
+  );
+  assert.equal(garbage.status, 'FAILED');
+  assert.match(garbage.error, /unexpected result page shape/i);
 });
 
 test('parseBrnResult: wrong captcha is a captcha error, never mismatch/not-found', () => {
