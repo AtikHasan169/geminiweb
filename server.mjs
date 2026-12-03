@@ -444,7 +444,10 @@ async function route(req, res) {
   // -- Models --------------------------------------------------------------
   if (method === 'GET' && pathname === '/api/models') {
     const refresh = ['1', 'true', 'yes'].includes(String(query.refresh || '').toLowerCase());
-    sendJson(res, 200, await apiModelsPayload(refresh), cors);
+    sendJson(res, 200, await apiModelsPayload(refresh), {
+      ...cors,
+      'Cache-Control': 'no-store',
+    });
     return;
   }
   if (method === 'GET' && pathname === '/v1/models') {

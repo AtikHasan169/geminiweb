@@ -1576,7 +1576,7 @@ export function PlaygroundView({
               className="inline-flex min-h-[36px] min-w-[104px] items-center justify-center gap-1 font-medium text-slate-700 hover:text-emerald-600 disabled:cursor-wait sm:min-h-0 dark:text-slate-300 dark:hover:text-emerald-400"
             >
               <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
-              <span>Sync Models</span>
+              <span>{loadingModels ? 'Syncing…' : 'Sync Models'}</span>
             </button>
           </div>
         </div>

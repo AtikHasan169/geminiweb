@@ -406,3 +406,22 @@ test('bhata username/mobile/email are masked by default, reveal only in Account 
   assert.match(devices, /\{ label: 'Role'/);
   assert.match(devices, /\{ label: 'Area'/);
 });
+
+test('Refresh Models button gives visible feedback and always fetches fresh', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  // Forced refresh is never swallowed by the background-fetch dedupe.
+  assert.match(app, /modelsFetchInFlight\.current && !forceRefresh/);
+  assert.match(app, /\/api\/models\?refresh=1&_=\$\{Date\.now\(\)\}/);
+  assert.match(app, /cache: 'no-store'/);
+  // Success and failure both surface; errors are not swallowed.
+  assert.match(app, /Models refreshed ·/);
+  assert.match(app, /Model refresh failed:/);
+  assert.match(app, /modelsFeedback/);
+  assert.match(app, /primaryActionLoading=\{activeView !== 'admin' && loadingModels\}/);
+  const topBar = read('ui', 'src', 'components', 'TopBar.tsx');
+  assert.match(topBar, /primaryActionLoading && <RefreshCw className="h-3\.5 w-3\.5 animate-spin" \/>/);
+  assert.match(read('ui', 'src', 'components', 'PlaygroundView.tsx'), /Syncing…/);
+  assert.match(read('ui', 'src', 'components', 'ModelsView.tsx'), /Refreshing…/);
+  // Server marks the models payload uncacheable.
+  assert.match(read('server.mjs'), /'Cache-Control': 'no-store'/);
+});

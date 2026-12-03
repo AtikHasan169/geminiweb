@@ -264,6 +264,9 @@ export default function App() {
   const [liveDiscovered, setLiveDiscovered] = useState(false);
   const [accountSlot, setAccountSlot] = useState('');
   const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsFeedback, setModelsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
 
   const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot | null>(null);
   const [limitsEnabled, setLimitsEnabled] = useState(true);
@@ -406,29 +409,61 @@ export default function App() {
   const modelsFetchInFlight = useRef<Promise<void> | null>(null);
   const fetchModels = useCallback(
     (forceRefresh = false): Promise<void> => {
-      // Dedupe concurrent refreshes (button + usage callback + mount):
-      // overlapping fetches toggled the spinner and swapped the list twice.
-      if (modelsFetchInFlight.current) return modelsFetchInFlight.current;
+      // Dedupe background fetches only. A forced refresh (button click)
+      // must always run its own fresh fetch with visible feedback —
+      // returning an in-flight background promise made the button look
+      // dead (no spinner, possibly a cached/non-refresh response).
+      if (modelsFetchInFlight.current && !forceRefresh) return modelsFetchInFlight.current;
       const run = (async () => {
-        if (forceRefresh) setLoadingModels(true);
+        if (forceRefresh) {
+          setLoadingModels(true);
+          setModelsFeedback(null);
+          // Let any in-flight fetch settle first so responses cannot
+          // land out of order and overwrite the fresh list.
+          if (modelsFetchInFlight.current) {
+            try {
+              await modelsFetchInFlight.current;
+            } catch {
+              // Previous fetch errors are reported by that fetch.
+            }
+          }
+        }
         try {
-          const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
-          if (!res.ok) return;
+          const res = await fetch(
+            forceRefresh ? `/api/models?refresh=1&_=${Date.now()}` : '/api/models',
+            { cache: 'no-store' },
+          );
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = (await res.json()) as ModelsResponse;
           if (Array.isArray(data.models) && data.models.length > 0) {
             // Keep previous list visible; swap only if actually changed.
             setModels((prev) => stableModels(prev, data.models));
             setLiveDiscovered(Boolean(data.liveDiscovered));
             setAccountSlot(data.accountSlot || '');
+            if (forceRefresh) {
+              setModelsFeedback({
+                type: 'ok',
+                text: `Models refreshed · ${data.models.length} models · ${new Date().toLocaleTimeString()}`,
+              });
+            }
+          } else if (forceRefresh) {
+            setModelsFeedback({ type: 'err', text: 'Model refresh returned an empty list.' });
           }
           if (data.usage && data.usage.config) {
             syncUsageFormFromSnapshot(data.usage);
           }
-        } catch {
-          // Retain existing models list
+        } catch (err) {
+          // Retain existing models list, but never fail silently on a
+          // user-triggered refresh.
+          if (forceRefresh) {
+            setModelsFeedback({
+              type: 'err',
+              text: `Model refresh failed: ${(err as Error).message || 'network error'}`,
+            });
+          }
         } finally {
           if (forceRefresh) setLoadingModels(false);
-          modelsFetchInFlight.current = null;
+          if (modelsFetchInFlight.current === run) modelsFetchInFlight.current = null;
         }
       })();
       modelsFetchInFlight.current = run;
@@ -963,7 +998,14 @@ for block in msg.content:
       <TopBar
         activeView={activeView}
         onSelectView={selectView}
-        primaryActionLabel={activeView === 'admin' ? 'Clear Cookies' : 'Refresh Models'}
+        primaryActionLabel={
+          activeView === 'admin'
+            ? 'Clear Cookies'
+            : loadingModels
+              ? 'Refreshing…'
+              : 'Refresh Models'
+        }
+        primaryActionLoading={activeView !== 'admin' && loadingModels}
         onPrimaryAction={() => {
           if (activeView === 'admin') {
             void handleClearCookies();
@@ -974,7 +1016,7 @@ for block in msg.content:
         primaryActionDisabled={
           activeView === 'admin'
             ? isAdminLocked || cookieStatus?.source !== 'admin_store'
-            : false
+            : loadingModels
         }
       />
 
@@ -1014,6 +1056,19 @@ for block in msg.content:
             </button>
           </div>
         </div>
+
+        {modelsFeedback && (
+          <div
+            role="status"
+            className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
+              modelsFeedback.type === 'ok'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
+                : 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+            }`}
+          >
+            {modelsFeedback.text}
+          </div>
+        )}
 
         {activeView === 'playground' && (
           <PlaygroundView

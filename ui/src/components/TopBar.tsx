@@ -1,3 +1,4 @@
+import { RefreshCw } from 'lucide-react';
 import type { StudioView } from '../types.ts';
 
 interface TopBarProps {
@@ -6,6 +7,7 @@ interface TopBarProps {
   primaryActionLabel: string;
   onPrimaryAction: () => void;
   primaryActionDisabled: boolean;
+  primaryActionLoading?: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: StudioView; label: string }> = [
@@ -22,6 +24,7 @@ export function TopBar({
   primaryActionLabel,
   onPrimaryAction,
   primaryActionDisabled,
+  primaryActionLoading = false,
 }: TopBarProps) {
   return (
     <header className="border-b border-slate-200 bg-white shadow-[0_1px_0_rgb(15_23_42/0.02)] dark:border-slate-800 dark:bg-[#0D1320]">
@@ -62,8 +65,9 @@ export function TopBar({
             type="button"
             onClick={onPrimaryAction}
             disabled={primaryActionDisabled}
-            className="min-h-[40px] shrink-0 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 md:px-4 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-wait disabled:opacity-70 md:px-4 dark:bg-emerald-600 dark:hover:bg-emerald-500"
           >
+            {primaryActionLoading && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
             {primaryActionLabel}
           </button>
         </div>
