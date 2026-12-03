@@ -256,27 +256,156 @@ function openAIMessages(prompt, images) {
   return [{ role: 'user', content }];
 }
 
-async function binaryRequest(body, { stream = false, timeoutMs } = {}) {
-  const res = await backendRequest('/chat/completions', {
-    method: 'POST',
-    body,
-    timeoutMs: timeoutMs || BACKEND_REQUEST_TIMEOUT_MS,
-    stream,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    let message = text.slice(0, 300);
-    try {
-      const parsed = JSON.parse(text);
-      message = parsed?.error?.message || parsed?.detail || parsed?.message || message;
-    } catch { /* keep raw */ }
-    const err = new Error(message || `HTTP ${res.status}`);
-    err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
-    err.code = err.status === 401 || err.status === 403
-      ? 'GOOGLE_COOKIES_INVALID' : 'GENERATION_ERROR';
-    throw err;
+// ---------------------------------------------------------------------------
+// Backend generation concurrency gate.
+//
+// The Go binary caps in-flight upstream requests per IP slot
+// (per_ip_concurrent, default 5) and refuses the excess locally with
+// 429 "direct IP slot full: concurrent limit reached (configure proxies
+// to scale)". Panel extraction + captcha OCR guesses + several users
+// sharing this gateway easily exceed that, and the refusal used to fail
+// the request outright. Queue generations FIFO here instead, one slot
+// below the backend default so cookie checks / background backend work
+// still have headroom. A slot-full 429 that still slips through (cookie
+// check holding a slot, a lower runtime limit, a slot leaked by a
+// timed-out request) is a local refusal — nothing was generated — so it
+// is retried with backoff inside a bounded budget. Genuine upstream
+// errors are never retried or hidden.
+// ---------------------------------------------------------------------------
+const BACKEND_CONCURRENCY = (() => {
+  const n = Number(process.env.GEMINIWEB_BACKEND_CONCURRENCY || 4);
+  return Number.isInteger(n) && n >= 1 && n <= 20 ? n : 4;
+})();
+const SLOT_QUEUE_WAIT_MS = 180_000;
+const SLOT_RETRY_BUDGET_MS = 120_000;
+
+let activeBackendCalls = 0;
+const backendWaiters = [];
+
+function acquireBackendSlot(waitMs) {
+  if (activeBackendCalls < BACKEND_CONCURRENCY && backendWaiters.length === 0) {
+    activeBackendCalls += 1;
+    return Promise.resolve(makeSlotRelease());
   }
-  return res;
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      const idx = backendWaiters.indexOf(waiter);
+      if (idx !== -1) backendWaiters.splice(idx, 1);
+      reject(httpError(429,
+        'Backend generation queue timed out waiting for a free slot; retry shortly.',
+        { code: 'BACKEND_SLOT_QUEUE_TIMEOUT' }));
+    }, Math.max(0, waitMs));
+    backendWaiters.push(waiter);
+  });
+}
+
+function makeSlotRelease() {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeBackendCalls -= 1;
+    while (backendWaiters.length > 0 && activeBackendCalls < BACKEND_CONCURRENCY) {
+      const waiter = backendWaiters.shift();
+      clearTimeout(waiter.timer);
+      activeBackendCalls += 1;
+      waiter.resolve(makeSlotRelease());
+    }
+  };
+}
+
+export function isBackendSlotFullError(err) {
+  return err?.status === 429 &&
+    /(?:direct IP|all proxy) slots? full: concurrent limit reached/.test(String(err?.message || ''));
+}
+
+function slotRetryDelayMs(attempt) {
+  const base = Number(process.env.GEMINIWEB_BACKEND_SLOT_RETRY_MS || 1000);
+  const start = Number.isFinite(base) && base > 0 ? base : 1000;
+  return Math.min(start * 2 ** attempt, 10_000);
+}
+
+// Hold the gate slot until the streamed body ends, errors, or is
+// cancelled by the client — the backend slot is held that long too.
+function wrapStreamResponse(res, release) {
+  if (!res.body) {
+    release();
+    return res;
+  }
+  const reader = res.body.getReader();
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          release();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        release();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); } finally { release(); }
+    },
+  });
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
+async function binaryRequest(body, { stream = false, timeoutMs } = {}) {
+  const startedAt = Date.now();
+  // Callers with a short budget (identity OCR: 20 s) must not queue past
+  // the point where their own timeout abandons the call — a queued call
+  // that later runs anyway would burn a slot as an orphan.
+  const waitMs = timeoutMs
+    ? Math.min(SLOT_QUEUE_WAIT_MS, Math.floor(timeoutMs / 2))
+    : SLOT_QUEUE_WAIT_MS;
+  const release = await acquireBackendSlot(waitMs);
+  let transferred = false;
+  try {
+    const retryDeadline = startedAt + (timeoutMs
+      ? Math.max(0, timeoutMs - 2000)
+      : SLOT_RETRY_BUDGET_MS);
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await backendRequest('/chat/completions', {
+        method: 'POST',
+        body,
+        timeoutMs: timeoutMs || BACKEND_REQUEST_TIMEOUT_MS,
+        stream,
+      });
+      if (res.ok) {
+        if (stream) {
+          transferred = true;
+          return wrapStreamResponse(res, release);
+        }
+        return res;
+      }
+      const text = await res.text().catch(() => '');
+      let message = text.slice(0, 300);
+      try {
+        const parsed = JSON.parse(text);
+        message = parsed?.error?.message || parsed?.detail || parsed?.message || message;
+      } catch { /* keep raw */ }
+      const err = new Error(message || `HTTP ${res.status}`);
+      err.status = res.status >= 400 && res.status < 600 ? res.status : 502;
+      err.code = err.status === 401 || err.status === 403
+        ? 'GOOGLE_COOKIES_INVALID' : 'GENERATION_ERROR';
+      if (!isBackendSlotFullError(err)) throw err;
+      const delay = slotRetryDelayMs(attempt);
+      if (Date.now() + delay > retryDeadline) throw err;
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  } finally {
+    if (!transferred) release();
+  }
 }
 
 // Gemini sometimes answers StreamGenerate with a failure frame instead of

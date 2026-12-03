@@ -36,6 +36,27 @@ const PNG_BUF = Buffer.from(PNG_1X1_B64, 'base64');
 let lastChatBody = null;
 let chatCalls = 0;
 const responseQueue = [];
+// Backend slot simulation: the real binary refuses with a local 429
+// "direct IP slot full: concurrent limit reached" past per_ip_concurrent.
+let chatDelayMs = 0;
+let mockSlotLimit = Infinity;
+let activeChats = 0;
+let maxActiveChats = 0;
+let transientSlot429 = 0;
+let transient500 = 0;
+let streamHold = false;
+let heldStreamRes = null;
+const SLOT_429 = 'direct IP slot full: concurrent limit reached (configure proxies to scale)';
+function resetMockControls() {
+  chatDelayMs = 0;
+  mockSlotLimit = Infinity;
+  activeChats = 0;
+  maxActiveChats = 0;
+  transientSlot429 = 0;
+  transient500 = 0;
+  streamHold = false;
+  heldStreamRes = null;
+}
 
 function defaultChatResponse(body) {
   const firstText = (body.messages?.[0]?.content || [])
@@ -70,8 +91,35 @@ const mock = http.createServer((req, res) => {
       let body = {};
       try { body = JSON.parse(raw); } catch { /* keep {} */ }
       lastChatBody = body;
+      if (transientSlot429 > 0) {
+        transientSlot429 -= 1;
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: SLOT_429 } }));
+        return;
+      }
+      if (transient500 > 0) {
+        transient500 -= 1;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'backend exploded' } }));
+        return;
+      }
+      activeChats += 1;
+      maxActiveChats = Math.max(maxActiveChats, activeChats);
+      if (activeChats > mockSlotLimit) {
+        activeChats -= 1;
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: SLOT_429 } }));
+        return;
+      }
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+        if (streamHold) {
+          heldStreamRes = res;
+          res.on('close', () => { activeChats -= 1; });
+          res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hel"}}]}\n\n');
+          return;
+        }
+        activeChats -= 1;
         res.end(
           'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hel"}}]}\n\n' +
           'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"lo"}}]}\n\n' +
@@ -81,8 +129,13 @@ const mock = http.createServer((req, res) => {
       }
       const queued = responseQueue.shift();
       const payload = queued || defaultChatResponse(body);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(payload));
+      const finish = () => {
+        activeChats -= 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (chatDelayMs > 0) setTimeout(finish, chatDelayMs);
+      else finish();
       return;
     }
     res.writeHead(404);
@@ -388,4 +441,97 @@ test('inner[31] twice falls back to default model once', async () => {
     ),
     /fallback gemini-3\.6-flash.*authuser/s,
   );
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function chat(prompt, extra = {}) {
+  return generate.binaryChat({
+    modelId: 'gemini-3.6-flash',
+    reasoningEffort: 'none',
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+    ...extra,
+  });
+}
+
+test('concurrent generations queue under the backend slot limit instead of 429', async () => {
+  resetMockControls();
+  mockSlotLimit = 4;
+  chatDelayMs = 80;
+  const before = chatCalls;
+  const outs = await Promise.all(
+    Array.from({ length: 8 }, (_, i) => chat(`concurrent ${i}`)),
+  );
+  assert.equal(outs.length, 8);
+  for (const out of outs) assert.ok(out.choices[0].message.content.startsWith('echo: concurrent'));
+  assert.equal(chatCalls - before, 8, 'queued calls must not duplicate backend generations');
+  assert.ok(maxActiveChats <= 4, `backend saw ${maxActiveChats} concurrent, slot limit is 4`);
+  resetMockControls();
+});
+
+test('exact backend slot-full 429 is retried until a slot frees', async () => {
+  resetMockControls();
+  process.env.GEMINIWEB_BACKEND_SLOT_RETRY_MS = '10';
+  transientSlot429 = 2;
+  const before = chatCalls;
+  const out = await chat('retry slot');
+  assert.equal(out.choices[0].message.content, 'echo: retry slot');
+  assert.equal(chatCalls - before, 3);
+  delete process.env.GEMINIWEB_BACKEND_SLOT_RETRY_MS;
+  resetMockControls();
+});
+
+test('non-slot errors are not retried and release the slot', async () => {
+  resetMockControls();
+  transient500 = 1;
+  const before = chatCalls;
+  await assert.rejects(() => chat('boom'), (err) => {
+    assert.equal(err.status, 500);
+    assert.match(err.message, /backend exploded/);
+    return true;
+  });
+  assert.equal(chatCalls - before, 1, 'a 500 must not be retried');
+  const out = await chat('after boom');
+  assert.equal(out.choices[0].message.content, 'echo: after boom');
+  resetMockControls();
+});
+
+test('queued call past its wait budget fails 429 and never reaches the backend', async () => {
+  resetMockControls();
+  chatDelayMs = 300;
+  const before = chatCalls;
+  const running = [chat('fill 1'), chat('fill 2'), chat('fill 3'), chat('fill 4')];
+  await sleep(30);
+  await assert.rejects(() => chat('queued ocr', { timeoutMs: 120 }), (err) => {
+    assert.equal(err.status, 429);
+    return true;
+  });
+  await Promise.all(running);
+  await sleep(30);
+  assert.equal(chatCalls - before, 4, 'timed-out queued call must not run later as an orphan');
+  resetMockControls();
+});
+
+test('stream holds its slot until the body is cancelled, then queued work proceeds', async () => {
+  resetMockControls();
+  streamHold = true;
+  chatDelayMs = 200;
+  const streamRes = await generate.binaryChatStream({
+    modelId: 'gemini-3.6-flash',
+    reasoningEffort: 'none',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'stream hold' }] }],
+  });
+  let completed = 0;
+  const chats = [1, 2, 3, 4].map((i) => chat(`behind stream ${i}`)
+    .then((out) => { completed += 1; return out; }));
+  try {
+    await sleep(320);
+    assert.equal(completed, 3, 'stream + 3 chats fill the 4 slots; the 4th chat must still be queued');
+  } finally {
+    await streamRes.body.cancel().catch(() => {});
+    if (heldStreamRes && !heldStreamRes.writableEnded) heldStreamRes.end();
+  }
+  const outs = await Promise.all(chats);
+  assert.equal(outs.length, 4);
+  assert.equal(completed, 4);
+  resetMockControls();
 });
