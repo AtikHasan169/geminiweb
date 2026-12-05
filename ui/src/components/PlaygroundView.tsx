@@ -482,7 +482,10 @@ function applySseData(acc: SseAccumulator, data: string): boolean {
   const sseError = extractErrorText(parsed);
   if (sseError) acc.errorText = sseError;
   const choices = parsed.choices as
-    | Array<{ delta?: { content?: string; reasoning_content?: string } }>
+    | Array<{
+        delta?: { content?: string; reasoning_content?: string };
+        finish_reason?: string | null;
+      }>
     | undefined;
   if (choices?.[0]?.delta?.reasoning_content) {
     acc.thoughtsText += choices[0].delta.reasoning_content;
@@ -501,7 +504,10 @@ function applySseData(acc: SseAccumulator, data: string): boolean {
     if (delta?.type === 'text_delta' && delta.text) acc.combinedText += delta.text;
   }
   const candidates = parsed.candidates as
-    | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+    | Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        finishReason?: string;
+      }>
     | undefined;
   for (const part of candidates?.[0]?.content?.parts || []) {
     if (part?.thought && part.text) {
@@ -518,7 +524,17 @@ function applySseData(acc: SseAccumulator, data: string): boolean {
   } else if (parsed.reset === true && typeof parsed.text === 'string' && typeof delta !== 'string') {
     acc.combinedText = parsed.text;
   }
-  return false;
+  // Terminal events end the reader even if the response body stays
+  // open (keep-alive after [DONE]/finish/error held "Sending..."
+  // forever). No automatic timeout: a silent-but-running generation
+  // is left alone; only the manual Stop button aborts it.
+  return Boolean(
+    sseError
+    || parsed.done === true
+    || parsed.type === 'message_stop'
+    || (choices?.[0]?.finish_reason !== null && choices?.[0]?.finish_reason !== undefined)
+    || candidates?.[0]?.finishReason,
+  );
 }
 
 // Clean answer text out of any response shape, so the playground shows
@@ -731,6 +747,7 @@ export function PlaygroundView({
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const requestAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonImageInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1208,6 +1225,8 @@ export function PlaygroundView({
       }
     }
 
+    const requestAbort = new AbortController();
+    requestAbortRef.current = requestAbort;
     setRunning(true);
     setResponse(null);
     if (streamSse) setRespTab('pretty');
@@ -1219,6 +1238,7 @@ export function PlaygroundView({
         method,
         headers: requestHeaders,
         body: fetchBody,
+        signal: requestAbort.signal,
       });
       const respHeaders: Array<[string, string]> = [];
       res.headers.forEach((val, key) => {
@@ -1288,7 +1308,12 @@ export function PlaygroundView({
             }
           }
           publishLive();
-          if (sawDone) break;
+          if (sawDone) {
+            // Terminal event received; cancel instead of waiting for
+            // a body close that may never come.
+            try { await reader.cancel(); } catch { /* already closed */ }
+            break;
+          }
         }
         const tail = decoder.decode();
         if (tail) {
@@ -1377,13 +1402,18 @@ export function PlaygroundView({
         ...prev.slice(0, 14),
       ]);
     } catch (err) {
-      const msg = (err as Error).message || 'Network request failed.';
-      setClientError(
-        msg === 'Failed to fetch'
-          ? `Could not reach ${path}. Verify the server is running.`
-          : msg,
-      );
+      if ((err as Error).name === 'AbortError') {
+        setClientError('Request stopped.');
+      } else {
+        const msg = (err as Error).message || 'Network request failed.';
+        setClientError(
+          msg === 'Failed to fetch'
+            ? `Could not reach ${path}. Verify the server is running.`
+            : msg,
+        );
+      }
     } finally {
+      if (requestAbortRef.current === requestAbort) requestAbortRef.current = null;
       setRunning(false);
     }
   }
@@ -2516,6 +2546,16 @@ export function PlaygroundView({
                     Ctrl+↵
                   </span>
                 </button>
+                {running && (
+                  <button
+                    type="button"
+                    onClick={() => requestAbortRef.current?.abort()}
+                    className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-semibold text-red-700 transition-colors hover:bg-red-50 sm:min-h-0 sm:w-auto dark:border-red-900/70 dark:bg-[#070B12] dark:text-red-300 dark:hover:bg-red-950/40"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Stop</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

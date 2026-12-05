@@ -162,7 +162,13 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null, {
     if (!clientGone && !res.writableEnded) res.write(`${block}\n\n`);
   };
 
-  // Emit one parsed SSE block; returns a promise when pacing split pieces.
+  // Emit one parsed SSE block; returns true when the block is terminal.
+  // Terminal means [DONE], an SSE error, a finish reason, or a gateway
+  // done event. The upstream body may stay open after any of those
+  // (keep-alive), and waiting for it to close held the backend queue
+  // slot and left the client stuck on "Sending..." — so the relay
+  // ends and cancels upstream on the terminal event itself. This is
+  // not a timeout: a silent-but-running generation is left alone.
   const emitBlock = async (block) => {
     const dataLines = [];
     for (const line of block.split(/\r?\n/)) {
@@ -172,10 +178,18 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null, {
     if (data === '[DONE]') {
       sawDone = true;
       writeEvent(block);
-      return;
+      return true;
     }
     let parsed = null;
     try { parsed = data ? JSON.parse(data) : null; } catch { /* passthrough */ }
+    const terminal = Boolean(parsed && (
+      parsed.error
+      || parsed.done === true
+      || parsed.type === 'message_stop'
+      || (parsed.choices?.[0]?.finish_reason !== null
+        && parsed.choices?.[0]?.finish_reason !== undefined)
+      || parsed.candidates?.[0]?.finishReason
+    ));
     const delta = parsed?.choices?.[0]?.delta;
     if (delta && typeof delta === 'object') {
       if (typeof delta.content === 'string') collectedText += delta.content;
@@ -188,7 +202,7 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null, {
       if (bigField) {
         const pieces = splitDeltaText(delta[bigField]);
         for (let i = 0; i < pieces.length; i += 1) {
-          if (clientGone || res.writableEnded) return;
+          if (clientGone || res.writableEnded) return terminal;
           if (i > 0) await new Promise((r) => setTimeout(r, SPLIT_PACE_MS));
           const clone = JSON.parse(JSON.stringify(parsed));
           const d = clone.choices[0].delta;
@@ -202,26 +216,37 @@ export async function relaySse(upstreamRes, req, res, cors, onComplete = null, {
           }
           writeEvent(`data: ${JSON.stringify(clone)}`);
         }
-        return;
+        return terminal;
       }
     }
     writeEvent(block);
+    return terminal;
   };
 
   try {
     const decoder = new TextDecoder();
     let buffer = '';
+    let terminal = false;
     for await (const chunk of upstreamRes.body) {
       if (clientGone || res.writableEnded) break;
       buffer += decoder.decode(chunk, { stream: true });
       const blocks = buffer.split(/\r?\n\r?\n/);
       buffer = blocks.pop() || '';
       for (const block of blocks) {
-        if (block.trim()) await emitBlock(block);
+        if (block.trim() && await emitBlock(block)) { terminal = true; break; }
       }
+      if (terminal) break;
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) await emitBlock(buffer.trim());
+    if (!terminal && !clientGone && !res.writableEnded) {
+      buffer += decoder.decode();
+      if (buffer.trim()) await emitBlock(buffer.trim());
+    }
+    if (terminal || clientGone || res.writableEnded) {
+      // Release the upstream body (and with it the backend queue slot
+      // wrapStreamResponse holds) instead of waiting for a close that
+      // may never come after a terminal event.
+      try { await upstreamRes.body.cancel(); } catch { /* ignore */ }
+    }
   } catch {
     // Upstream aborted mid-stream; end with what we have.
   }

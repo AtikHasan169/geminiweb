@@ -101,3 +101,64 @@ test('relay appends one [DONE] when the upstream never sends one', async () => {
   assert.equal(text, `: connected\n\n${partial}data: [DONE]\n\n`);
   assert.equal(text.split('[DONE]').length - 1, 1);
 });
+
+test('relay ends after [DONE] even if the upstream body never closes', async () => {
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(SSE_BODY));
+    },
+    cancel() { cancelled = true; },
+  });
+  const res = mockRes();
+  const finished = await Promise.race([
+    relaySse(new Response(stream), mockReq(), res, {}).then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 600)),
+  ]);
+  assert.equal(finished, true, '[DONE] is terminal; do not wait for body close');
+  assert.equal(res.ended, true);
+  assert.equal(cancelled, true);
+  const text = Buffer.concat(res.chunks).toString('utf8');
+  assert.equal(text.split('[DONE]').length - 1, 1);
+});
+
+test('relay ends on finish_reason even if upstream never sends [DONE] or closes', async () => {
+  let cancelled = false;
+  const body = 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n';
+  const stream = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(body)); },
+    cancel() { cancelled = true; },
+  });
+  const res = mockRes();
+  let completed = null;
+  const finished = await Promise.race([
+    relaySse(new Response(stream), mockReq(), res, {}, (text) => { completed = text; }).then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 600)),
+  ]);
+  assert.equal(finished, true);
+  assert.equal(res.ended, true);
+  assert.equal(cancelled, true, 'terminal event must cancel upstream so its slot is released');
+  assert.equal(completed, 'hi');
+  const text = Buffer.concat(res.chunks).toString('utf8');
+  assert.equal(text.split('[DONE]').length - 1, 1);
+});
+
+test('relay ends on an SSE error event even if upstream body stays open', async () => {
+  let cancelled = false;
+  const body = 'data: {"error":{"message":"backend exploded","code":"GENERATION_ERROR"}}\n\n';
+  const stream = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(body)); },
+    cancel() { cancelled = true; },
+  });
+  const res = mockRes();
+  const finished = await Promise.race([
+    relaySse(new Response(stream), mockReq(), res, {}).then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 600)),
+  ]);
+  assert.equal(finished, true);
+  assert.equal(res.ended, true);
+  assert.equal(cancelled, true);
+  const text = Buffer.concat(res.chunks).toString('utf8');
+  assert.match(text, /backend exploded/);
+  assert.equal(text.split('[DONE]').length - 1, 1);
+});

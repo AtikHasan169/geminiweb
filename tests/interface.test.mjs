@@ -138,6 +138,14 @@ test('playground Stream + Temporary toggles are visible and wired', () => {
   // end, so a delta does not re-render/re-highlight the whole playground.
   assert.match(pg, /now - lastPublishAt < 50/);
   assert.match(pg, /rawText: '',\s*prettyText: '',/);
+  // Terminal SSE events end the reader even if the body stays open, and
+  // a manual Stop aborts the fetch (no automatic timeout: long
+  // legitimate generations must not be killed).
+  assert.match(pg, /finish_reason/);
+  assert.match(pg, /reader\.cancel\(\)/);
+  assert.match(pg, /requestAbortRef/);
+  assert.match(pg, />Stop</);
+  assert.doesNotMatch(pg, /AbortSignal\.timeout/);
 });
 
 test('playground output shows clean answer, raw collapsed', () => {
