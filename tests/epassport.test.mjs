@@ -67,7 +67,7 @@ const COMMON_DATA = {
 
 function makeHarness({
   doc = null, listContent, checkContent, env = {},
-  createResult, putResult, checkResult,
+  createResult, putResult, checkResult, listResult, deleteResult,
 } = {}) {
   const calls = [];
   const events = [];
@@ -75,6 +75,8 @@ function makeHarness({
   let storedDoc = doc;
   let nextDraftId = 99;
   let createCount = 0;
+  let listCount = 0;
+  let deleteCount = 0;
 
   const fetchImpl = async (url, init = {}) => {
     const u = new URL(String(url));
@@ -98,6 +100,10 @@ function makeHarness({
       });
     }
     if (method === 'GET' && u.pathname === '/api/v1/registrations') {
+      listCount += 1;
+      const override = typeof listResult === 'function'
+        ? listResult(listCount) : listResult;
+      if (override) return jsonResponse(override.status, override.body);
       return jsonResponse(200, {
         content: listContent ?? [
           { location: 'A', registrations: [{ id: 11 }, { id: 12 }] },
@@ -106,7 +112,13 @@ function makeHarness({
         count: 3,
       });
     }
-    if (method === 'DELETE' && /^\/api\/v1\/registrations\/[^/]+$/.test(u.pathname)) {
+    const deleteMatch = method === 'DELETE'
+      && u.pathname.match(/^\/api\/v1\/registrations\/([^/]+)$/);
+    if (deleteMatch) {
+      deleteCount += 1;
+      const override = typeof deleteResult === 'function'
+        ? deleteResult(deleteMatch[1], deleteCount) : deleteResult;
+      if (override) return jsonResponse(override.status, override.body);
       return jsonResponse(200, {});
     }
     if (method === 'POST' && u.pathname === '/api/v1/registrations') {
@@ -291,14 +303,14 @@ test('dict-shaped draft list: existing draft untouched, check draft created', as
   assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
 });
 
-test('reuse: stored check draft is reused with no list/create/delete calls', async () => {
+test('reuse: stored check draft is reused after reconcile list, no create/delete calls', async () => {
   const h = makeHarness({ doc: validAccessDoc('77') });
   const first = await epassportNidCheck({ nid: FAKE_NID, dob: FAKE_DOB }, h.options);
   const second = await epassportNidCheck({ nid: FAKE_NID, dob: '02/03/1991' }, h.options);
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
-  assert.equal(seq.some((entry) => entry === 'GET /api/v1/registrations'), false);
+  assert.equal(seq.filter((entry) => entry === 'GET /api/v1/registrations').length, 2);
   assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
   assert.equal(seq.some((entry) => entry.startsWith('DELETE')), false);
   const puts = h.portalCalls().filter((c) => c.method === 'PUT');
@@ -309,6 +321,153 @@ test('reuse: stored check draft is reused with no list/create/delete calls', asy
   assert.deepEqual(puts.map((c) => c.body.dob), ['1990-01-15', '1991-03-02']);
   // Steady-state reuse writes nothing to MongoDB.
   assert.equal(h.savedDocs.length, 0);
+});
+
+test('duplicate cleanup: stored matching draft kept, extra matching deleted, others untouched', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    listContent: [
+      {
+        location: 'Others',
+        registrations: [
+          { id: 77, name: 'SIAM AHMED', status: 'INCOMPLETE', creationDateTime: '2026-12-01T10:00:00Z' },
+          { id: 78, fullName: 'Siam Ahmed', status: 'Incomplete', creationDateTime: '2026-12-02T10:00:00Z' },
+          { id: 79, applicantName: 'Other Person', status: 'INCOMPLETE' },
+          { id: 80, name: 'Siam Ahmed', status: 'SUBMITTED' },
+          { id: 81, name: 'Siam Ahmed' },
+        ],
+      },
+    ],
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq[0], 'GET /api/v1/registrations');
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/78',
+  ]);
+  assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
+  assert.ok(seq.includes('PUT /api/v1/registrations/77/personal-information'));
+  assert.equal(seq[seq.length - 1], 'GET /api/v1/registrations/77/nid');
+  assert.equal(h.savedDocs.length, 0);
+});
+
+test('duplicate cleanup: stored id not listed adopts oldest matching, deletes extra, no create', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('66'),
+    listContent: {
+      registrations: [
+        { id: 78, name: 'SIAM AHMED', status: 'INCOMPLETE', creationDateTime: '2026-12-02T10:00:00Z' },
+        { id: 77, name: 'Siam Ahmed', status: 'incomplete', creationDateTime: '2026-12-01T10:00:00Z' },
+        { id: 79, name: 'Other Person', status: 'INCOMPLETE', creationDateTime: '2026-11-01T10:00:00Z' },
+      ],
+    },
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/78',
+  ]);
+  assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
+  assert.ok(seq.includes('PUT /api/v1/registrations/77/personal-information'));
+  assert.equal(h.doc.state.check_draft_id, '77');
+});
+
+test('duplicate cleanup: extra delete failure still checks on kept draft', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    listContent: [
+      { id: 77, name: 'Siam Ahmed', status: 'INCOMPLETE' },
+      { id: 78, name: 'Siam Ahmed', status: 'INCOMPLETE' },
+    ],
+    deleteResult: (id) => (id === '78'
+      ? { status: 500, body: { message: 'delete failed' } }
+      : null),
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/78',
+  ]);
+  assert.ok(seq.includes('PUT /api/v1/registrations/77/personal-information'));
+});
+
+test('duplicate cleanup: list failure proceeds on stored draft', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    listResult: { status: 500, body: { message: 'list failed' } },
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq.filter((entry) => entry === 'GET /api/v1/registrations').length, 1);
+  assert.equal(seq.some((entry) => entry === 'POST /api/v1/registrations'), false);
+  assert.ok(seq.includes('PUT /api/v1/registrations/77/personal-information'));
+});
+
+test('duplicate cleanup: list 401 surfaces for refresh retry', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc('77'),
+    listContent: [
+      { id: 77, name: 'Siam Ahmed', status: 'INCOMPLETE' },
+      { id: 78, name: 'Siam Ahmed', status: 'INCOMPLETE' },
+    ],
+    listResult: (count) => (count === 1
+      ? { status: 401, body: { error: 'unauthorized' } }
+      : null),
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  assert.equal(h.tokenCalls().length, 1);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.equal(seq.filter((entry) => entry === 'GET /api/v1/registrations').length, 2);
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/78',
+  ]);
+  assert.ok(seq.includes('PUT /api/v1/registrations/77/personal-information'));
+});
+
+test('duplicate cleanup: adopted draft unusable deletes it and creates once', async () => {
+  const h = makeHarness({
+    doc: validAccessDoc(),
+    listContent: [
+      { id: 77, name: 'Siam Ahmed', status: 'INCOMPLETE', creationDateTime: '2026-12-01T10:00:00Z' },
+      { id: 78, name: 'Siam Ahmed', status: 'INCOMPLETE', creationDateTime: '2026-12-02T10:00:00Z' },
+    ],
+    putResult: (id) => (id === '77'
+      ? { status: 409, body: { message: 'Registration is locked' } }
+      : null),
+  });
+  const { status, payload } = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const seq = h.portalCalls().map((c) => `${c.method} ${c.path}`);
+  assert.deepEqual(seq.filter((entry) => entry.startsWith('DELETE')), [
+    'DELETE /api/v1/registrations/78',
+    'DELETE /api/v1/registrations/77',
+  ]);
+  assert.equal(seq.filter((entry) => entry === 'POST /api/v1/registrations').length, 1);
+  assert.ok(seq.includes('PUT /api/v1/registrations/99/personal-information'));
+  assert.equal(h.doc.state.check_draft_id, '99');
 });
 
 test('locked stored draft: only it is deleted, one fresh draft created, check retried once', async () => {

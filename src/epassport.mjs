@@ -5,8 +5,11 @@
 // ONE dedicated check draft that is reused for every check, then run the
 // portal's NID check on it. The portal account has an application/draft
 // limit (maybe 5-6), so the check must occupy exactly one slot forever:
-// the draft id is stored in the session state, existing drafts are never
-// deleted or hijacked, and only our own stored check draft is deleted
+// the draft id is stored in the session state, and before each check the
+// registration list is reconciled so duplicate holder-name INCOMPLETE
+// check drafts are deleted (the stored one is kept; if its id was lost,
+// one matching draft is adopted instead of creating another). Non-matching
+// drafts are never deleted or hijacked. The kept draft is deleted only
 // when it has become unusable (gone/locked/already verified), after
 // which one fresh check draft is created and stored. Token state lives
 // in MongoDB (collection
@@ -522,7 +525,7 @@ function throwIfPortalAuth(status) {
 // behaviour). A failed lookup is non-fatal and returns null. Successful
 // matches are cached in memory (these lists are static): with several
 // users queueing on one account, a steady-state check is then just the
-// save + NID-check calls, no common-data round trips. Keyed by fetch
+// list + save + NID-check calls, no common-data round trips. Keyed by fetch
 // implementation so injected test fetches never share entries.
 const commonIdCache = new WeakMap();
 
@@ -581,6 +584,94 @@ export function extractDrafts(content) {
     return null;
   }
   return null;
+}
+
+function normalizeDraftText(value) {
+  return String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+// A draft is one of our check drafts only when the list explicitly says
+// so: holder name (name/fullName/applicantName) AND status INCOMPLETE.
+// A missing status is never enough to delete or adopt a draft — it may
+// be a real application — unless it is the stored draft being kept.
+function isMatchingCheckDraft(draft) {
+  if (!draft || typeof draft !== 'object') return false;
+  if (draft.id === null || draft.id === undefined || String(draft.id).trim() === '') {
+    return false;
+  }
+  const name = [draft.name, draft.fullName, draft.applicantName]
+    .map(normalizeDraftText)
+    .find(Boolean);
+  if (name !== normalizeDraftText(HOLDER_NAME)) return false;
+  const rawStatus = draft.status && typeof draft.status === 'object'
+    ? (draft.status.name ?? draft.status.code ?? draft.status.value)
+    : draft.status;
+  return normalizeDraftText(rawStatus) === 'incomplete';
+}
+
+function oldestMatchingDraft(matching) {
+  let oldest = null;
+  let oldestAt = Infinity;
+  for (const draft of matching) {
+    const at = Date.parse(draft.creationDateTime ?? '');
+    if (Number.isFinite(at) && at < oldestAt) {
+      oldest = draft;
+      oldestAt = at;
+    }
+  }
+  return oldest || matching[0];
+}
+
+// Reconcile duplicate check drafts before save/check. The stored draft
+// is kept whenever it is listed or no matching draft exists; matching
+// extras are deleted best-effort (a delete failure, including 404 for
+// already-gone, never fails the check — cleanup retries next check).
+// If the stored id is missing/not listed and matching drafts exist, the
+// oldest is adopted and persisted instead of creating another draft.
+// A non-auth list failure proceeds on the stored draft when there is
+// one; a list 401 surfaces as portalAuth for the refresh-retry path.
+async function reconcileCheckDrafts(fetchImpl, token, draftStore) {
+  const storedId = draftStore.id ? String(draftStore.id) : '';
+  const list = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
+  throwIfPortalAuth(list.status);
+  if (list.status < 200 || list.status >= 300) {
+    if (storedId) return { draftId: storedId, drafts: null };
+    throw upstreamFailure('draft list', list.status);
+  }
+  const drafts = extractDrafts(list.body.content);
+  if (drafts === null) {
+    if (storedId) return { draftId: storedId, drafts: null };
+    throw codedError(502, 'upstream_error', 'e-Passport draft list returned no usable content.');
+  }
+
+  const listedIds = new Set();
+  const matchingById = new Map();
+  for (const draft of drafts) {
+    if (!draft || typeof draft !== 'object') continue;
+    if (draft.id === null || draft.id === undefined) continue;
+    const id = String(draft.id);
+    listedIds.add(id);
+    if (isMatchingCheckDraft(draft) && !matchingById.has(id)) {
+      matchingById.set(id, draft);
+    }
+  }
+  const matching = [...matchingById.values()];
+
+  let keepId = storedId;
+  if (matching.length > 0 && (!storedId || !listedIds.has(storedId))) {
+    keepId = String(oldestMatchingDraft(matching).id);
+    await draftStore.persist(keepId);
+  }
+  for (const draft of matching) {
+    const id = String(draft.id);
+    if (id === keepId) continue;
+    // Best effort only: result deliberately ignored (404 = already
+    // gone; any other failure retries on the next check's reconcile).
+    await callPortal(
+      fetchImpl, 'DELETE', `${API}/registrations/${encodeURIComponent(id)}`, token,
+    );
+  }
+  return { draftId: keepId, drafts };
 }
 
 function upstreamFailure(what, status) {
@@ -715,17 +806,22 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
 }
 
 // Create the one dedicated check draft and persist its id before use.
-// Existing drafts are listed (for limit detection) but NEVER deleted or
-// reused: they may be real applications. If the account is at its
-// application/draft limit, that is a clear upstream error — freeing a
-// slot is the account owner's call in the portal, not ours.
-async function createCheckDraft(fetchImpl, token, persistDraftId) {
-  const list = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
-  throwIfPortalAuth(list.status);
-  if (list.status < 200 || list.status >= 300) throw upstreamFailure('draft list', list.status);
-  const drafts = extractDrafts(list.body.content);
+// Matching check drafts have already been reconciled by the caller;
+// existing non-matching drafts are listed (for limit detection) but
+// NEVER deleted or reused: they may be real applications. If the
+// account is at its application/draft limit, that is a clear upstream
+// error — freeing a slot is the account owner's call in the portal,
+// not ours. knownDrafts reuses the reconcile list when available.
+async function createCheckDraft(fetchImpl, token, persistDraftId, knownDrafts = null) {
+  let drafts = knownDrafts;
   if (drafts === null) {
-    throw codedError(502, 'upstream_error', 'e-Passport draft list returned no usable content.');
+    const list = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
+    throwIfPortalAuth(list.status);
+    if (list.status < 200 || list.status >= 300) throw upstreamFailure('draft list', list.status);
+    drafts = extractDrafts(list.body.content);
+    if (drafts === null) {
+      throw codedError(502, 'upstream_error', 'e-Passport draft list returned no usable content.');
+    }
   }
 
   const created = await callPortal(fetchImpl, 'POST', `${API}/registrations`, token, {
@@ -765,12 +861,14 @@ async function createCheckDraft(fetchImpl, token, persistDraftId) {
   return String(draftId);
 }
 
-// One dedicated check draft, reused forever: normal path is save + check
-// on the stored draft with no list/create/delete at all. Only when that
-// draft has become unusable is it (and only it) deleted and replaced,
-// with the check retried once on the fresh draft.
+// One dedicated check draft, reused forever: each check first lists and
+// reconciles duplicate matching drafts, then saves + checks on the kept
+// draft with no create. Only when that draft has become unusable is it
+// (and only it) deleted and replaced, with the check retried once on
+// the fresh draft.
 async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) {
-  const storedId = draftStore.id;
+  const reconciled = await reconcileCheckDrafts(fetchImpl, token, draftStore);
+  const storedId = reconciled.draftId;
   if (storedId) {
     try {
       return await saveAndCheckDraft(fetchImpl, token, storedId, nid, dobIso, phone);
@@ -786,8 +884,12 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) 
       throw upstreamFailure('draft delete', deleted.status);
     }
     await draftStore.persist('');
+    const draftId = await createCheckDraft(fetchImpl, token, draftStore.persist);
+    return saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone);
   }
-  const draftId = await createCheckDraft(fetchImpl, token, draftStore.persist);
+  const draftId = await createCheckDraft(
+    fetchImpl, token, draftStore.persist, reconciled.drafts,
+  );
   return saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone);
 }
 
@@ -797,8 +899,8 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) 
 // users share the one portal account and its one check draft, so checks
 // run strictly in arrival order (fair queueing, no server-side queue
 // timeout), and an admin save must not interleave with a check rotating
-// the session. The reuse path is kept fast (save + check only) so queue
-// wait stays well inside client timeouts.
+// the session. The reuse path is kept fast (list + save + check) so
+// queue wait stays well inside client timeouts.
 // options: {fetchImpl, env, checkKey, store/collection,
 //           loadConfig, saveConfig, deleteDocs, loadState, saveState}
 //   checkKey is the value of the x-epassport-key request header.
@@ -1149,8 +1251,8 @@ export async function epassportNidCheck(body, options = {}) {
       }
 
       // The dedicated check draft id rides in the same state document;
-      // persisting it is the only MongoDB write a first/recreated draft
-      // needs, steady-state reuse writes nothing.
+      // persisting it is the only MongoDB write a first/adopted/recreated
+      // draft needs, steady-state reuse writes nothing.
       const draftStore = {
         id: cache.state.value.check_draft_id || '',
         persist: async (id) => {
