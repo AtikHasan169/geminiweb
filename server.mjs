@@ -26,6 +26,7 @@ import {
   hasAdminSession,
   issueSessionToken,
   sessionCookieHeader,
+  verifyAdminSessionToken,
 } from './src/auth.mjs';
 import { backendStatus, ensureBackend, listBackendModels, stopBackend } from './src/binary.mjs';
 import {
@@ -74,14 +75,34 @@ import {
   deviceEvent,
   deviceHeartbeat,
   deviceStatus,
+  deviceTouchSeen,
   deviceValidateToken,
+  deviceValidateTokenForSocket,
   devicesAdminCreate,
   devicesAdminDelete,
   devicesAdminList,
   devicesAdminPatch,
   devicesAdminRegenerate,
   devicesAdminUnbind,
+  setDeviceLiveHooks,
 } from './src/devices.mjs';
+import { createDeviceSocketHub } from './src/device-socket.mjs';
+
+// Live Admin Devices socket: panel presence + instant control, with
+// the 60 s HTTP heartbeat as fallback. Auth is the first socket
+// message (device token / admin session token), never the URL.
+const deviceSocketHub = createDeviceSocketHub({
+  validateDeviceToken: (token) => deviceValidateTokenForSocket(token),
+  validateAdminToken: (token) => verifyAdminSessionToken(token),
+  onPresence: async (deviceId) => {
+    const view = await deviceTouchSeen(deviceId);
+    if (view) deviceSocketHub.broadcastAdmin({ type: 'device_updated', device: view });
+  },
+});
+setDeviceLiveHooks({
+  onChange: (evt) => deviceSocketHub.handleDeviceChange(evt),
+  isOnline: (id, lastSeenAt) => deviceSocketHub.isOnline(id, lastSeenAt),
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = process.env.GEMINIWEB_PUBLIC_DIR || path.join(__dirname, 'public');
@@ -1238,7 +1259,7 @@ async function route(req, res) {
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
       '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile',
       '/api/device/activate', '/api/device/status', '/api/device/event',
-      '/api/device/heartbeat',
+      '/api/device/heartbeat', '/api/device/socket',
       '/api/admin/devices',
     ]);
     if (knownPaths.has(pathname)
@@ -1276,6 +1297,15 @@ const server = http.createServer((req, res) => {
 // 240 s deadline and answer 504; streams with data flowing may run
 // to Railway's 15-minute ceiling.
 server.requestTimeout = 900_000;
+server.on('upgrade', (req, socket, head) => {
+  let pathname = '';
+  try { pathname = new URL(req.url, 'http://localhost').pathname; } catch { /* ignore */ }
+  if (pathname === '/api/device/socket') {
+    deviceSocketHub.handleUpgrade(req, socket, head);
+  } else {
+    try { socket.destroy(); } catch { /* ignore */ }
+  }
+});
 server.listen(PORT, () => {
   console.log(`[geminiweb] listening on :${PORT} (backend ${BACKEND_VERSION})`);
   // Cold-load cookie + usage state from MongoDB into memory, and start
@@ -1292,6 +1322,7 @@ server.listen(PORT, () => {
 
 function shutdown(signal) {
   console.log(`[geminiweb] ${signal} — shutting down`);
+  deviceSocketHub.closeAll();
   stopEpassportTokenWorker();
   stopBackendStateWorker();
   // Best-effort final snapshot while the backend (pool check + WAL) is

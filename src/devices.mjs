@@ -52,6 +52,18 @@ const SIDEBAR_FIELDS = [
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 const indexedCollections = new WeakSet();
 
+// Live-socket hooks (device-socket.mjs hub, wired in server.mjs):
+// onChange(evt) mirrors device writes to Admin/panel sockets;
+// isOnline(id, lastSeenAt) returns socket presence (true/false) or
+// null to fall back to the heartbeat window.
+let liveHooks = { onChange: null, isOnline: null };
+export function setDeviceLiveHooks(hooks) {
+  liveHooks = {
+    onChange: hooks && typeof hooks.onChange === 'function' ? hooks.onChange : null,
+    isOnline: hooks && typeof hooks.isOnline === 'function' ? hooks.isOnline : null,
+  };
+}
+
 export function generateDeviceKey() {
   const chars = [];
   while (chars.length < 6) {
@@ -595,8 +607,14 @@ export function createDeviceService(options = {}) {
       expiresAt: doc.expiresAt || null,
       createdAt: doc.createdAt,
       lastSeenAt: doc.lastSeenAt || null,
-      online: Boolean(doc.lastSeenAt
-        && now() - Date.parse(doc.lastSeenAt) <= 3 * 60_000),
+      online: (() => {
+        const socketOnline = typeof options.isDeviceSocketOnline === 'function'
+          ? options.isDeviceSocketOnline(doc._id, doc.lastSeenAt || null)
+          : (liveHooks.isOnline ? liveHooks.isOnline(doc._id, doc.lastSeenAt || null) : null);
+        if (socketOnline !== null && socketOnline !== undefined) return Boolean(socketOnline);
+        return Boolean(doc.lastSeenAt
+          && now() - Date.parse(doc.lastSeenAt) <= 3 * 60_000);
+      })(),
       lastSeenAgoSeconds: doc.lastSeenAt
         ? Math.max(0, Math.floor((now() - Date.parse(doc.lastSeenAt)) / 1000)) : null,
       installationId: doc.installationId ? String(doc.installationId).slice(0, 8) : null,
@@ -640,10 +658,37 @@ export function createDeviceService(options = {}) {
   async function touchLastSeen(col, doc) {
     const nowMs = now();
     const last = doc.lastSeenAt ? Date.parse(doc.lastSeenAt) : 0;
-    if (nowMs - last < LAST_SEEN_WRITE_MS) return;
+    if (nowMs - last < LAST_SEEN_WRITE_MS) return false;
     doc.lastSeenAt = new Date(nowMs).toISOString();
     doc.updatedAt = doc.lastSeenAt;
     await save(col, doc);
+    return true;
+  }
+
+  // Mirror a successful write to the live socket hub (Admin feed +
+  // instant panel control). Snapshots are computed here so the hub
+  // never re-enters the service queue. Never throws into the caller.
+  function notifyChange(doc, kind) {
+    const hook = typeof options.onDeviceChange === 'function'
+      ? options.onDeviceChange : liveHooks.onChange;
+    if (!hook) return;
+    try {
+      const status = computedStatus(doc);
+      hook({
+        kind,
+        device: adminDevice(doc),
+        publicDevice: publicDevice(doc),
+        code: status === 'off' ? 'device_off'
+          : status === 'expired' ? 'device_expired' : '',
+      });
+    } catch { /* live mirror must never break the write */ }
+  }
+
+  function notifyDeleted(id) {
+    const hook = typeof options.onDeviceChange === 'function'
+      ? options.onDeviceChange : liveHooks.onChange;
+    if (!hook) return;
+    try { hook({ kind: 'delete', deletedId: id }); } catch { /* ignore */ }
   }
 
 
@@ -890,6 +935,7 @@ export function createDeviceService(options = {}) {
       doc.sessionVersion = (Number(doc.sessionVersion) || 0) + 1;
       recordPresence(doc, body.bhataUser, body.sidebarCounts);
       await save(col, doc);
+      notifyChange(doc, 'activate');
       return result(200, { ok: true, token: issueToken(doc), device: publicDevice(doc) });
     }));
   }
@@ -905,8 +951,9 @@ export function createDeviceService(options = {}) {
         doc.lastSeenAt = new Date(now()).toISOString();
         doc.updatedAt = doc.lastSeenAt;
         await save(col, doc);
-      } else {
-        await touchLastSeen(col, doc);
+        notifyChange(doc, 'presence');
+      } else if (await touchLastSeen(col, doc)) {
+        notifyChange(doc, 'presence');
       }
       return result(200, { ok: true, device: publicDevice(doc) });
     }));
@@ -927,8 +974,9 @@ export function createDeviceService(options = {}) {
         doc.lastSeenAt = new Date(now()).toISOString();
         doc.updatedAt = doc.lastSeenAt;
         await save(col, doc);
-      } else {
-        await touchLastSeen(col, doc);
+        notifyChange(doc, 'presence');
+      } else if (await touchLastSeen(col, doc)) {
+        notifyChange(doc, 'presence');
       }
       return result(200, {
         ok: true,
@@ -964,8 +1012,9 @@ export function createDeviceService(options = {}) {
           doc.lastSeenAt = new Date(now()).toISOString();
           doc.updatedAt = doc.lastSeenAt;
           await save(col, doc);
-        } else {
-          await touchLastSeen(col, doc);
+          notifyChange(doc, 'presence');
+        } else if (await touchLastSeen(col, doc)) {
+          notifyChange(doc, 'presence');
         }
         return result(200, { ok: true, counts: countsOf(doc) });
       }
@@ -1015,6 +1064,7 @@ export function createDeviceService(options = {}) {
       if (body.type === 'autofill') doc.lastWorkAt = nowIso;
       doc.updatedAt = nowIso;
       await save(col, doc);
+      notifyChange(doc, 'event');
       return result(200, { ok: true, counts });
     }));
   }
@@ -1038,6 +1088,48 @@ export function createDeviceService(options = {}) {
       }
       return r;
     });
+  }
+
+  // WebSocket auth: same binding checks as HTTP, but off/expired
+  // devices are accepted in a blocked state ({ok:true, code}) so the
+  // socket stays open for the instant unblock push. Replaced/invalid
+  // tokens and store failures reject.
+  async function validateTokenForSocket(token) {
+    if (!parseToken(token)) return { ok: false, code: 'token_invalid' };
+    const r = await enqueue(() => withStore(async (col) => {
+      const payload = parseToken(token);
+      const doc = await col.findOne({ _id: payload.d });
+      if (!doc) return { ok: false, code: 'token_invalid' };
+      if (payload.v !== doc.sessionVersion || !doc.installationId) {
+        return { ok: false, code: 'device_replaced' };
+      }
+      const status = computedStatus(doc);
+      return {
+        ok: true,
+        device: publicDevice(doc),
+        code: status === 'off' ? 'device_off'
+          : status === 'expired' ? 'device_expired' : '',
+      };
+    }));
+    if (r && r.payload && r.payload.code === 'store_unavailable') {
+      return { ok: false, code: 'store_unavailable' };
+    }
+    return r;
+  }
+
+  // Socket presence connect/disconnect: persist last_seen and return
+  // the Admin view (online derived via the socket hook).
+  async function touchDeviceSeen(id) {
+    const r = await enqueue(() => withStore(async (col) => {
+      const doc = await col.findOne({ _id: id });
+      if (!doc) return null;
+      doc.lastSeenAt = new Date(now()).toISOString();
+      doc.updatedAt = doc.lastSeenAt;
+      await save(col, doc);
+      return adminDevice(doc);
+    }));
+    if (r && r.payload && r.payload.code === 'store_unavailable') return null;
+    return r;
   }
 
   async function adminList() {
@@ -1101,6 +1193,7 @@ export function createDeviceService(options = {}) {
           previousWorkByUser: {},
         };
         await col.insertOne(doc);
+        notifyChange(doc, 'create');
         return result(200, { ok: true, device: adminDevice(doc), key });
       }
       return storeUnavailable();
@@ -1235,6 +1328,7 @@ export function createDeviceService(options = {}) {
       }
       doc.updatedAt = new Date(now()).toISOString();
       await save(col, doc);
+      notifyChange(doc, 'patch');
       return result(200, { ok: true, device: adminDevice(doc) });
     }));
   }
@@ -1257,6 +1351,7 @@ export function createDeviceService(options = {}) {
         doc.panelVersion = null;
         doc.updatedAt = new Date(now()).toISOString();
         await save(col, doc);
+        notifyChange(doc, 'regenerate');
         return result(200, { ok: true, device: adminDevice(doc), key });
       }
       return storeUnavailable();
@@ -1273,6 +1368,7 @@ export function createDeviceService(options = {}) {
       doc.panelVersion = null;
       doc.updatedAt = new Date(now()).toISOString();
       await save(col, doc);
+      notifyChange(doc, 'unbind');
       return result(200, { ok: true, device: adminDevice(doc) });
     }));
   }
@@ -1283,6 +1379,7 @@ export function createDeviceService(options = {}) {
       if (!deleted || !deleted.deletedCount) {
         return errorResult(404, 'not_found', 'Device not found.');
       }
+      notifyDeleted(id);
       return result(200, { ok: true });
     }));
   }
@@ -1293,6 +1390,8 @@ export function createDeviceService(options = {}) {
     heartbeat,
     event,
     validateToken,
+    validateTokenForSocket,
+    touchDeviceSeen,
     adminList,
     adminCreate,
     adminPatch,
@@ -1309,6 +1408,8 @@ export const deviceStatus = (token, opts) => defaultService.status(token, opts);
 export const deviceHeartbeat = (token, body) => defaultService.heartbeat(token, body);
 export const deviceEvent = (token, body) => defaultService.event(token, body);
 export const deviceValidateToken = (token) => defaultService.validateToken(token);
+export const deviceValidateTokenForSocket = (token) => defaultService.validateTokenForSocket(token);
+export const deviceTouchSeen = (id) => defaultService.touchDeviceSeen(id);
 export const devicesAdminList = () => defaultService.adminList();
 export const devicesAdminCreate = (body) => defaultService.adminCreate(body);
 export const devicesAdminPatch = (id, body) => defaultService.adminPatch(id, body);

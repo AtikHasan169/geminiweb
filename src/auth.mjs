@@ -183,6 +183,14 @@ export function hasAdminSession(req) {
   return candidates.some((token) => token && verifySessionToken(token));
 }
 
+// Admin WebSocket auth: an issued admin SESSION token only. The API
+// key / either password sent directly never counts (same rule as
+// hasAdminSession). With no auth configured, local Admin stays open.
+export function verifyAdminSessionToken(token) {
+  if (!authRequired) return true;
+  return Boolean(token) && verifySessionToken(String(token));
+}
+
 function isHttps(req) {
   if (!req) return false;
   const proto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();

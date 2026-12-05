@@ -334,6 +334,92 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
     void loadDevices();
   }, [loadDevices]);
 
+  // Live device feed over WebSocket: presence/status/work/account
+  // changes merge into the list in place (search, filter, expanded
+  // card and scroll are untouched). Auth is the first message with
+  // the admin session token — never the URL. HTTP load stays the
+  // source of truth on mount and on every reconnect; socket failure
+  // just means the list updates on manual refresh as before.
+  useEffect(() => {
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 1000;
+    let stopped = false;
+    const connect = () => {
+      if (stopped) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      try {
+        socket = new WebSocket(`${proto}//${window.location.host}/api/device/socket`);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      socket.onopen = () => {
+        socket?.send(JSON.stringify({
+          type: 'auth', role: 'admin', token: adminToken || '',
+        }));
+      };
+      socket.onmessage = (event) => {
+        let message: {
+          type?: string;
+          device?: DeviceAdmin;
+          id?: string;
+          code?: string;
+        };
+        try {
+          message = JSON.parse(String(event.data)) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.type === 'auth_ok') {
+          backoffMs = 1000;
+          void loadDevices();
+        } else if (message.type === 'auth_error') {
+          stopped = true;
+          try { socket?.close(); } catch { /* ignore */ }
+          onUnauthorized?.();
+        } else if (message.type === 'device_updated' && message.device) {
+          const updated = message.device;
+          setDevices((prev) => {
+            if (!prev) return prev;
+            const at = prev.findIndex((d) => d.id === updated.id);
+            if (at < 0) {
+              return [...prev, updated].sort((a, b) =>
+                String(a.createdAt).localeCompare(String(b.createdAt)));
+            }
+            const next = [...prev];
+            next[at] = updated;
+            return next;
+          });
+        } else if (message.type === 'device_deleted' && message.id) {
+          const deletedId = message.id;
+          setDevices((prev) => (prev ? prev.filter((d) => d.id !== deletedId) : prev));
+        }
+      };
+      socket.onclose = () => {
+        socket = null;
+        scheduleReconnect();
+      };
+      socket.onerror = () => {
+        try { socket?.close(); } catch { /* ignore */ }
+      };
+    };
+    const scheduleReconnect = () => {
+      if (stopped || reconnectTimer !== null) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        backoffMs = Math.min(backoffMs * 2, 30000);
+        connect();
+      }, backoffMs);
+    };
+    connect();
+    return () => {
+      stopped = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      try { socket?.close(); } catch { /* ignore */ }
+    };
+  }, [adminToken, loadDevices, onUnauthorized]);
+
   async function request(
     path: string,
     init: RequestInit,
