@@ -364,6 +364,35 @@ test('benefit check: beneficiary on 422 gender gate, application-only, none, unv
     mk(422, { beneficiary_id: null, application_id: null, current_program: null,
       errors: [{ code: 'application_missing' }] }));
   assert.equal(none.verdict, 'none');
+  const exactNone = await identity.benefitCheck(
+    { type: 'nid', id: '1234567890', dob: '1990-01-15' },
+    mk(422, { status: false, eligible: false, can_offer_migrate: false,
+      migrate_source: 'application', access_token: null, beneficiary_id: null,
+      application_id: null, main_program_id: null, current_program: null,
+      pmt_first_edit_allowed: true,
+      errors: [{ code: 'application_missing',
+        message: 'No other-program application found for this NID.' }],
+      message: 'No other-program application found for this NID.' }));
+  assert.equal(exactNone.benefit, false);
+  assert.equal(exactNone.verdict, 'none');
+  assert.equal(exactNone.applied, false);
+  const nestedNone = await identity.benefitCheck(
+    { type: 'nid', id: '1234567890', dob: '1990-01-15' },
+    mk(422, { data: { migrate_source: 'application', beneficiary_id: null,
+      application_id: null, current_program: null,
+      errors: [{ code: 'application_missing' }] } }));
+  assert.equal(nestedNone.benefit, false); assert.equal(nestedNone.verdict, 'none');
+  let attempts = 0;
+  const retried = await identity.benefitCheck(
+    { type: 'nid', id: '1234567890', dob: '1990-01-15' },
+    async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('reset');
+      return new Response(JSON.stringify({ migrate_source: 'application',
+        beneficiary_id: null, application_id: null, current_program: null,
+        errors: [{ code: 'application_missing' }] }), { status: 422 });
+    });
+  assert.equal(retried.verdict, 'none'); assert.equal(attempts, 2);
   const down = await identity.benefitCheck(
     { type: 'nid', id: '1234567890', dob: '1990-01-15' },
     async () => { throw new Error('down'); });

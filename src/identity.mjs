@@ -739,6 +739,11 @@ export function classifyBenefitPayload(status, payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { benefit: null, verdict: 'unverifiable', program: '', program_en: '', applied: false };
   }
+  if (payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      && !('beneficiary_id' in payload) && !('application_id' in payload)
+      && !('current_program' in payload) && !('errors' in payload)) {
+    payload = payload.data;
+  }
   const cp = payload.current_program;
   const programBn = cp && typeof cp === 'object' ? String(cp.name_bn || '') : '';
   const programEn = cp && typeof cp === 'object' ? String(cp.name_en || '')
@@ -748,9 +753,13 @@ export function classifyBenefitPayload(status, payload) {
   if (payload.beneficiary_id || payload.migrate_source === 'beneficiary') {
     return { benefit: true, verdict: 'benefit', applied: false, ...base };
   }
-  const codes = Array.isArray(payload.errors)
-    ? payload.errors.map((e) => e && e.code) : [];
-  if (codes.includes('application_missing')) {
+  const rawErrors = Array.isArray(payload.errors) ? payload.errors
+    : (payload.errors ? [payload.errors] : []);
+  const codes = rawErrors.map((e) => (typeof e === 'string' ? e : e && e.code));
+  const messages = [...rawErrors.map((e) => e && e.message), payload.message]
+    .filter(Boolean).join(' ');
+  if (codes.includes('application_missing')
+      || /application_missing|No other-program application found/i.test(messages)) {
     return { benefit: false, verdict: 'none', applied: false, ...base };
   }
   if (payload.application_id || payload.migrate_source === 'application'
@@ -783,6 +792,7 @@ export async function benefitCheck(body, fetchImpl = fetch) {
     preview: true,
   });
   for (const url of BHATA_BENEFIT_URLS) {
+   for (let attempt = 0; attempt < 3; attempt += 1) {
     let res;
     try {
       res = await fetchImpl(url, {
@@ -804,6 +814,7 @@ export async function benefitCheck(body, fetchImpl = fetch) {
     if (payload && typeof payload === 'object') {
       return { type: isBrn ? 'brn' : 'nid', ...classifyBenefitPayload(res.status, payload) };
     }
+   }
   }
   return {
     type: isBrn ? 'brn' : 'nid', benefit: null, verdict: 'unverifiable',
