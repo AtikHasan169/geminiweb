@@ -33,6 +33,17 @@ test('admin keeps cookie admin and e-Passport NID card', () => {
   assert.match(card, /\/api\/admin\/epassport\/reset/);
   assert.match(card, /type="password"/);
   assert.match(card, /leave blank to keep/);
+  // Portal login: username + password + hCaptcha widget in the same
+  // card, manual refresh-token save kept as fallback.
+  assert.match(card, /\/api\/admin\/epassport\/login/);
+  assert.match(card, /Portal Login/);
+  assert.match(card, /epassport-login-username/);
+  assert.match(card, /epassport-login-password/);
+  assert.match(card, /js\.hcaptcha\.com\/1\/api\.js\?render=explicit/);
+  assert.match(card, /12baaa15-55cb-409a-bbbe-900132d52afa/);
+  assert.match(card, /verification_required/);
+  assert.match(card, /Manual Refresh Token/);
+  assert.match(card, /never\s+stored/);
 });
 
 test('auth uses geminiweb Bearer session token, not X-Admin-Token', () => {

@@ -25,7 +25,7 @@ whole point — the Python reimplementation's image path hangs.
 | `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
 | `GET /api/nid/health`, `POST /api/nid/start\|guess\|validate`, `GET /api/brn/health`, `POST /api/brn/start\|guess\|validate` | NID/BRN identity check (Admin session or valid panel `x-device-token` only; stateless HMAC sessions, OCR via the wrapper itself) |
 | `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
-| `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
+| `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset`, `POST /api/admin/epassport/login` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values). Login is Admin-session only + rate limited: username + password + hCaptcha token, password never stored, fresh tokens saved to the session state |
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 | `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
@@ -112,6 +112,22 @@ draft, and the optional check key requests must send in the
 `x-epassport-key` header. Saving or clearing the refresh token deletes
 the stored session; Reset clears the panel config and the session.
 Status responses never contain the refresh token or check key.
+
+When the refresh token dies (rotated elsewhere), Admin → e-Passport NID
+also has Portal Login: username + password + hCaptcha solved in the
+card, posted to `POST /api/admin/epassport/login` (issued Admin session
+only — API key / direct passwords get 401 — and rate limited to 10
+attempts per 10 minutes per admin+IP). The server runs the portal's
+password grant (`grant_type=password` with `recaptcha`, plus
+`verificationCode` on the same request when the portal asks for one;
+the card reveals that field on a `verification_required` answer). The
+password is used for that one request only and is never stored or
+logged; the returned access + refresh tokens replace the stored
+session (check draft id preserved, panel refresh-token seed cleared,
+phone/check key kept) and the background worker owns rotation from
+there. If hCaptcha restricts its sitekey to the e-Passport domain, the
+widget/login fails with a clear `captcha_failed` error and the manual
+refresh-token save below it remains the fallback.
 
 `EPASSPORT_REFRESH_TOKEN`, `EPASSPORT_PHONE` and `EPASSPORT_CHECK_KEY`
 still work as env fallback: a non-empty panel value wins per-field, and

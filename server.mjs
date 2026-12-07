@@ -67,6 +67,7 @@ import {
 } from './src/http.mjs';
 import { clientIp, createRateLimiter } from './src/rate-limit.mjs';
 import {
+  epassportAdminLogin,
   epassportAdminReset,
   epassportAdminSave,
   epassportAdminStatus,
@@ -396,6 +397,10 @@ const IDENTITY_LIMITS = {
   mobile: createRateLimiter({ limit: 30, windowMs: 60_000 }),
   epassport: createRateLimiter({ limit: 30, windowMs: 60_000 }),
 };
+
+// e-Passport portal login from Admin: tight per-admin+IP limit, since
+// each attempt presents real portal credentials upstream.
+const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
 function identityLimitBucket(pathname) {
   if (pathname === '/api/nid/mobile') return 'mobile';
@@ -767,6 +772,42 @@ async function route(req, res) {
   if (method === 'POST' && pathname === '/api/admin/epassport/reset') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await epassportAdminReset();
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  // Portal login with username + password + hCaptcha. Stricter than the
+  // config routes: an issued Admin session only — the API key and either
+  // password sent directly never count, because this presents real
+  // e-Passport credentials upstream. Password is never stored/logged.
+  if (method === 'POST' && pathname === '/api/admin/epassport/login') {
+    if (!hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'e-Passport login requires an Admin login session.',
+        code: 'unauthorized',
+        detail: 'e-Passport login requires an Admin login session.',
+      }, cors);
+      return;
+    }
+    const verdict = EPASSPORT_LOGIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false,
+        error: 'Too many e-Passport login attempts. Wait a few minutes and try again.',
+        code: 'rate_limited',
+        retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
+    }
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    const { status, payload } = await epassportAdminLogin(body);
     sendJson(res, status, payload, cors);
     return;
   }
@@ -1678,6 +1719,7 @@ async function route(req, res) {
       '/api/admin/usage/reset', '/api/models', '/v1/models',
       '/claude/v1/models', '/api/admin/cookies', '/api/admin/cookies/refresh',
       '/api/admin/epassport', '/api/admin/epassport/reset',
+      '/api/admin/epassport/login',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',

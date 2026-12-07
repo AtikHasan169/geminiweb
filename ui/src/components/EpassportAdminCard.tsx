@@ -1,6 +1,56 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { KeyRound, RotateCcw, ShieldCheck } from 'lucide-react';
+import { KeyRound, LogIn, RotateCcw, ShieldCheck } from 'lucide-react';
+
+// Public hCaptcha sitekey from the e-Passport portal bundle. hCaptcha
+// may restrict it to the portal domain; if the widget cannot verify
+// here, the card says so and the manual refresh-token save stays.
+const EPASSPORT_HCAPTCHA_SITEKEY = '12baaa15-55cb-409a-bbbe-900132d52afa';
+
+interface HcaptchaApi {
+  render: (
+    container: HTMLElement,
+    options: {
+      sitekey: string;
+      theme?: 'light' | 'dark';
+      callback: (token: string) => void;
+      'expired-callback': () => void;
+      'error-callback': () => void;
+    },
+  ) => string;
+  reset: (widgetId?: string) => void;
+  remove: (widgetId?: string) => void;
+}
+
+declare global {
+  interface Window {
+    hcaptcha?: HcaptchaApi;
+  }
+}
+
+let hcaptchaScriptPromise: Promise<void> | null = null;
+
+function loadHcaptchaScript(): Promise<void> {
+  if (window.hcaptcha) return Promise.resolve();
+  if (hcaptchaScriptPromise) return hcaptchaScriptPromise;
+  hcaptchaScriptPromise = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://js.hcaptcha.com/1/api.js?render=explicit';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => {
+      if (window.hcaptcha) resolve();
+      else reject(new Error('hCaptcha did not initialise.'));
+    };
+    script.onerror = () => reject(new Error('hCaptcha script failed to load.'));
+    document.head.appendChild(script);
+  });
+  // A failed load may be retried on the next mount.
+  hcaptchaScriptPromise.catch(() => {
+    hcaptchaScriptPromise = null;
+  });
+  return hcaptchaScriptPromise;
+}
 
 interface EpassportStatus {
   configured?: boolean;
@@ -18,6 +68,9 @@ interface EpassportStatus {
   last_token_refresh_error?: string | null;
   next_token_refresh_at?: string | number | null;
   error?: string | null;
+  login_ok?: boolean;
+  seed_clear_failed?: boolean;
+  verification_required?: boolean;
 }
 
 interface EpassportAdminCardProps {
@@ -33,6 +86,64 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  // Portal login: username/password live in component state only, the
+  // password is cleared after every attempt and never stored anywhere.
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [verificationCode, setVerificationCode] = useState('');
+  const [showVerification, setShowVerification] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaError, setCaptchaError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [loginFeedback, setLoginFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const captchaContainerRef = useRef<HTMLDivElement | null>(null);
+  const captchaWidgetRef = useRef<string | null>(null);
+
+  const resetCaptcha = useCallback(() => {
+    setCaptchaToken('');
+    try {
+      if (captchaWidgetRef.current) window.hcaptcha?.reset(captchaWidgetRef.current);
+    } catch {
+      // Widget already gone; the next solve re-renders it.
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const domainError =
+      'hCaptcha could not load or verify on this domain. The sitekey may be '
+      + 'restricted to epassport.gov.bd; use the manual refresh token below.';
+    loadHcaptchaScript()
+      .then(() => {
+        if (cancelled || !captchaContainerRef.current || !window.hcaptcha) return;
+        if (captchaWidgetRef.current) return;
+        captchaWidgetRef.current = window.hcaptcha.render(captchaContainerRef.current, {
+          sitekey: EPASSPORT_HCAPTCHA_SITEKEY,
+          theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
+          callback: (token) => {
+            setCaptchaToken(token);
+            setCaptchaError('');
+          },
+          'expired-callback': () => setCaptchaToken(''),
+          'error-callback': () => {
+            setCaptchaToken('');
+            setCaptchaError(domainError);
+          },
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setCaptchaError(domainError);
+      });
+    return () => {
+      cancelled = true;
+      try {
+        if (captchaWidgetRef.current) window.hcaptcha?.remove(captchaWidgetRef.current);
+      } catch {
+        // Ignore teardown errors.
+      }
+      captchaWidgetRef.current = null;
+    };
+  }, []);
 
   const headers = useCallback(
     (extra: Record<string, string> = {}): Record<string, string> => ({
@@ -63,6 +174,62 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault();
+    if (loggingIn || !loginUsername.trim() || !loginPassword || !captchaToken) return;
+    setLoggingIn(true);
+    setLoginFeedback(null);
+    const payload: Record<string, string> = {
+      username: loginUsername.trim(),
+      password: loginPassword,
+      captcha_token: captchaToken,
+    };
+    if (showVerification && verificationCode.trim()) {
+      payload.verification_code = verificationCode.trim();
+    }
+    try {
+      const res = await fetch('/api/admin/epassport/login', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const body = (await res.json().catch(() => ({}))) as EpassportStatus & {
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok) {
+        if (body.verification_required) setShowVerification(true);
+        setLoginFeedback({
+          type: 'err',
+          text: body.error || body.detail || 'e-Passport login failed.',
+        });
+        return;
+      }
+      applyStatus(body);
+      setLoginFeedback({
+        type: 'ok',
+        text: body.seed_clear_failed
+          ? 'Logged in and saved the fresh tokens, but the old saved refresh-token seed could not be cleared. Reset and save the phone again if checks misbehave.'
+          : body.configured
+            ? 'Logged in to e-Passport. Fresh tokens saved; the server now owns rotation.'
+            : 'Logged in and saved the fresh tokens. Save the phone below to finish configuration.',
+      });
+    } catch {
+      setLoginFeedback({ type: 'err', text: 'Network error during e-Passport login.' });
+    } finally {
+      // Password, verification code and the one-shot captcha token are
+      // cleared after every attempt, success or failure.
+      setLoginPassword('');
+      setVerificationCode('');
+      resetCaptcha();
+      setLoggingIn(false);
+    }
+  }
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
@@ -125,6 +292,10 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
       }
       setRefreshToken('');
       setCheckKey('');
+      setLoginPassword('');
+      setVerificationCode('');
+      setShowVerification(false);
+      resetCaptcha();
       applyStatus(body);
       setFeedback({ type: 'ok', text: 'Cleared e-Passport config and token state.' });
     } catch {
@@ -163,6 +334,20 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
     'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
   const labelClass = 'mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300';
 
+  const renderFeedback = (item: { type: 'ok' | 'err'; text: string } | null) =>
+    item ? (
+      <div
+        role={item.type === 'err' ? 'alert' : 'status'}
+        className={`rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
+          item.type === 'err'
+            ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
+            : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+        }`}
+      >
+        {item.text}
+      </div>
+    ) : null;
+
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
       <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
@@ -175,8 +360,8 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
               e-Passport NID
             </h2>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              Refresh token, phone and optional check key for POST /api/nid/epassport, stored in
-              MongoDB.
+              Log in with hCaptcha, or save a refresh token manually. Phone and optional check
+              key for POST /api/nid/epassport, stored in MongoDB.
             </p>
           </div>
         </div>
@@ -194,7 +379,111 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
         </div>
       )}
 
+      <form onSubmit={handleLogin} className="space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Portal Login
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Username + password + hCaptcha. The password is used once to log in and is never
+            stored; the fresh refresh token is saved in MongoDB and the server owns rotation.
+          </p>
+        </div>
+        <div>
+          <label htmlFor="epassport-login-username" className={labelClass}>
+            Username
+          </label>
+          <input
+            id="epassport-login-username"
+            type="text"
+            autoComplete="username"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={loginUsername}
+            onChange={(e) => setLoginUsername(e.target.value)}
+            disabled={loggingIn}
+            placeholder="e-Passport username"
+            className={inputClass}
+          />
+        </div>
+        <div>
+          <label htmlFor="epassport-login-password" className={labelClass}>
+            Password
+          </label>
+          <input
+            id="epassport-login-password"
+            type="password"
+            autoComplete="current-password"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            disabled={loggingIn}
+            placeholder="e-Passport password (never stored)"
+            className={inputClass}
+          />
+        </div>
+        {showVerification && (
+          <div>
+            <label htmlFor="epassport-login-verification" className={labelClass}>
+              Verification Code
+            </label>
+            <input
+              id="epassport-login-verification"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={8}
+              value={verificationCode}
+              onChange={(e) => setVerificationCode(e.target.value)}
+              disabled={loggingIn}
+              placeholder="6 or 8 character code"
+              className={inputClass}
+            />
+          </div>
+        )}
+        <div>
+          <span className={labelClass}>hCaptcha</span>
+          <div className="overflow-x-auto">
+            <div ref={captchaContainerRef} />
+          </div>
+          {captchaError && (
+            <p role="alert" className="mt-1.5 text-xs leading-relaxed break-words text-red-700 dark:text-red-300">
+              {captchaError}
+            </p>
+          )}
+        </div>
+
+        {renderFeedback(loginFeedback)}
+
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+          <button
+            type="submit"
+            disabled={loggingIn || !loginUsername.trim() || !loginPassword || !captchaToken}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold whitespace-nowrap text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none dark:bg-emerald-700 dark:hover:bg-emerald-800"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            <span>{loggingIn ? 'Logging in…' : 'Log In to e-Passport'}</span>
+          </button>
+        </div>
+      </form>
+
+      <div className="my-5 border-t border-slate-100 dark:border-slate-800" />
+
       <form onSubmit={handleSave} className="space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Manual Refresh Token
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Fallback if hCaptcha is restricted to the e-Passport domain.
+          </p>
+        </div>
         <div>
           <label htmlFor="epassport-refresh-token" className={labelClass}>
             Refresh Token
@@ -260,18 +549,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
           e-Passport config and token state.
         </p>
 
-        {feedback && (
-          <div
-            role={feedback.type === 'err' ? 'alert' : 'status'}
-            className={`rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
-              feedback.type === 'err'
-                ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
-            }`}
-          >
-            {feedback.text}
-          </div>
-        )}
+        {renderFeedback(feedback)}
 
         <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
           <button

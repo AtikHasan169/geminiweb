@@ -131,6 +131,31 @@ test('separate: identity endpoints need admin session or device token, not API k
   assert.notEqual(epassport.status, 401, 'admin session passes identity gate');
 });
 
+test('separate: e-Passport login needs admin session only, rate limited', async () => {
+  const call = (headers = {}) => fetch(`${separate.base}/api/admin/epassport/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: '{}',
+  });
+  assert.equal((await call()).status, 401, 'unauth');
+  assert.equal((await call(bearer(API_KEY))).status, 401, 'API key');
+  assert.equal((await call({ 'x-api-key': API_KEY })).status, 401, 'x-api-key');
+  assert.equal((await call(bearer(ADMIN_PASS))).status, 401,
+    'admin password without session');
+
+  const res = await login(separate.base, ADMIN_PASS);
+  assert.equal(res.status, 200);
+  const { adminToken } = await res.json();
+  // Session passes the gate; empty body fails validation (400) before
+  // any MongoDB/upstream work. Ten attempts per window, then 429.
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await call(bearer(adminToken))).status, 400, `attempt ${i + 1}`);
+  }
+  const limited = await call(bearer(adminToken));
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0);
+});
+
 test('separate: auth/status reports separate admin, no warning, unauth admin 401', async () => {
   const status = await (await fetch(`${separate.base}/api/auth/status`)).json();
   assert.equal(status.authRequired, true);

@@ -7,9 +7,11 @@ import {
   decodeStateDoc,
   encodeConfigDoc,
   encodeStateDoc,
+  epassportAdminLogin,
   epassportAdminReset,
   epassportAdminSave,
   epassportAdminStatus,
+  EPASSPORT_HCAPTCHA_SITEKEY,
   epassportNidCheck,
   epassportTokenWorkerTick,
   startEpassportTokenWorker,
@@ -1736,4 +1738,259 @@ test('worker: start returns an unref timer and stop clears it', async () => {
   } finally {
     stopEpassportTokenWorker();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Admin portal login (username + password + hCaptcha, mocked upstream)
+// ---------------------------------------------------------------------------
+const LOGIN_BODY = {
+  username: 'fake-user@example.com',
+  password: 'fake-password-marker',
+  captcha_token: 'fake-captcha-token-1234567890',
+};
+
+function makeLoginFetch(handler) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const call = {
+      url: String(url),
+      method: init.method || 'GET',
+      headers: init.headers || {},
+      form: new URLSearchParams(init.body || ''),
+    };
+    calls.push(call);
+    return handler(call, calls.length);
+  };
+  return { calls, fetchImpl };
+}
+
+function loginSuccessResponse() {
+  return jsonResponse(200, {
+    access_token: 'login-access-marker',
+    refresh_token: 'login-refresh-marker',
+    expires_in: 899,
+  });
+}
+
+test('admin login: password grant stores tokens, preserves draft, clears seed', async () => {
+  assert.equal(EPASSPORT_HCAPTCHA_SITEKEY, '12baaa15-55cb-409a-bbbe-900132d52afa');
+  const store = makeStore({
+    config: encodeConfigDoc({
+      refresh_token: 'old-panel-seed',
+      phone: '8801711111111',
+      check_key: 'panel-check-key',
+    }, ''),
+    active_session: {
+      _id: 'active_session',
+      state: {
+        refresh_token: 'dead-refresh',
+        access_token: 'dead-access',
+        access_expires_at: Date.now() / 1000 - 10,
+        check_draft_id: '77',
+      },
+      updated_at: Date.now() / 1000,
+    },
+  });
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const options = { fetchImpl, env: { ...MONGO_ENV }, store };
+  const before = Date.now() / 1000;
+
+  const result = await epassportAdminLogin({ ...LOGIN_BODY }, options);
+  assert.equal(result.status, 200);
+  assert.equal(result.payload.ok, true);
+  assert.equal(result.payload.login_ok, true);
+  assert.equal(result.payload.configured, true);
+  assert.equal(result.payload.token_state_present, true);
+  assert.equal(result.payload.has_check_draft, true);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://www.epassport.gov.bd/auth/v1/oauth/token');
+  assert.equal(calls[0].method, 'POST');
+  assert.ok(calls[0].headers.Authorization.startsWith('Basic '));
+  assert.equal(calls[0].headers.Origin, 'https://www.epassport.gov.bd');
+  assert.equal(calls[0].form.get('grant_type'), 'password');
+  assert.equal(calls[0].form.get('username'), LOGIN_BODY.username);
+  assert.equal(calls[0].form.get('password'), LOGIN_BODY.password);
+  assert.equal(calls[0].form.get('recaptcha'), LOGIN_BODY.captcha_token);
+  assert.equal(calls[0].form.get('verificationCode'), null);
+
+  const state = store.docs.get('active_session').state;
+  assert.equal(state.access_token, 'login-access-marker');
+  assert.equal(state.refresh_token, 'login-refresh-marker');
+  assert.ok(state.access_expires_at >= before + 899);
+  assert.equal(state.check_draft_id, '77');
+  // Panel seed cleared; phone and check key preserved.
+  assert.deepEqual(store.docs.get('config').config, {
+    refresh_token: '',
+    phone: '8801711111111',
+    check_key: 'panel-check-key',
+  });
+  // Password and tokens never appear in the response.
+  const text = JSON.stringify(result.payload);
+  assert.ok(!text.includes(LOGIN_BODY.password));
+  assert.ok(!text.includes('login-access-marker'));
+  assert.ok(!text.includes('login-refresh-marker'));
+  assert.ok(!text.includes(LOGIN_BODY.captcha_token));
+
+  // Worker owns rotation from here: fresh access token, no exchange.
+  const tick = await epassportTokenWorkerTick(options);
+  assert.equal(tick.refreshed, false);
+  assert.equal(calls.length, 1);
+});
+
+test('admin login: verification code required/invalid, then success with code', async () => {
+  const store = makeStore({
+    config: encodeConfigDoc({ refresh_token: '', phone: '8801711111111', check_key: '' }, ''),
+  });
+  const { calls, fetchImpl } = makeLoginFetch((call, n) => {
+    if (n === 1) {
+      return jsonResponse(400, { error_description: 'Verification code required' });
+    }
+    if (n === 2) {
+      return jsonResponse(400, { error_description: 'Invalid verification code' });
+    }
+    return loginSuccessResponse();
+  });
+  const options = { fetchImpl, env: { ...MONGO_ENV }, store };
+
+  const required = await epassportAdminLogin({ ...LOGIN_BODY }, options);
+  assert.equal(required.status, 422);
+  assert.equal(required.payload.code, 'verification_required');
+  assert.equal(required.payload.verification_required, true);
+  assert.ok(!store.docs.has('active_session'));
+
+  const invalid = await epassportAdminLogin(
+    { ...LOGIN_BODY, verification_code: '123456' }, options,
+  );
+  assert.equal(invalid.status, 422);
+  assert.equal(invalid.payload.code, 'verification_invalid');
+  assert.equal(invalid.payload.verification_required, true);
+  assert.equal(calls[1].form.get('verificationCode'), '123456');
+  assert.ok(!store.docs.has('active_session'));
+
+  const ok = await epassportAdminLogin(
+    { ...LOGIN_BODY, verificationCode: '12345678' }, options,
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(calls[2].form.get('verificationCode'), '12345678');
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'login-refresh-marker');
+});
+
+test('admin login: captcha rejection surfaces the domain-restriction error', async () => {
+  const store = makeStore();
+  const { fetchImpl } = makeLoginFetch(() => jsonResponse(400, {
+    error_description: 'Invalid captcha response marker',
+  }));
+  const result = await epassportAdminLogin(
+    { ...LOGIN_BODY },
+    { fetchImpl, env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 422);
+  assert.equal(result.payload.code, 'captcha_failed');
+  assert.match(result.payload.error, /restricted/);
+  assert.match(result.payload.error, /manual/);
+  assert.ok(!JSON.stringify(result.payload).includes('marker'));
+  assert.ok(!JSON.stringify(result.payload).includes(LOGIN_BODY.password));
+  assert.equal(store.docs.size, 0);
+});
+
+test('admin login: bad credentials are generic 422, never 401 or raw upstream', async () => {
+  const store = makeStore();
+  const { fetchImpl } = makeLoginFetch(() => jsonResponse(401, {
+    error: 'invalid_grant',
+    error_description: 'Bad credentials raw-marker',
+  }));
+  const result = await epassportAdminLogin(
+    { ...LOGIN_BODY },
+    { fetchImpl, env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 422);
+  assert.equal(result.payload.code, 'login_failed');
+  assert.ok(!JSON.stringify(result.payload).includes('raw-marker'));
+  assert.ok(!JSON.stringify(result.payload).includes(LOGIN_BODY.password));
+  assert.equal(store.docs.size, 0);
+});
+
+test('admin login: validation and missing MongoDB never call upstream', async () => {
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const store = makeStore();
+  const options = { fetchImpl, env: { ...MONGO_ENV }, store };
+  for (const body of [
+    {},
+    { username: LOGIN_BODY.username, captcha_token: LOGIN_BODY.captcha_token },
+    { username: LOGIN_BODY.username, password: LOGIN_BODY.password },
+    { ...LOGIN_BODY, verification_code: '12345' },
+    { ...LOGIN_BODY, password: 123 },
+    'not-an-object',
+  ]) {
+    const result = await epassportAdminLogin(body, options);
+    assert.equal(result.status, 400, JSON.stringify(body));
+    assert.equal(result.payload.code, 'bad_request');
+  }
+  const noMongo = await epassportAdminLogin(
+    { ...LOGIN_BODY }, { fetchImpl, env: {}, store },
+  );
+  assert.equal(noMongo.status, 500);
+  assert.equal(noMongo.payload.code, 'not_configured');
+  assert.equal(calls.length, 0);
+  assert.equal(store.docs.size, 0);
+});
+
+test('admin login: MongoDB preflight failure does not burn the captcha', async () => {
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const store = {
+    loadDoc: async () => { throw new Error('connect failed'); },
+    saveDoc: async () => {},
+    deleteDoc: async () => {},
+  };
+  const result = await epassportAdminLogin(
+    { ...LOGIN_BODY },
+    { fetchImpl, env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 502);
+  assert.equal(calls.length, 0);
+});
+
+test('admin login: token storage failure is generic and leaks nothing', async () => {
+  const store = makeStore({
+    config: encodeConfigDoc({ refresh_token: 'old-panel-seed', phone: '8801711111111', check_key: '' }, ''),
+  });
+  const realSave = store.saveDoc;
+  store.saveDoc = async (id, doc) => {
+    if (id === 'active_session') throw new Error('write failed');
+    return realSave(id, doc);
+  };
+  const { fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const result = await epassportAdminLogin(
+    { ...LOGIN_BODY },
+    { fetchImpl, env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 502);
+  assert.equal(result.payload.code, 'storage_failed');
+  const text = JSON.stringify(result.payload);
+  assert.ok(!text.includes(LOGIN_BODY.password));
+  assert.ok(!text.includes('login-refresh-marker'));
+  // Seed untouched because the session was never stored.
+  assert.equal(store.docs.get('config').config.refresh_token, 'old-panel-seed');
+  assert.ok(!store.docs.has('active_session'));
+});
+
+test('admin login: seed-clear failure still succeeds with stored session', async () => {
+  const store = makeStore({
+    config: encodeConfigDoc({ refresh_token: 'old-panel-seed', phone: '8801711111111', check_key: '' }, ''),
+  });
+  const realSave = store.saveDoc;
+  store.saveDoc = async (id, doc) => {
+    if (id === 'config') throw new Error('write failed');
+    return realSave(id, doc);
+  };
+  const { fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const result = await epassportAdminLogin(
+    { ...LOGIN_BODY },
+    { fetchImpl, env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 200);
+  assert.equal(result.payload.login_ok, true);
+  assert.equal(result.payload.seed_clear_failed, true);
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'login-refresh-marker');
 });
