@@ -1349,7 +1349,7 @@ test('cache: exchange persists the rotation and caches it for the next check', a
   assert.equal(first.status, 200);
   assert.equal(h.tokenCalls().length, 1);
   // Rotation save + check-draft id persist.
-  assert.deepEqual(store.counts.save, { active_session: 2 });
+  assert.deepEqual(store.counts.save, { active_session: 2, refresh_attempt: 1 });
   assert.equal(store.docs.get('active_session').state.check_draft_id, '99');
   assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
   assert.equal(store.docs.get('active_session').state.access_token, 'access-new');
@@ -1393,7 +1393,7 @@ test('cache: failed exchange re-reads MongoDB once and uses the state rotated me
   // One failed exchange, then the re-read state is used: no seed retry,
   // nothing written back.
   assert.equal(h.tokenCalls().length, 1);
-  assert.deepEqual(store.counts.save, {});
+  assert.deepEqual(store.counts.save, { refresh_attempt: 1 });
   assert.equal(store.counts.load.active_session, 2);
   assert.equal(h.portalCalls()[0].headers.Authorization, 'Bearer access-fresher');
 });
@@ -2082,4 +2082,66 @@ test('saved login: checkbox saves only after successful login', async () => {
   );
   assert.equal(noSave.status, 200);
   assert.ok(!noSaveStore.docs.has('login_credentials'));
+});
+
+test('ambiguous refresh response quarantines the token (no automatic reuse)', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-ambiguous') });
+  let tokenCalls = 0;
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('/auth/v1/oauth/token')) {
+      tokenCalls += 1;
+      throw new Error('socket reset after upstream rotation');
+    }
+    return h.options.fetchImpl(url, init);
+  };
+  const options = { fetchImpl, env: { ...BASE_ENV }, store };
+  const first = await epassportTokenWorkerTick(options);
+  assert.equal(first.refreshed, false);
+  assert.match(first.error, /uncertain/);
+  const second = await epassportTokenWorkerTick(options);
+  assert.equal(second.refreshed, false);
+  assert.equal(tokenCalls, 1, 'same refresh token must never be exchanged twice');
+});
+
+test('cross-instance lease: waiter re-reads rotated state, no second exchange', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-shared') });
+  let leaseOwner = 'other-instance';
+  store.acquireLease = async (id, owner) => {
+    if (leaseOwner && leaseOwner !== owner) return false;
+    leaseOwner = owner;
+    return true;
+  };
+  store.releaseLease = async (id, owner) => {
+    if (leaseOwner === owner) leaseOwner = null;
+  };
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+  const tick = epassportTokenWorkerTick(options);
+  await new Promise((resolve) => { setTimeout(resolve, 600); });
+  // Other instance rotated and persisted while we waited for the lease.
+  store.docs.set('active_session', validAccessDoc('99'));
+  leaseOwner = null;
+  const result = await tick;
+  assert.equal(result.refreshed, true);
+  assert.equal(h.tokenCalls().length, 0);
+});
+
+test('persist failure after rotation retains new tokens, never reuses old', async () => {
+  const h = makeHarness();
+  const store = makeStore({ active_session: expiredAccessDoc('refresh-old') });
+  const realSave = store.saveDoc;
+  let failStateSave = true;
+  store.saveDoc = async (id, doc) => {
+    if (id === 'active_session' && failStateSave) throw new Error('mongo down');
+    return realSave(id, doc);
+  };
+  const options = { fetchImpl: h.options.fetchImpl, env: { ...BASE_ENV }, store };
+  const first = await epassportTokenWorkerTick(options);
+  assert.equal(first.refreshed, false);
+  failStateSave = false;
+  const second = await epassportTokenWorkerTick(options);
+  assert.equal(second.refreshed, true);
+  assert.equal(h.tokenCalls().length, 1, 'old token exchanged only once');
+  assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
 });

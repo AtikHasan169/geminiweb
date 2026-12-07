@@ -249,6 +249,12 @@ export function docStoreFromCollection(collection) {
         return collection.saveDoc(id, doc);
       },
       deleteDoc: async (id) => (collection.deleteDoc ? collection.deleteDoc(id) : undefined),
+      acquireLease: collection.acquireLease
+        ? (id, owner, ttlMs) => collection.acquireLease(id, owner, ttlMs)
+        : undefined,
+      releaseLease: collection.releaseLease
+        ? (id, owner) => collection.releaseLease(id, owner)
+        : undefined,
     };
   }
   if (typeof collection.findOne === 'function'
@@ -258,6 +264,31 @@ export function docStoreFromCollection(collection) {
       loadDoc: (id) => collection.findOne({ _id: id }),
       saveDoc: (id, doc) => collection.replaceOne({ _id: id }, doc, { upsert: true }),
       deleteDoc: (id) => collection.deleteOne({ _id: id }),
+      // Atomic cross-instance lease (redeploy overlap / replicas): only
+      // one owner may hold it until expiry. Returns false when held.
+      acquireLease: async (id, owner, ttlMs) => {
+        if (typeof collection.findOneAndUpdate !== 'function') return true;
+        const now = Date.now();
+        try {
+          const doc = await collection.findOneAndUpdate(
+            { _id: id, $or: [{ expires_at_ms: { $lte: now } }, { owner }] },
+            { $set: { owner, expires_at_ms: now + ttlMs } },
+            { upsert: true, returnDocument: 'after' },
+          );
+          const value = doc && doc.value !== undefined ? doc.value : doc;
+          return Boolean(value && value.owner === owner);
+        } catch (err) {
+          if (err && (err.code === 11000 || /duplicate/i.test(String(err.message)))) return false;
+          throw err;
+        }
+      },
+      releaseLease: async (id, owner) => {
+        if (typeof collection.updateOne !== 'function') return;
+        await collection.updateOne(
+          { _id: id, owner },
+          { $set: { expires_at_ms: 0 } },
+        );
+      },
     };
   }
   if (typeof collection.get === 'function'
