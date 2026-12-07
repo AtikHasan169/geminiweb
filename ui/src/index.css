@@ -12,6 +12,28 @@
 
   html {
     -webkit-tap-highlight-color: transparent;
+    scroll-padding-top: 88px;
+  }
+
+  /* Placeholder text is real text: keep it at AA in both themes
+     (browser defaults sit near 2.5:1 on these surfaces). */
+  ::placeholder {
+    color: rgb(100 116 139);
+    opacity: 1;
+  }
+
+  .dark ::placeholder {
+    color: rgb(148 163 184);
+  }
+
+  input,
+  textarea,
+  select {
+    caret-color: rgb(5 150 105);
+  }
+
+  a {
+    text-underline-offset: 3px;
   }
 
   body {
@@ -60,6 +82,11 @@
     background: rgb(16 185 129 / 0.28);
   }
 
+  .dark ::selection {
+    background: rgb(16 185 129 / 0.38);
+    color: rgb(248 250 252);
+  }
+
   /* Quiet, theme-consistent scrollbars for the wide admin tables. */
   * {
     scrollbar-width: thin;
@@ -89,5 +116,42 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* One unlayered focus treatment: wins over per-control
+   focus-visible:outline-none utilities, so keyboard focus is the
+   same visible ring on every control in both themes. */
+:focus-visible {
+  outline: 2px solid rgb(5 150 105);
+  outline-offset: 2px;
+}
+
+.dark :focus-visible {
+  outline-color: rgb(52 211 153);
+}
+
+/* Touch: 44px targets on coarse pointers at tablet/desktop width.
+   Phones keep the previous compact scale (38-40px targets) by design. */
+@media (pointer: coarse) and (min-width: 640px) {
+  button,
+  summary,
+  select,
+  [role="button"] {
+    min-height: 44px;
+  }
+
+  label:has(> input[type="checkbox"]),
+  label:has(> input[type="radio"]) {
+    min-height: 44px;
+  }
+}
+
+/* Horizontally scrolling tab strips fade at the right edge below
+   desktop width, so clipped tabs read as scrollable, not cut off. */
+@media (max-width: 1023px) {
+  .scroll-fade-x {
+    mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
   }
 }

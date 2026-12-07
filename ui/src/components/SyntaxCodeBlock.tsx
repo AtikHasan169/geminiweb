@@ -36,7 +36,7 @@ function highlightJsonLine(line: string): ReactNode[] {
       const restPart = token.slice(colonIdx);
       nodes.push(
         <Fragment key={`${match.index}-k`}>
-          <span className="text-sky-700 dark:text-sky-300">{keyPart}</span>
+          <span className="font-semibold text-slate-900 dark:text-slate-100">{keyPart}</span>
           <span className="text-slate-500 dark:text-slate-400">{restPart}</span>
         </Fragment>,
       );
@@ -45,9 +45,9 @@ function highlightJsonLine(line: string): ReactNode[] {
     } else if (token.startsWith('"')) {
       cls = 'text-emerald-700 dark:text-emerald-300';
     } else if (token === 'true' || token === 'false') {
-      cls = 'text-violet-700 dark:text-violet-300';
+      cls = 'font-semibold text-slate-800 dark:text-slate-200';
     } else if (token === 'null') {
-      cls = 'text-rose-700 dark:text-rose-300';
+      cls = 'text-slate-500 italic dark:text-slate-400';
     } else if (
       token === '{' ||
       token === '}' ||
@@ -56,9 +56,9 @@ function highlightJsonLine(line: string): ReactNode[] {
       token === ':' ||
       token === ','
     ) {
-      cls = 'text-slate-500 dark:text-slate-500';
+      cls = 'text-slate-500 dark:text-slate-400';
     } else {
-      cls = 'text-amber-700 dark:text-amber-300';
+      cls = 'text-emerald-800 dark:text-emerald-200';
     }
 
     nodes.push(
@@ -83,8 +83,8 @@ function highlightSseLine(line: string): ReactNode {
   if (eventMatch) {
     return (
       <>
-        <span className="font-semibold text-sky-700 dark:text-sky-400">{eventMatch[1]}</span>
-        <span className="text-amber-700 dark:text-amber-300">{eventMatch[2]}</span>
+        <span className="font-semibold text-slate-900 dark:text-slate-100">{eventMatch[1]}</span>
+        <span className="text-emerald-800 dark:text-emerald-200">{eventMatch[2]}</span>
       </>
     );
   }
@@ -97,7 +97,7 @@ function highlightSseLine(line: string): ReactNode {
       return (
         <>
           <span className="font-semibold text-emerald-700 dark:text-emerald-400">{prefix}</span>
-          <span className="font-semibold text-violet-700 dark:text-violet-300">{payload}</span>
+          <span className="font-semibold text-slate-800 dark:text-slate-200">{payload}</span>
         </>
       );
     }
@@ -114,7 +114,7 @@ function highlightSseLine(line: string): ReactNode {
     return (
       <>
         <span className="font-semibold text-slate-500 dark:text-slate-400">{metaMatch[1]}</span>
-        <span className="text-amber-700 dark:text-amber-300">{metaMatch[2]}</span>
+        <span className="text-emerald-800 dark:text-emerald-200">{metaMatch[2]}</span>
       </>
     );
   }
@@ -150,7 +150,7 @@ export function SyntaxCodeBlock({
             {showLineNumbers && (
               <span
                 aria-hidden="true"
-                className="w-9 shrink-0 select-none pr-3 text-right text-xs tabular-nums text-slate-400 dark:text-slate-600"
+                className="w-9 shrink-0 select-none pr-3 text-right text-xs tabular-nums text-slate-500 dark:text-slate-400"
               >
                 {index + 1}
               </span>

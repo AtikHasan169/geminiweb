@@ -1058,7 +1058,7 @@ for block in msg.content:
   const tpdRatio = tpdLimitInput > 0 ? Math.min(1, gTokDay / tpdLimitInput) : 0;
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-slate-100/70 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-slate-100 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
         activeView={activeView}
         onSelectView={selectView}
@@ -1084,18 +1084,18 @@ for block in msg.content:
         }
       />
 
-      <main className="mx-auto max-w-[1440px] space-y-5 px-3.5 py-5 pb-28 sm:px-5 md:space-y-7 md:px-6 md:py-8 lg:pb-10">
+      <main className="mx-auto max-w-[1440px] space-y-4 px-3.5 py-5 pb-28 sm:px-5 md:space-y-6 md:px-6 md:py-7 lg:pb-10">
         {/* Workspace Toolbar Header */}
         <div className="flex flex-wrap items-end justify-between gap-4 pb-1 md:gap-6">
           <div className="min-w-0">
-            <h1 className="text-2xl font-extrabold tracking-tight text-balance text-slate-950 sm:text-3xl dark:text-white">
+            <h1 className="text-2xl leading-tight font-bold tracking-[-0.025em] text-balance text-slate-950 sm:text-[32px] dark:text-white">
               {meta.title}
             </h1>
-            <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
+            <p className="mt-1.5 max-w-2xl text-sm leading-relaxed sm:text-[15px] text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <span className="max-w-full rounded-full border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs leading-relaxed break-words text-slate-600 shadow-sm dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300">
+            <span className="max-w-full inline-flex items-center rounded-full sm:min-h-[36px] border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs leading-relaxed break-words text-slate-600 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300">
               {statusLabel}
             </span>
 
@@ -1103,7 +1103,7 @@ for block in msg.content:
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:border-red-400 hover:text-red-600 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:border-red-400 sm:min-h-[44px] sm:px-3.5 sm:text-[13px] hover:text-red-600 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span>Sign Out</span>
@@ -1113,7 +1113,7 @@ for block in msg.content:
             <button
               type="button"
               onClick={() => setIsDark((d) => !d)}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none hover:bg-slate-100 sm:min-h-[44px] sm:px-3.5 sm:text-[13px] dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
@@ -1124,7 +1124,7 @@ for block in msg.content:
         {modelsFeedback && (
           <div
             role="status"
-            className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
+            className={`rounded-xl border px-4 py-2.5 text-xs leading-relaxed font-medium sm:text-[13px] ${
               modelsFeedback.type === 'ok'
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
                 : 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
@@ -1190,7 +1190,7 @@ for block in msg.content:
           ) : (
             <div className="mx-auto max-w-[1200px] space-y-4 sm:space-y-6">
               {authCheckError && (
-                <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs leading-relaxed sm:text-[13px] text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
                   <strong>Backend API connection error ({authCheckError}).</strong> Check that the
                   gateway service is running and <code className="font-mono">/api/health</code>{' '}
                   answers.
@@ -1198,7 +1198,7 @@ for block in msg.content:
               )}
 
               {authState.adminPasswordWarning && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-relaxed sm:text-[13px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
                   <strong>{authState.adminPasswordWarning}.</strong> The API key
                   (APP_PASSWORD) is shared with panel users — Admin needs its own
                   password.
@@ -1206,7 +1206,7 @@ for block in msg.content:
               )}
 
               {authLoaded && !authCheckError && !authState.authRequired && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-relaxed sm:text-[13px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
                   <strong>APP_PASSWORD is not set.</strong> Set{' '}
                   <code className="font-mono">APP_PASSWORD</code> in your host environment
                   variables to lock Cookie Admin and require API key authentication.
@@ -1309,20 +1309,20 @@ for block in msg.content:
                 </div>
 
                 {cookieStatus?.storedInMongo && cookieStatus?.decryptOk === false && (
-                  <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                  <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs leading-relaxed sm:text-[13px] text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
                     Cookie is stored in MongoDB but cannot be decrypted with the current
                     secret. {cookieStatus.mongoError}
                   </div>
                 )}
                 {cookieStatus?.lastSyncError && (
-                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-relaxed sm:text-[13px] text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
                     Last pool sync: {cookieStatus.lastSyncError}
                   </div>
                 )}
                 {cookieStatus?.mongoConfigured &&
                   !cookieStatus?.mongoConnected &&
                   cookieStatus?.mongoError && (
-                    <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                    <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs leading-relaxed sm:text-[13px] text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
                       <strong>MongoDB connection error:</strong>{' '}
                       <span className="font-mono">{cookieStatus.mongoError}</span>. Verify{' '}
                       <code className="font-mono">MONGODB_URI</code> and Atlas IP network access
@@ -1331,7 +1331,7 @@ for block in msg.content:
                   )}
 
                 {cookieStatus?.ephemeralStorage && (
-                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-relaxed sm:text-[13px] text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <strong>Ephemeral Storage Notice</strong>
                       <span className="font-mono text-[11px] font-semibold">
@@ -1348,7 +1348,7 @@ for block in msg.content:
                   </div>
                 )}
 
-                <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-300">
+                <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-300">
                   <strong>Prevent fast cookie expiration (Chrome / Edge DBSC):</strong> Cookies
                   copied from a regular Chrome or Edge profile expire rapidly because active
                   browsing rotates device-bound tokens. Open a fresh{' '}
@@ -1418,7 +1418,7 @@ for block in msg.content:
                     <button
                       type="submit"
                       disabled={!canSubmitCookies}
-                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:bg-emerald-700 dark:hover:bg-emerald-800"
                     >
                       {saving ? 'Validating & Encrypting...' : 'Save & Validate Cookies'}
                     </button>
@@ -1688,7 +1688,7 @@ for block in msg.content:
                               <td className="px-3 py-2.5 tabular-nums text-slate-700 dark:text-slate-300">
                                 <div>{tokDay.toLocaleString()} tok</div>
                                 {mMetrics?.reasoningTokensToday ? (
-                                  <div className="text-[10px] text-indigo-600 dark:text-indigo-400">
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                     ({mMetrics.reasoningTokensToday.toLocaleString()} thinking)
                                   </div>
                                 ) : null}
@@ -1749,7 +1749,7 @@ for block in msg.content:
                     <button
                       type="submit"
                       disabled={savingLimits}
-                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                      className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:opacity-50 sm:w-auto dark:bg-emerald-700 dark:hover:bg-emerald-800"
                     >
                       {savingLimits ? 'Saving Limits...' : 'Save Usage Limits'}
                     </button>

@@ -122,10 +122,10 @@ export function ModelsView({
     globalRpdLimit > 0 ? Math.min(1, globalReqToday / globalRpdLimit) : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 md:space-y-5">
       {/* KPI Overview Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 md:gap-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Real Gemini Web Models
           </div>
@@ -138,14 +138,14 @@ export function ModelsView({
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Gateway Daily Quota Usage</span>
             <span className="font-mono tabular-nums">
               {usageSnapshot?.config.enabled === false ? 'Monitoring Only' : '429 Enforced'}
             </span>
           </div>
-          <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+          <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 sm:text-2xl dark:text-white">
             {globalReqToday.toLocaleString()} /{' '}
             {globalRpdLimit > 0 ? globalRpdLimit.toLocaleString() : '∞'} req
           </div>
@@ -167,11 +167,11 @@ export function ModelsView({
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Thinking Modes &amp; Source
           </div>
-          <div className="mt-1 font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400">
+          <div className="mt-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
             off · auto · minimal · low · medium · high
           </div>
           <div className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
@@ -197,10 +197,11 @@ export function ModelsView({
               <button
                 key={key}
                 type="button"
+                aria-pressed={filter === key}
                 onClick={() => setFilter(key)}
-                className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-3 py-1 text-xs font-semibold transition-colors sm:min-h-0 sm:py-1 ${
+                className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-3 py-1 text-xs font-semibold transition-colors sm:min-h-[44px] sm:text-[13px] ${
                   filter === key
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                    ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-[#1E293B] dark:text-white dark:ring-slate-700'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
@@ -217,7 +218,7 @@ export function ModelsView({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter model ID or hex..."
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 sm:min-h-0 sm:w-52 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs sm:min-h-[44px] sm:py-2 sm:text-[13px] text-slate-900 outline-none focus:border-emerald-500 sm:w-56 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
               />
             </div>
 
@@ -225,7 +226,7 @@ export function ModelsView({
               type="button"
               onClick={onRefresh}
               disabled={loading}
-              className="inline-flex min-h-[40px] min-w-[92px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-wait sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[40px] min-w-[92px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs sm:min-h-[44px] sm:px-3.5 sm:text-[13px] font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-wait dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
@@ -240,8 +241,9 @@ export function ModelsView({
             <div className="h-9 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
           </div>
         ) : filteredModels.length === 0 ? (
-          <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-            No models matched your current filter. Try clearing the search box.
+          <div className="px-5 py-10 text-center sm:py-12">
+            <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">No models match this filter</p>
+            <p className="mt-1 text-xs text-slate-600 sm:text-[13px] dark:text-slate-400">Try clearing the search box or choosing another category.</p>
           </div>
         ) : (
           <>
@@ -448,7 +450,7 @@ export function ModelsView({
                             <button
                               type="button"
                               onClick={() => onTestModel('multipart', model.id)}
-                              className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[40px] items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               <Play className="h-3 w-3" />
                               <span>Multipart</span>
@@ -456,21 +458,21 @@ export function ModelsView({
                             <button
                               type="button"
                               onClick={() => onTestModel('openai', model.id)}
-                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[40px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               OpenAI
                             </button>
                             <button
                               type="button"
                               onClick={() => onTestModel('claude', model.id)}
-                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[40px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               Claude
                             </button>
                             <button
                               type="button"
                               onClick={() => onTestModel('gemini', model.id)}
-                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[40px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               Gemini
                             </button>
@@ -490,7 +492,7 @@ export function ModelsView({
       <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-[#111827]">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h2 className="text-sm font-semibold text-slate-900 sm:text-base dark:text-white">
               Endpoint Model List Schemas
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -512,7 +514,8 @@ export function ModelsView({
                   key={tabKey}
                   type="button"
                   onClick={() => setSchemaTab(tabKey)}
-                  className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-mono text-xs font-semibold transition-colors sm:min-h-0 ${
+                  aria-pressed={schemaTab === tabKey}
+                  className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-mono text-xs font-semibold transition-colors sm:min-h-[44px] sm:px-3 ${
                     schemaTab === tabKey
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'

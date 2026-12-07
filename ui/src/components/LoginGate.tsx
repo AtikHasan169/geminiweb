@@ -58,7 +58,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
           <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Cookie Admin Sign In
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-400">
             Enter ADMIN_PASSWORD to unlock admin settings
           </p>
         </div>
@@ -90,7 +90,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute top-1/2 right-1 flex min-h-[40px] min-w-[40px] -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              className="absolute top-1/2 right-0.5 flex min-h-[40px] min-w-[40px] -translate-y-1/2 sm:min-h-[44px] sm:min-w-[44px] items-center justify-center rounded-md text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
             >
               {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </button>
@@ -109,7 +109,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
         <button
           type="submit"
           disabled={submitting}
-          className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+          className="min-h-[44px] w-full rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-700 dark:hover:bg-emerald-800"
         >
           {submitting ? 'Signing In...' : 'Unlock Cookie Admin'}
         </button>

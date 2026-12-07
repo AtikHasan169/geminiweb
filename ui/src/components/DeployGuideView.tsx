@@ -44,7 +44,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
   const preClass =
     'overflow-x-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-200';
   const copyBtnClass =
-    'inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200';
+    'inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs sm:min-h-[44px] sm:px-3.5 sm:text-[13px] font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200';
 
   return (
     <div className="space-y-6">
@@ -58,7 +58,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
             Node Gateway + React Studio
           </span>
         </div>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        <p className="mt-1 text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-400">
           This repo deploys as one Railway service: the Dockerfile builds the React studio into{' '}
           <code className="font-mono">dist/</code>, then the Node gateway serves it alongside the
           API on the dynamic <code className="font-mono">$PORT</code>, with healthchecks at{' '}
@@ -72,12 +72,12 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
               </span>
               <Server className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
             </div>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-300">
               In Railway: <strong>New Project → Deploy from GitHub repo</strong> and pick this
               repository. Railway detects <code className="font-mono">railway.json</code> and
               builds the <code className="font-mono">Dockerfile</code> automatically.
             </p>
-            <ul className="mt-2.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+            <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-300">
               <li>&bull; <strong>UI build:</strong> Vite compiles the React studio at image build time.</li>
               <li>&bull; <strong>Backend:</strong> gemini-web2api-go binary downloaded + SHA-256 verified in the build.</li>
               <li>&bull; <strong>Healthcheck:</strong> <code className="font-mono">/api/health</code> stays up while the backend starts.</li>
@@ -90,7 +90,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
               </span>
               <Database className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
             </div>
-            <div className="space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <div className="space-y-2 text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-300">
               <p>
                 <span className="inline-flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
                   <HardDrive className="h-3 w-3 text-emerald-600" /> Volume:
@@ -114,7 +114,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
               </span>
               <Terminal className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
             </div>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="text-xs leading-relaxed sm:text-[13px] text-slate-600 dark:text-slate-300">
               Paste the variables below into the Railway Variables tab (Raw Editor), then deploy.
               After login, save the Google cookie and e-Passport config from Admin.
             </p>
@@ -124,7 +124,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
 
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Railway Variables</h3>
+          <h3 className="text-sm font-semibold sm:text-[15px] text-slate-900 dark:text-slate-100">Railway Variables</h3>
           <button type="button" onClick={() => void copyBlock('env', RAILWAY_ENV_TEMPLATE)} className={copyBtnClass}>
             {copied === 'env' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             <span>{copied === 'env' ? 'Copied!' : 'Copy'}</span>
@@ -135,7 +135,7 @@ export function DeployGuideView(_props: DeployGuideViewProps) {
 
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Railway CLI</h3>
+          <h3 className="text-sm font-semibold sm:text-[15px] text-slate-900 dark:text-slate-100">Railway CLI</h3>
           <button type="button" onClick={() => void copyBlock('cli', RAILWAY_CLI_COMMANDS)} className={copyBtnClass}>
             {copied === 'cli' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             <span>{copied === 'cli' ? 'Copied!' : 'Copy'}</span>
