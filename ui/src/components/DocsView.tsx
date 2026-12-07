@@ -288,7 +288,10 @@ for block in msg.content:
             <code className="font-mono">POST /api/brn/start|guess|validate</code>,{' '}
             <code className="font-mono">POST /api/nid/epassport</code> and the
             number-belongs-to check <code className="font-mono">POST /api/nid/mobile</code>{' '}
-            with <code className="font-mono">{'{"nid","dob","mobile"}'}</code>.
+            with <code className="font-mono">{'{"nid","dob","mobile"}'}</code>, and the
+            FC Bhata benefit check <code className="font-mono">POST /api/nid/benefit</code>{' '}
+            with <code className="font-mono">{'{"type":"nid|brn","id","dob"}'}</code>{' '}
+            (dob YYYY-MM-DD; returns benefit/programme/applied verdict).
           </p>
         </div>
       </section>

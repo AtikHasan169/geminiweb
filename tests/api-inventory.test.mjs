@@ -30,7 +30,7 @@ const KNOWN_PATHS = [
   '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
   '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
   '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
-  '/api/nid/mobile', '/api/device/activate', '/api/device/status',
+  '/api/nid/mobile', '/api/nid/benefit', '/api/device/activate', '/api/device/status',
   '/api/device/event', '/api/device/heartbeat', '/api/device/socket',
   '/api/ai/socket', '/api/admin/devices',
 ];
@@ -227,7 +227,7 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     // Identity routes (incl. number-belongs-to + e-Passport + BRN):
     // API key alone never counts; admin session or device token only.
     for (const pathname of [
-      '/api/nid/mobile', '/api/nid/epassport',
+      '/api/nid/mobile', '/api/nid/benefit', '/api/nid/epassport',
       '/api/nid/start', '/api/brn/start',
       '/api/nid/validate', '/api/brn/validate',
     ]) {
@@ -260,6 +260,8 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal((await call('GET', '/api/brn/health', { headers: adminHeaders })).status, 200);
     const mobile = await call('POST', '/api/nid/mobile', { headers: adminHeaders, body: {} });
     assert.equal(mobile.status, 400, 'number-belongs-to route exists past the guard');
+    const benefit = await call('POST', '/api/nid/benefit', { headers: adminHeaders, body: {} });
+    assert.equal(benefit.status, 400, 'benefit route exists past the guard');
 
     // Known paths with the wrong method are 405 (both sockets
     // included); unknown API paths stay 404.

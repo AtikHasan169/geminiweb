@@ -196,6 +196,10 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /NID \(e-Passport\)/);
   assert.match(card, /NID \(captcha\)/);
   assert.match(card, /BRN \(captcha\)/);
+  assert.match(card, /Number Belongs To/);
+  assert.match(card, /FC Bhata Benefit/);
+  assert.match(card, /\/api\/nid\/mobile/);
+  assert.match(card, /\/api\/nid\/benefit/);
   // e-Passport NID: no captcha, {nid, dob} to the epassport route.
   assert.match(card, /\/api\/nid\/epassport/);
   assert.match(card, /fatherFullName/);

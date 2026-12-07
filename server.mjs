@@ -58,7 +58,7 @@ import {
 import { estimateTokens, usage } from './src/usage.mjs';
 import { THINKING_MODES, buildPublicModels, normalizeThinkingMode, publicModel } from './src/models.mjs';
 import {
-  brnGuess, brnStart, brnValidate, identityConfigured, mobileNidCheck,
+  benefitCheck, brnGuess, brnStart, brnValidate, identityConfigured, mobileNidCheck,
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
 import {
@@ -397,6 +397,7 @@ const IDENTITY_LIMITS = {
   guess: createRateLimiter({ limit: 60, windowMs: 60_000 }),
   validate: createRateLimiter({ limit: 60, windowMs: 60_000 }),
   mobile: createRateLimiter({ limit: 30, windowMs: 60_000 }),
+  benefit: createRateLimiter({ limit: 30, windowMs: 60_000 }),
   epassport: createRateLimiter({ limit: 30, windowMs: 60_000 }),
 };
 
@@ -406,6 +407,7 @@ const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_0
 
 function identityLimitBucket(pathname) {
   if (pathname === '/api/nid/mobile') return 'mobile';
+  if (pathname === '/api/nid/benefit') return 'benefit';
   if (pathname === '/api/nid/epassport') return 'epassport';
   if (pathname.endsWith('/start')) return 'start';
   if (pathname.endsWith('/guess')) return 'guess';
@@ -1751,6 +1753,31 @@ async function route(req, res) {
     return;
   }
 
+  // FC Bhata benefit check: {type:'nid'|'brn', id, dob}. Same identity
+  // guard (Admin session or panel device token only, /api/nid/ path).
+  if (pathname === '/api/nid/benefit' && method === 'POST') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    if (!isPlainObject(body)) {
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+      return;
+    }
+    try {
+      const result = await benefitCheck(body);
+      sendJson(res, 200, { ok: true, ...result }, cors);
+    } catch (err) {
+      sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'upstream_error' }, cors);
+    }
+    return;
+  }
+
+
   // -- Fallback: API paths 404/405 like FastAPI, UI paths serve the SPA -----
   const apiPath = pathname.startsWith('/api/') || pathname.startsWith('/v1/') ||
     pathname.startsWith('/v1beta/') || pathname.startsWith('/claude/') ||
@@ -1769,7 +1796,7 @@ async function route(req, res) {
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
-      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile',
+      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile', '/api/nid/benefit',
       '/api/device/activate', '/api/device/status', '/api/device/event',
       '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
       '/api/admin/devices',

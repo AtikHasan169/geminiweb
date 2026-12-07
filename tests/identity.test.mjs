@@ -337,4 +337,40 @@ test('mobile NID check failure shape and validation', async () => {
   );
 });
 
+
+test('benefit check: beneficiary on 422 gender gate, application-only, none, unverifiable', async () => {
+  const seen = [];
+  const mk = (status, payload) => async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } });
+  };
+  const yes = await identity.benefitCheck(
+    { type: 'nid', id: '1234567890', dob: '1990-01-15' },
+    mk(422, { beneficiary_id: '999', can_offer_migrate: false,
+      current_program: { id: 3, name_bn: 'প্রতিবন্ধী ভাতা', name_en: 'Disability Allowance' },
+      errors: [{ code: 'gender_not_female' }] }));
+  assert.equal(yes.benefit, true); assert.equal(yes.verdict, 'benefit');
+  assert.equal(yes.program, 'প্রতিবন্ধী ভাতা');
+  assert.equal(seen[0].body.verification_type, 1); assert.equal(seen[0].body.preview, true);
+  assert.ok(!JSON.stringify(yes).includes('999'));
+  const app = await identity.benefitCheck(
+    { type: 'brn', id: '12345678901234567', dob: '1990-01-15' },
+    mk(200, { application_id: '9', beneficiary_id: null, migrate_source: 'application',
+      current_program: { name_bn: 'বয়স্ক ভাতা' }, can_offer_migrate: true }));
+  assert.equal(app.benefit, false); assert.equal(app.applied, true);
+  assert.equal(seen[1].body.verification_type, 2);
+  const none = await identity.benefitCheck(
+    { type: 'brn', id: '12345678901234567', dob: '1990-01-15' },
+    mk(422, { beneficiary_id: null, application_id: null, current_program: null,
+      errors: [{ code: 'application_missing' }] }));
+  assert.equal(none.verdict, 'none');
+  const down = await identity.benefitCheck(
+    { type: 'nid', id: '1234567890', dob: '1990-01-15' },
+    async () => { throw new Error('down'); });
+  assert.equal(down.verdict, 'unverifiable'); assert.equal(down.benefit, null);
+  await assert.rejects(
+    () => identity.benefitCheck({ type: 'brn', id: '123', dob: '1990-01-15' }, mk(200, {})),
+    (err) => err.code === 'bad_request');
+});
+
 after(() => { globalThis.fetch = realFetch; });

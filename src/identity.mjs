@@ -721,3 +721,92 @@ export async function mobileNidCheck(body, fetchImpl = fetch) {
   }
   throw Object.assign(new Error('Income Tax site returned an unexpected response.'), { status: 502, code: 'upstream_error' });
 }
+
+
+// ---------------------------------------------------------------------------
+// FC Bhata benefit check (halnagad eligibility preview, no token).
+// beneficiary_id = receiving even on HTTP 422 gender_not_female /
+// can_offer_migrate:false; application_id only = applied, not
+// receiving. Returns a clean verdict only — no raw upstream payload,
+// no beneficiary/application ids, nothing logged.
+// ---------------------------------------------------------------------------
+const BHATA_BENEFIT_URLS = [
+  'https://familycard-api.bhata.gov.bd/api/v1/global/online-application/family-card-halnagad/eligibility',
+  'https://fc.bhata.gov.bd/api/v1/global/online-application/family-card-halnagad/eligibility',
+];
+
+export function classifyBenefitPayload(status, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { benefit: null, verdict: 'unverifiable', program: '', program_en: '', applied: false };
+  }
+  const cp = payload.current_program;
+  const programBn = cp && typeof cp === 'object' ? String(cp.name_bn || '') : '';
+  const programEn = cp && typeof cp === 'object' ? String(cp.name_en || '')
+    : (typeof cp === 'string' ? cp : '');
+  const program = (programBn || programEn).trim().slice(0, 200);
+  const base = { program, program_en: programEn.trim().slice(0, 200) };
+  if (payload.beneficiary_id || payload.migrate_source === 'beneficiary') {
+    return { benefit: true, verdict: 'benefit', applied: false, ...base };
+  }
+  const codes = Array.isArray(payload.errors)
+    ? payload.errors.map((e) => e && e.code) : [];
+  if (codes.includes('application_missing')) {
+    return { benefit: false, verdict: 'none', applied: false, ...base };
+  }
+  if (payload.application_id || payload.migrate_source === 'application'
+      || payload.can_offer_migrate) {
+    return { benefit: false, verdict: 'application', applied: true, ...base };
+  }
+  if (status === 200 || status === 422) {
+    return { benefit: false, verdict: 'none', applied: false, ...base };
+  }
+  return { benefit: null, verdict: 'unverifiable', applied: false, ...base };
+}
+
+export async function benefitCheck(body, fetchImpl = fetch) {
+  const typeRaw = String((body && (body.type ?? body.verification_type)) ?? 'nid').toLowerCase();
+  const isBrn = typeRaw === 'brn' || typeRaw === '2';
+  const id = String((body && (body.id ?? body.nid ?? body.brn ?? body.verification_number)) || '')
+    .replace(/\D+/g, '');
+  const dob = String((body && body.dob) || '').trim();
+  const idOk = isBrn ? /^\d{17}$/.test(id) : /^(?:\d{10}|\d{13}|\d{17})$/.test(id);
+  if (!idOk || !/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
+    throw Object.assign(
+      new Error('id, type (nid/brn) and dob (YYYY-MM-DD) are required.'),
+      { status: 400, code: 'bad_request' },
+    );
+  }
+  const payloadBody = JSON.stringify({
+    verification_number: id,
+    verification_type: isBrn ? 2 : 1,
+    date_of_birth: dob,
+    preview: true,
+  });
+  for (const url of BHATA_BENEFIT_URLS) {
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Origin: 'https://fc.bhata.gov.bd',
+          Referer: 'https://fc.bhata.gov.bd/',
+          'Accept-Language': 'bn-BD,bn;q=0.9,en;q=0.8',
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+        },
+        body: payloadBody,
+        signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),
+      });
+    } catch { continue; }
+    let payload = null;
+    try { payload = JSON.parse(await res.text()); } catch { payload = null; }
+    if (payload && typeof payload === 'object') {
+      return { type: isBrn ? 'brn' : 'nid', ...classifyBenefitPayload(res.status, payload) };
+    }
+  }
+  return {
+    type: isBrn ? 'brn' : 'nid', benefit: null, verdict: 'unverifiable',
+    program: '', program_en: '', applied: false,
+  };
+}

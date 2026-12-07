@@ -1,7 +1,7 @@
 import { memo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, IdCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 
-type Method = 'nid-epassport' | 'nid-captcha' | 'brn';
+type Method = 'nid-epassport' | 'nid-captcha' | 'brn' | 'mobile' | 'benefit';
 
 interface ApiError {
   message: string;
@@ -56,6 +56,12 @@ function parseDob(dob: string): { day: number; month: number; year: number } | n
   const year = Number(m[3]);
   if (day < 1 || day > 31 || month < 1 || month > 12) return null;
   return { day, month, year };
+}
+
+function dobIso(dob: string): string {
+  const p = parseDob(dob);
+  if (!p) return '';
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
 }
 
 function ErrorBox({ error }: { error: ApiError }) {
@@ -432,10 +438,101 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
   );
 }
 
+
+function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
+  const [nid, setNid] = useState('');
+  const [dob, setDob] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<Record<string, unknown> | null>(null);
+  async function handleCheck() {
+    if (running) return;
+    setError(null); setData(null);
+    const cleanNid = nid.replace(/[\s-]/g, '');
+    if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) { setError({ message: 'NID number must be 10, 13 or 17 digits.' }); return; }
+    if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
+    if (!/^01[3-9]\d{8}$/.test(mobile.replace(/[\s-]/g, ''))) { setError({ message: 'Mobile number must be 11 digits starting 01.' }); return; }
+    setRunning(true);
+    try {
+      setData(await postJson('/api/nid/mobile', { nid: cleanNid, dob: dobIso(dob), mobile: mobile.replace(/[\s-]/g, '') }, adminToken));
+    } catch (err) { setError(err as ApiError); } finally { setRunning(false); }
+  }
+  const ok = data?.success === true;
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div><label htmlFor="identity-mobile-nid" className={labelClass}>NID number</label>
+          <input id="identity-mobile-nid" type="text" inputMode="numeric" autoComplete="off" value={nid} onChange={(e) => setNid(e.target.value)} placeholder="10, 13 or 17 digits" className={inputClass} /></div>
+        <div><label htmlFor="identity-mobile-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
+          <input id="identity-mobile-dob" type="text" inputMode="numeric" autoComplete="off" value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} /></div>
+        <div><label htmlFor="identity-mobile-number" className={labelClass}>Mobile number</label>
+          <input id="identity-mobile-number" type="text" inputMode="numeric" autoComplete="off" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="01XXXXXXXXX" className={inputClass} /></div>
+      </div>
+      <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
+        <ShieldCheck className="h-3.5 w-3.5" />{running ? 'Checking…' : 'Check Number Belongs To'}
+      </button>
+      {error && <ErrorBox error={error} />}
+      {data && <ResultPanel ok={ok} title={ok ? 'Number belongs to' : 'Not matched / could not verify'}
+        rows={[['Name', str(data.name)], ['Result', ok ? 'Belongs to this NID' : str(data.error)]]} raw={data} />}
+    </div>
+  );
+}
+
+function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
+  const [kind, setKind] = useState<'nid' | 'brn'>('nid');
+  const [id, setId] = useState('');
+  const [dob, setDob] = useState('');
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<Record<string, unknown> | null>(null);
+  async function handleCheck() {
+    if (running) return;
+    setError(null); setData(null);
+    const cleanId = id.replace(/[\s-]/g, '');
+    if (kind === 'brn' ? !/^\d{17}$/.test(cleanId) : !/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanId)) {
+      setError({ message: kind === 'brn' ? 'BRN number must be 17 digits.' : 'NID number must be 10, 13 or 17 digits.' }); return;
+    }
+    if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
+    setRunning(true);
+    try {
+      setData(await postJson('/api/nid/benefit', { type: kind, id: cleanId, dob: dobIso(dob) }, adminToken));
+    } catch (err) { setError(err as ApiError); } finally { setRunning(false); }
+  }
+  const verdict = str(data?.verdict);
+  const title = verdict === 'benefit' ? 'Benefit: YES' : verdict === 'application' ? 'Applied only — not receiving'
+    : verdict === 'none' ? 'Benefit: nai' : "Benefit: couldn't verify";
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-1 dark:border-slate-800 dark:bg-[#070B12] w-fit">
+        {(['nid', 'brn'] as const).map((k) => (
+          <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}
+            className={`min-h-[38px] rounded-md px-3 py-1.5 text-xs font-semibold uppercase ${kind === k ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-[#1A2334] dark:text-white dark:ring-slate-700' : 'text-slate-600 dark:text-slate-400'}`}>{k}</button>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div><label htmlFor="identity-benefit-id" className={labelClass}>{kind === 'brn' ? 'BRN number' : 'NID number'}</label>
+          <input id="identity-benefit-id" type="text" inputMode="numeric" autoComplete="off" value={id} onChange={(e) => setId(e.target.value)} placeholder={kind === 'brn' ? '17 digits' : '10, 13 or 17 digits'} className={inputClass} /></div>
+        <div><label htmlFor="identity-benefit-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
+          <input id="identity-benefit-dob" type="text" inputMode="numeric" autoComplete="off" value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} /></div>
+      </div>
+      <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
+        <ShieldCheck className="h-3.5 w-3.5" />{running ? 'Checking…' : 'Check FC Bhata Benefit'}
+      </button>
+      {error && <ErrorBox error={error} />}
+      {data && <ResultPanel ok={verdict === 'benefit'} title={title}
+        rows={[['Programme', str(data.program)], ['Programme (English)', str(data.program_en)],
+          ['Applied', data.applied === true ? 'Yes (application only)' : 'No']]} raw={data} />}
+    </div>
+  );
+}
+
 const METHODS: Array<{ id: Method; label: string }> = [
   { id: 'nid-epassport', label: 'NID (e-Passport)' },
   { id: 'nid-captcha', label: 'NID (captcha)' },
   { id: 'brn', label: 'BRN (captcha)' },
+  { id: 'mobile', label: 'Number Belongs To' },
+  { id: 'benefit', label: 'FC Bhata Benefit' },
 ];
 
 // Memoized on lock/token props, so playground stream updates must not
@@ -459,7 +556,7 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Identity Check</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              NID via e-Passport (no captcha), NID via captcha, or BRN via captcha.
+              NID, BRN, number belongs-to, or FC Bhata benefit.
             </p>
           </div>
         </div>
@@ -497,6 +594,8 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
           {method === 'nid-epassport' && <EpassportNidCheck adminToken={adminToken} />}
           {method === 'nid-captcha' && <CaptchaCheck kind="nid" adminToken={adminToken} />}
           {method === 'brn' && <CaptchaCheck kind="brn" adminToken={adminToken} />}
+          {method === 'mobile' && <MobileBelongsCheck adminToken={adminToken} />}
+          {method === 'benefit' && <BenefitCheck adminToken={adminToken} />}
         </>
       )}
     </section>

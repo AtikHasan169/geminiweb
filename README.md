@@ -29,6 +29,7 @@ whole point — the Python reimplementation's image path hangs.
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 | `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
+| `POST /api/nid/benefit` | FC Bhata benefit check (`{type:"nid\|brn", id, dob}` dob YYYY-MM-DD; Admin session or valid panel `x-device-token` only; returns benefit/programme/applied verdict) |
 | `WS /api/ai/socket` | AI generation socket (first-message auth: API key / admin session, plus active device token from panel origins; HTTP generate remains the fallback) |
 | `WS /api/device/socket` | Live Admin Devices presence/control socket (first-message auth) |
 | `POST /api/device/status` | Device status with bhata identity + sidebar counts in the JSON body (PII out of the URL; legacy GET query form kept as compat fallback) |
