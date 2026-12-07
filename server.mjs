@@ -87,6 +87,7 @@ import {
   setDeviceLiveHooks,
 } from './src/devices.mjs';
 import { createDeviceSocketHub } from './src/device-socket.mjs';
+import { createAiSocketHub } from './src/ai-socket.mjs';
 
 // Live Admin Devices socket: panel presence + instant control, with
 // the 60 s HTTP heartbeat as fallback. Auth is the first socket
@@ -102,6 +103,16 @@ const deviceSocketHub = createDeviceSocketHub({
 setDeviceLiveHooks({
   onChange: (evt) => deviceSocketHub.handleDeviceChange(evt),
   isOnline: (id, lastSeenAt) => deviceSocketHub.isOnline(id, lastSeenAt),
+});
+
+// AI generation socket: an addition beside HTTP generate/protocol
+// APIs (all unchanged). Auth is the first socket message (API key /
+// admin password / admin session, plus an active device token when
+// the panel sends one), never the URL.
+const aiSocketHub = createAiSocketHub({
+  validateDeviceToken: (token) => deviceValidateToken(token),
+  requireBackend: () => requireBackend(),
+  getLiveModels: () => liveModelIds(),
 });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1259,7 +1270,7 @@ async function route(req, res) {
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
       '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile',
       '/api/device/activate', '/api/device/status', '/api/device/event',
-      '/api/device/heartbeat', '/api/device/socket',
+      '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
       '/api/admin/devices',
     ]);
     if (knownPaths.has(pathname)
@@ -1302,6 +1313,8 @@ server.on('upgrade', (req, socket, head) => {
   try { pathname = new URL(req.url, 'http://localhost').pathname; } catch { /* ignore */ }
   if (pathname === '/api/device/socket') {
     deviceSocketHub.handleUpgrade(req, socket, head);
+  } else if (pathname === '/api/ai/socket') {
+    aiSocketHub.handleUpgrade(req, socket, head);
   } else {
     try { socket.destroy(); } catch { /* ignore */ }
   }
@@ -1323,6 +1336,7 @@ server.listen(PORT, () => {
 function shutdown(signal) {
   console.log(`[geminiweb] ${signal} — shutting down`);
   deviceSocketHub.closeAll();
+  aiSocketHub.closeAll();
   stopEpassportTokenWorker();
   stopBackendStateWorker();
   // Best-effort final snapshot while the backend (pool check + WAL) is

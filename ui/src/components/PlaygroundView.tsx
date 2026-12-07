@@ -660,6 +660,185 @@ function extractThoughtsFromJsonObject(parsed: Record<string, unknown>): {
   return { thoughtsText, resolvedThinkingMode };
 }
 
+
+// AI socket (/api/ai/socket) generate for the gateway presets. Auth
+// is the first message; the generate is sent only after auth_ok.
+// fallbackEligible is set ONLY for connect/auth/protocol failures
+// before 'accepted' (progress/chunk also count as accepted: the
+// generation has started, so an HTTP retry could double-generate).
+// A server error terminal is never fallback-eligible. No automatic
+// timeout: Stop (the abort signal) sends cancel and closes.
+interface AiSocketDone {
+  text: string;
+  thoughts: string;
+  model: string;
+  thinking_mode: string;
+  thinking_enabled: boolean;
+  temporary: boolean;
+  images_processed: number;
+  duration_ms: number;
+}
+
+interface AiSocketFailure extends Error {
+  fallbackEligible?: boolean;
+  status?: number;
+  code?: string;
+}
+
+function aiSocketFailure(
+  message: string,
+  opts: { fallbackEligible: boolean; status?: number; code?: string },
+): AiSocketFailure {
+  const err = new Error(message) as AiSocketFailure;
+  err.fallbackEligible = opts.fallbackEligible;
+  err.status = opts.status;
+  err.code = opts.code;
+  return err;
+}
+
+async function runAiSocketGenerate(args: {
+  token: string;
+  payload: Record<string, unknown> & { id: string; stream: boolean };
+  signal: AbortSignal;
+  onChunk: (text: string, thoughts: string) => void;
+}): Promise<AiSocketDone> {
+  const { token, payload, signal, onChunk } = args;
+  if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+  return new Promise<AiSocketDone>((resolve, reject) => {
+    let settled = false;
+    let accepted = false;
+    let generateSent = false;
+    let ws: WebSocket;
+    const closeSocket = () => {
+      try { ws.close(); } catch { /* already closed */ }
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      closeSocket();
+      reject(err);
+    };
+    const succeed = (done: AiSocketDone) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      closeSocket();
+      resolve(done);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (generateSent && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'cancel', id: payload.id }));
+        }
+      } catch { /* socket already gone */ }
+      closeSocket();
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/api/ai/socket`);
+    } catch {
+      fail(aiSocketFailure('Could not open the AI socket.', { fallbackEligible: true }));
+      return;
+    }
+    ws.onopen = () => {
+      try {
+        ws.send(JSON.stringify({ type: 'auth', token, deviceToken: '' }));
+      } catch {
+        fail(aiSocketFailure('Could not send socket auth.', { fallbackEligible: !accepted }));
+      }
+    };
+    ws.onmessage = (event) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        fail(aiSocketFailure('Socket sent an invalid message.', { fallbackEligible: !accepted }));
+        return;
+      }
+      const type = String(msg.type || '');
+      if (type === 'auth_ok') {
+        if (generateSent) return;
+        try {
+          ws.send(JSON.stringify(payload));
+          generateSent = true;
+        } catch {
+          fail(aiSocketFailure('Could not send socket generate.', { fallbackEligible: !accepted }));
+        }
+        return;
+      }
+      if (type === 'auth_error') {
+        fail(aiSocketFailure(`Socket auth failed (${String(msg.code || 'unauthorized')}).`, {
+          fallbackEligible: !accepted,
+          status: 401,
+          code: String(msg.code || 'unauthorized'),
+        }));
+        return;
+      }
+      if (type === 'pong') return;
+      const generationStarted = ['accepted', 'progress', 'chunk', 'done'].includes(type);
+      if (generationStarted) accepted = true;
+      if (['accepted', 'progress', 'chunk', 'done', 'error'].includes(type)
+        && msg.id !== payload.id) {
+        fail(aiSocketFailure('Socket sent a message for another request.', {
+          fallbackEligible: !accepted,
+        }));
+        return;
+      }
+      if (type === 'accepted' || type === 'progress') return;
+      if (type === 'chunk') {
+        onChunk(
+          typeof msg.text === 'string' ? msg.text : '',
+          typeof msg.thoughts === 'string' ? msg.thoughts : '',
+        );
+        return;
+      }
+      if (type === 'done') {
+        succeed({
+          text: typeof msg.text === 'string' ? msg.text : '',
+          thoughts: typeof msg.thoughts === 'string' ? msg.thoughts : '',
+          model: typeof msg.model === 'string' ? msg.model : '',
+          thinking_mode: typeof msg.thinking_mode === 'string' ? msg.thinking_mode : '',
+          thinking_enabled: Boolean(msg.thinking_enabled),
+          temporary: Boolean(msg.temporary),
+          images_processed: typeof msg.images_processed === 'number' ? msg.images_processed : 0,
+          duration_ms: typeof msg.duration_ms === 'number' ? msg.duration_ms : 0,
+        });
+        return;
+      }
+      if (type === 'error') {
+        const upstream = (msg.error || {}) as Record<string, unknown>;
+        fail(aiSocketFailure(
+          typeof upstream.message === 'string' && upstream.message
+            ? upstream.message : 'Generation failed.',
+          {
+            fallbackEligible: false,
+            status: typeof upstream.status === 'number' ? upstream.status : 500,
+            code: typeof upstream.code === 'string' ? upstream.code : undefined,
+          },
+        ));
+        return;
+      }
+      fail(aiSocketFailure('Socket sent an unknown message.', { fallbackEligible: !accepted }));
+    };
+    ws.onerror = () => {
+      fail(aiSocketFailure('Socket connection failed.', { fallbackEligible: !accepted }));
+    };
+    ws.onclose = () => {
+      fail(aiSocketFailure(
+        accepted
+          ? 'Socket closed before generation finished.'
+          : 'Socket closed before generation was accepted.',
+        { fallbackEligible: !accepted },
+      ));
+    };
+  });
+}
+
 const PRESET_LABELS: Array<{ id: PresetKey; label: string }> = [
   { id: 'fast-binary', label: 'Fast Binary (/api/generate/fast)' },
   { id: 'multipart', label: 'Gateway (/api/generate)' },
@@ -1234,6 +1413,153 @@ export function PlaygroundView({
 
     try {
       const targetPath = path.startsWith('/') ? path : `/${path}`;
+      // Gateway generate presets go over the AI socket first;
+      // protocol presets (and a hand-edited path) stay on HTTP.
+      // HTTP fallback happens ONLY when the socket fails to
+      // connect/authenticate or breaks protocol before 'accepted'.
+      const socketEligible = method === 'POST' && bodyMode === 'multipart'
+        && (preset === 'fast-binary' || preset === 'multipart')
+        && (targetPath === '/api/generate' || targetPath === '/api/generate/fast');
+      if (socketEligible) {
+        const acc = { combinedText: '', thoughtsText: '' };
+        let lastPublishAt = 0;
+        let publishTimer: ReturnType<typeof setTimeout> | null = null;
+        const publishLive = (force = false) => {
+          const now = performance.now();
+          if (!force && now - lastPublishAt < 50) {
+            if (!publishTimer) {
+              publishTimer = setTimeout(() => { publishTimer = null; publishLive(true); }, 50);
+            }
+            return;
+          }
+          if (publishTimer) { clearTimeout(publishTimer); publishTimer = null; }
+          lastPublishAt = now;
+          setResponse({
+            status: 200,
+            statusText: 'Streaming',
+            durationMs: Math.max(1, Math.round(now - startedAt)),
+            sizeBytes: acc.combinedText.length + acc.thoughtsText.length,
+            headers: [['x-transport', 'websocket']],
+            rawText: '',
+            prettyText: '',
+            isJson: false,
+            isSse: false,
+            sseCombinedText: acc.combinedText || undefined,
+            answerText: acc.combinedText || undefined,
+            thoughtsText: acc.thoughtsText || undefined,
+          });
+        };
+        let socketDone: AiSocketDone | null = null;
+        let socketError: AiSocketFailure | null = null;
+        let socketFallback = false;
+        try {
+          if (streamSse) publishLive(true);
+          const readyImages = await ensureBase64ForImages(images);
+          socketDone = await runAiSocketGenerate({
+            token: adminToken || apiKeyInput.trim(),
+            payload: {
+              type: 'generate',
+              id: crypto.randomUUID(),
+              fast: targetPath.endsWith('/fast'),
+              model: selectedModel,
+              prompt: prompt.trim(),
+              thinking_mode: thinkingMode,
+              thinking: thinkingMode !== 'off' && thinkingMode !== 'auto',
+              json_mode: jsonMode,
+              temporary: temporaryChat,
+              stream: streamSse,
+              images: readyImages.map(
+                (img) => `data:${img.mimeType};base64,${img.base64 || ''}`,
+              ),
+            },
+            signal: requestAbort.signal,
+            onChunk: (text, thoughts) => {
+              acc.combinedText += text;
+              acc.thoughtsText += thoughts;
+              if (streamSse) publishLive();
+            },
+          });
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') throw err;
+          const failure = err as AiSocketFailure;
+          if (failure.fallbackEligible) socketFallback = true;
+          else socketError = failure;
+        } finally {
+          if (publishTimer) { clearTimeout(publishTimer); publishTimer = null; }
+        }
+        if (!socketFallback) {
+          const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
+          let status = 200;
+          if (socketDone) {
+            const payload = {
+              success: true,
+              mode: targetPath.endsWith('/fast') ? 'fast_binary' : 'standard',
+              model: socketDone.model,
+              thinking_mode: socketDone.thinking_mode,
+              thinking_enabled: socketDone.thinking_enabled,
+              temporary: socketDone.temporary,
+              thoughts: socketDone.thoughts,
+              images_processed: socketDone.images_processed,
+              duration_ms: socketDone.duration_ms || durationMs,
+              text: socketDone.text,
+            };
+            const rawText = JSON.stringify(payload, null, 2);
+            setResponse({
+              status,
+              statusText: 'OK',
+              durationMs,
+              sizeBytes: new Blob([rawText]).size,
+              headers: [['x-transport', 'websocket']],
+              rawText,
+              prettyText: rawText,
+              isJson: true,
+              isSse: false,
+              answerText: socketDone.text || acc.combinedText || undefined,
+              thoughtsText: socketDone.thoughts || acc.thoughtsText || undefined,
+              resolvedThinkingMode: socketDone.thinking_mode || undefined,
+            });
+          } else {
+            status = socketError?.status || 500;
+            const message = socketError?.message || 'Generation failed.';
+            const rawText = JSON.stringify(
+              { error: { message, code: socketError?.code || 'generation_error' } },
+              null,
+              2,
+            );
+            setResponse({
+              status,
+              statusText: 'Error',
+              durationMs,
+              sizeBytes: new Blob([rawText]).size,
+              headers: [['x-transport', 'websocket']],
+              rawText,
+              prettyText: rawText,
+              isJson: true,
+              isSse: false,
+              answerText: acc.combinedText || undefined,
+              errorText: message,
+              thoughtsText: acc.thoughtsText || undefined,
+            });
+          }
+          onUsageUpdated?.();
+          setHistory((prev) => [
+            {
+              id: crypto.randomUUID(),
+              method,
+              path: targetPath,
+              preset,
+              status,
+              durationMs,
+              timestamp: new Date().toLocaleTimeString(),
+              headers: headers.map((h) => ({ ...h })),
+              rawBody,
+            },
+            ...prev.slice(0, 14),
+          ]);
+          return;
+        }
+        setResponse(null);
+      }
       const res = await fetch(targetPath, {
         method,
         headers: requestHeaders,

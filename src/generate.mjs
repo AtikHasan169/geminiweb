@@ -66,6 +66,14 @@ function checkReserveOrThrow(modelId, promptTokens) {
   if (limited) throw rateLimitError(limited);
 }
 
+// Optional progress hooks for the AI socket (accepted after reserve,
+// generating once a backend queue slot is held). HTTP callers pass
+// neither; a throwing hook must never fail a generation.
+function notifyHook(fn, arg) {
+  if (typeof fn !== 'function') return;
+  try { fn(arg); } catch { /* ignore */ }
+}
+
 // ---------------------------------------------------------------------------
 // Gateway generate input parsing (geminiwebapi _handle_generate_request).
 // `meta` carries query params + headers for the raw/form fallbacks.
@@ -401,7 +409,7 @@ function wrapStreamResponse(res, release) {
   });
 }
 
-async function binaryRequest(body, { stream = false, timeoutMs, deadlineAt, signal = null } = {}) {
+async function binaryRequest(body, { stream = false, timeoutMs, deadlineAt, signal = null, onStage = null } = {}) {
   const startedAt = Date.now();
   const deadline = deadlineAt || startedAt + (timeoutMs || generateDeadlineMs());
   // Callers with a short budget (identity OCR: 20 s) must not queue past
@@ -412,6 +420,7 @@ async function binaryRequest(body, { stream = false, timeoutMs, deadlineAt, sign
   if (remainingAtStart <= 0) throw generationTimeoutError();
   const waitMs = Math.min(SLOT_QUEUE_WAIT_MS, Math.floor(remainingAtStart / 2));
   const release = await acquireBackendSlot(waitMs, signal);
+  notifyHook(onStage, 'generating');
   let transferred = false;
   try {
     const retryDeadline = Math.min(deadline - 1000, startedAt + SLOT_RETRY_BUDGET_MS);
@@ -510,7 +519,7 @@ export async function withUpstreamRetry(fn, fallbackFn = null) {
   }
 }
 
-export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs, deadlineMs, deadlineAt, signal = null }) {
+export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, timeoutMs, deadlineMs, deadlineAt, signal = null, onStage = null }) {
   // One deadline shared by the first attempt, inner[31] retry and the
   // fallback model — retries must not each get a fresh 570 s.
   const deadline = deadlineAt || Date.now() + (timeoutMs || deadlineMs || generateDeadlineMs());
@@ -522,7 +531,7 @@ export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode,
         ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
         : { type: 'json_object' };
     }
-    const res = await binaryRequest(body, { deadlineAt: deadline, signal });
+    const res = await binaryRequest(body, { deadlineAt: deadline, signal, onStage });
     try {
       return await res.json();
     } catch (err) {
@@ -540,7 +549,7 @@ export async function binaryChat({ modelId, reasoningEffort, messages, jsonMode,
   return withUpstreamRetry(() => attempt(modelId, reasoningEffort), fallbackFn);
 }
 
-export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, signal = null }) {
+export async function binaryChatStream({ modelId, reasoningEffort, messages, jsonMode, jsonSchema, signal = null, onStage = null }) {
   const body = { model: modelId, messages, stream: true };
   if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
   if (jsonMode) {
@@ -548,7 +557,7 @@ export async function binaryChatStream({ modelId, reasoningEffort, messages, jso
       ? { type: 'json_schema', json_schema: { schema: jsonSchema } }
       : { type: 'json_object' };
   }
-  return binaryRequest(body, { stream: true, signal });
+  return binaryRequest(body, { stream: true, signal, onStage });
 }
 
 export function messageTextAndThoughts(openAiResponse) {
@@ -575,6 +584,7 @@ export async function runStatelessGenerate({
   liveModels = [],
   timeoutMs,
   signal = null,
+  onStage = null,
 }) {
   let effectivePrompt = prompt;
   if (jsonMode) {
@@ -603,6 +613,7 @@ export async function runStatelessGenerate({
       jsonSchema,
       deadlineAt,
       signal,
+      onStage,
     });
     if (openAi?.__fallbackModel) fallbackModel = openAi.__fallbackModel;
     return messageTextAndThoughts(openAi);
@@ -644,12 +655,13 @@ export async function runStatelessGenerate({
 // ---------------------------------------------------------------------------
 // Gateway /api/generate and /api/generate/fast
 // ---------------------------------------------------------------------------
-export async function handleGenerate(parsed, { fast = false, liveModels = [], signal = null } = {}) {
+export async function handleGenerate(parsed, { fast = false, liveModels = [], signal = null, onReserved = null, onStage = null } = {}) {
   const startedAt = Date.now();
   const promptTokens = estimateTokens(parsed.prompt);
   const reserveTarget = selectTargetModel(
     parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
   checkReserveOrThrow(reserveTarget.activeModel, promptTokens);
+  notifyHook(onReserved);
   const gen = await runStatelessGenerate({
     prompt: parsed.prompt,
     images: parsed.images,
@@ -661,6 +673,7 @@ export async function handleGenerate(parsed, { fast = false, liveModels = [], si
     temporary: parsed.temporary,
     liveModels,
     signal,
+    onStage,
   });
   const headers = usage.recordCompleted(
     gen.model,
@@ -688,10 +701,11 @@ export async function handleGenerate(parsed, { fast = false, liveModels = [], si
 
 // Streaming superset: relays the binary's OpenAI SSE chunks. Usage is
 // counted from the relayed text by the caller via recordStreamUsage.
-export async function handleGenerateStream(parsed, { fast = false, liveModels = [], signal = null } = {}) {
+export async function handleGenerateStream(parsed, { fast = false, liveModels = [], signal = null, onReserved = null, onStage = null } = {}) {
   const promptTokens = estimateTokens(parsed.prompt);
   const target = selectTargetModel(parsed.model, parsed.thinkingMode, parsed.useThinking, liveModels);
   checkReserveOrThrow(target.activeModel, promptTokens);
+  notifyHook(onReserved);
   const { id: binaryModelId, reasoningEffort } = binaryModelFor(
     target.model, target.mode, null, target.thinkingEnabled,
   );
@@ -711,12 +725,17 @@ export async function handleGenerateStream(parsed, { fast = false, liveModels = 
     jsonMode: parsed.jsonMode,
     jsonSchema: parsed.jsonSchema,
     signal,
+    onStage,
   });
   return {
     response,
     headers: usage.buildRateLimitHeaders(target.activeModel),
     activeModel: target.activeModel,
     promptTokens,
+    thinking_mode: target.mode,
+    thinking_enabled: target.thinkingEnabled,
+    temporary: parsed.temporary !== null && parsed.temporary !== undefined
+      ? Boolean(parsed.temporary) : DEFAULT_TEMPORARY,
   };
 }
 
