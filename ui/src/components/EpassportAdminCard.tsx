@@ -70,6 +70,14 @@ interface EpassportStatus {
   error?: string | null;
   login_ok?: boolean;
   seed_clear_failed?: boolean;
+  has_saved_login?: boolean;
+  saved_login_username?: string;
+  saved_login_updated_at?: string | number | null;
+  saved_login_encryption_available?: boolean;
+  saved_login_error?: string | null;
+  credentials_saved?: boolean;
+  credentials_removed?: boolean;
+  credentials_save_failed?: boolean;
   verification_required?: boolean;
 }
 
@@ -86,8 +94,9 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  // Portal login: username/password live in component state only, the
-  // password is cleared after every attempt and never stored anywhere.
+  // Portal login: password lives in component state only and is cleared
+  // after every attempt; it is stored (encrypted, server-side) only
+  // when the admin explicitly saves it. It is never sent back here.
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [verificationCode, setVerificationCode] = useState('');
@@ -95,6 +104,9 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaError, setCaptchaError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [saveCredentials, setSaveCredentials] = useState(true);
+  const [savingCredentials, setSavingCredentials] = useState(false);
+  const [removingCredentials, setRemovingCredentials] = useState(false);
   const [loginFeedback, setLoginFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const captchaContainerRef = useRef<HTMLDivElement | null>(null);
   const captchaWidgetRef = useRef<string | null>(null);
@@ -156,6 +168,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
   const applyStatus = useCallback((data: EpassportStatus) => {
     setStatus(data);
     setPhone(data.phone || '');
+    if (data.saved_login_username) setLoginUsername(data.saved_login_username);
   }, []);
 
   const loadStatus = useCallback(async () => {
@@ -177,13 +190,16 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
-    if (loggingIn || !loginUsername.trim() || !loginPassword || !captchaToken) return;
+    if (loggingIn || !captchaToken) return;
+    if ((!loginUsername.trim() && !status?.has_saved_login)
+      || (!loginPassword && !status?.has_saved_login)) return;
     setLoggingIn(true);
     setLoginFeedback(null);
-    const payload: Record<string, string> = {
+    const payload: Record<string, string | boolean> = {
       username: loginUsername.trim(),
       password: loginPassword,
       captcha_token: captchaToken,
+      save_credentials: saveCredentials,
     };
     if (showVerification && verificationCode.trim()) {
       payload.verification_code = verificationCode.trim();
@@ -213,8 +229,10 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
       applyStatus(body);
       setLoginFeedback({
         type: 'ok',
-        text: body.seed_clear_failed
-          ? 'Logged in and saved the fresh tokens, but the old saved refresh-token seed could not be cleared. Reset and save the phone again if checks misbehave.'
+        text: body.credentials_save_failed
+          ? 'Logged in and saved the fresh tokens, but the encrypted saved login could not be stored (check the encryption secret).'
+          : body.seed_clear_failed
+            ? 'Logged in and saved the fresh tokens, but the old saved refresh-token seed could not be cleared. Reset and save the phone again if checks misbehave.'
           : body.configured
             ? 'Logged in to e-Passport. Fresh tokens saved; the server now owns rotation.'
             : 'Logged in and saved the fresh tokens. Save the phone below to finish configuration.',
@@ -228,6 +246,79 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
       setVerificationCode('');
       resetCaptcha();
       setLoggingIn(false);
+    }
+  }
+
+  async function handleSaveCredentials() {
+    if (savingCredentials || !loginUsername.trim() || !loginPassword) return;
+    setSavingCredentials(true);
+    setLoginFeedback(null);
+    try {
+      const res = await fetch('/api/admin/epassport/credentials', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ username: loginUsername.trim(), password: loginPassword }),
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const body = (await res.json().catch(() => ({}))) as EpassportStatus & {
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok) {
+        setLoginFeedback({
+          type: 'err',
+          text: body.error || body.detail || 'Failed to save the e-Passport login.',
+        });
+        return;
+      }
+      applyStatus(body);
+      setLoginFeedback({
+        type: 'ok',
+        text: 'Saved login encrypted in MongoDB. Next time, leave the password blank and just solve hCaptcha.',
+      });
+    } catch {
+      setLoginFeedback({ type: 'err', text: 'Network error while saving the e-Passport login.' });
+    } finally {
+      setLoginPassword('');
+      setSavingCredentials(false);
+    }
+  }
+
+  async function handleRemoveCredentials() {
+    if (removingCredentials) return;
+    if (!window.confirm('Remove the saved e-Passport login from MongoDB?')) return;
+    setRemovingCredentials(true);
+    setLoginFeedback(null);
+    try {
+      const res = await fetch('/api/admin/epassport/credentials/remove', {
+        method: 'POST',
+        headers: headers(),
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const body = (await res.json().catch(() => ({}))) as EpassportStatus & {
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok) {
+        setLoginFeedback({
+          type: 'err',
+          text: body.error || body.detail || 'Failed to remove the saved e-Passport login.',
+        });
+        return;
+      }
+      applyStatus(body);
+      setLoginFeedback({ type: 'ok', text: 'Removed the saved e-Passport login.' });
+    } catch {
+      setLoginFeedback({ type: 'err', text: 'Network error while removing the saved e-Passport login.' });
+    } finally {
+      setLoginPassword('');
+      setRemovingCredentials(false);
     }
   }
 
@@ -270,7 +361,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
 
   async function handleReset() {
     if (resetting) return;
-    if (!window.confirm('Reset e-Passport config and token state? The refresh token, phone and check key saved in the panel will be cleared.')) return;
+    if (!window.confirm('Reset e-Passport config and token state? The refresh token, phone, check key and saved login in the panel will be cleared.')) return;
     setResetting(true);
     setFeedback(null);
     try {
@@ -328,7 +419,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
       ? 'MongoDB is not set. Set MONGODB_URI in Railway (Railway MongoDB MONGO_URL also works), then save the e-Passport config here.'
       : status.mongo_reachable === false
         ? 'MongoDB is unreachable, so e-Passport config cannot be loaded or saved right now.'
-        : status.error || status.last_token_refresh_error || '';
+        : status.saved_login_error || status.error || status.last_token_refresh_error || '';
 
   const inputClass =
     'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
@@ -385,8 +476,10 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
             Portal Login
           </h3>
           <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-            Username + password + hCaptcha. The password is used once to log in and is never
-            stored; the fresh refresh token is saved in MongoDB and the server owns rotation.
+            Username + password + hCaptcha. The fresh refresh token is saved in MongoDB and
+            the server owns rotation. The password is stored only if you save it below —
+            always encrypted in MongoDB, never shown again; after that, leave it blank and
+            just solve hCaptcha.
           </p>
         </div>
         <div>
@@ -421,7 +514,11 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
             value={loginPassword}
             onChange={(e) => setLoginPassword(e.target.value)}
             disabled={loggingIn}
-            placeholder="e-Passport password (never stored)"
+            placeholder={
+              status?.has_saved_login
+                ? 'Saved (encrypted) — leave blank to use it'
+                : 'e-Passport password'
+            }
             className={inputClass}
           />
         </div>
@@ -459,12 +556,49 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
           )}
         </div>
 
+        <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={saveCredentials}
+            onChange={(e) => setSaveCredentials(e.target.checked)}
+            disabled={loggingIn}
+            className="h-4 w-4 shrink-0 accent-emerald-700"
+          />
+          <span>
+            Save username + password encrypted in MongoDB after a successful login
+            {status?.has_saved_login ? ' (updates the saved login)' : ''}
+          </span>
+        </label>
+
         {renderFeedback(loginFeedback)}
 
         <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+          {status?.has_saved_login && (
+            <button
+              type="button"
+              onClick={() => void handleRemoveCredentials()}
+              disabled={removingCredentials || loggingIn}
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold whitespace-nowrap text-slate-700 shadow-sm transition-colors hover:border-red-400 hover:text-red-600 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:opacity-50 sm:flex-none dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-red-400 dark:hover:text-red-400"
+            >
+              <span>{removingCredentials ? 'Removing…' : 'Remove Saved Login'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleSaveCredentials()}
+            disabled={savingCredentials || loggingIn || !loginUsername.trim() || !loginPassword}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold whitespace-nowrap text-slate-700 shadow-sm transition-colors hover:border-emerald-500 hover:text-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+          >
+            <span>{savingCredentials ? 'Saving…' : 'Save Credentials'}</span>
+          </button>
           <button
             type="submit"
-            disabled={loggingIn || !loginUsername.trim() || !loginPassword || !captchaToken}
+            disabled={
+              loggingIn
+              || !captchaToken
+              || (!loginUsername.trim() && !status?.has_saved_login)
+              || (!loginPassword && !status?.has_saved_login)
+            }
             className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold whitespace-nowrap text-white shadow-sm transition-colors hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none dark:bg-emerald-700 dark:hover:bg-emerald-800"
           >
             <LogIn className="h-3.5 w-3.5" />
@@ -546,7 +680,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
             ? 'Encryption on (EPASSPORT_STATE_SECRET): stored config and token state are encrypted at rest. '
             : 'Encryption off: without EPASSPORT_STATE_SECRET stored config and token state are plain in your MongoDB. '}
           Leave the refresh token or check key blank to keep the saved value; Reset clears all
-          e-Passport config and token state.
+          e-Passport config, token state and saved login.
         </p>
 
         {renderFeedback(feedback)}

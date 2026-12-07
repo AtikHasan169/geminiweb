@@ -43,8 +43,13 @@
 // a check into a double rotation. Admin can also log in to the portal
 // with username + password + an hCaptcha token solved in the Admin card
 // (password grant on the same token endpoint, optional verificationCode
-// on the same request as in the portal bundle); the password is used for
-// that one request only and never stored or logged, the returned
+// on the same request as in the portal bundle); the password is never
+// logged or returned, and is stored only when the admin explicitly
+// saves it — always AES-256-GCM encrypted in MongoDB (separate
+// "login_credentials" document, EPASSPORT_STATE_SECRET or the existing
+// storage-secret fallback chain; never plain). A blank password on a
+// later login uses the saved one only with a fresh hCaptcha token.
+// The returned
 // access + refresh tokens replace the stored session (check draft id
 // preserved, panel refresh-token seed cleared), and the worker owns
 // rotation from there.
@@ -56,6 +61,7 @@ import {
   getDocStore,
   mongoUriFromEnv as sharedMongoUriFromEnv,
   resolveMongoDbName as sharedResolveMongoDbName,
+  storageSecretsFromEnv,
   trimmedEnv,
 } from './mongo.mjs';
 
@@ -81,6 +87,7 @@ const UPSTREAM_TIMEOUT_MS = 30_000;
 const STATE_COLLECTION = 'epassport_session';
 const STATE_ID = 'active_session';
 const CONFIG_ID = 'config';
+const CREDENTIALS_ID = 'login_credentials';
 // How long the panel config may be served from memory before the next
 // check reloads it from MongoDB once.
 const CONFIG_CACHE_TTL_MS = 60_000;
@@ -277,6 +284,55 @@ export function decodeConfigDoc(doc, secret) {
     return normalizeConfig(doc);
   }
   return normalizeConfig(null);
+}
+
+// Saved portal login credentials: ALWAYS encrypted (never the plain
+// shape config/state allow), keyed by EPASSPORT_STATE_SECRET when set,
+// else the existing storage-secret fallback chain. Decryption tries
+// every secret in the chain so adding a new env secret later does not
+// orphan a saved login.
+function credentialSecrets(env) {
+  const secrets = [];
+  const preferred = envString(env, 'EPASSPORT_STATE_SECRET');
+  if (preferred) secrets.push(preferred);
+  for (const secret of storageSecretsFromEnv(env || {})) {
+    if (!secrets.includes(secret)) secrets.push(secret);
+  }
+  return secrets;
+}
+
+function normalizeCredentials(credentials) {
+  const source = credentials && typeof credentials === 'object' ? credentials : {};
+  return {
+    username: typeof source.username === 'string' ? source.username.trim() : '',
+    password: typeof source.password === 'string' ? source.password : '',
+  };
+}
+
+function encodeCredentialsDoc(credentials, env) {
+  const secrets = credentialSecrets(env);
+  if (!secrets.length) {
+    throw codedError(500, 'not_configured',
+      'Saved e-Passport login needs an encryption secret (set EPASSPORT_STATE_SECRET, or SESSION_SECRET / APP_PASSWORD).');
+  }
+  return {
+    _id: CREDENTIALS_ID,
+    blob: encryptJsonBlob(normalizeCredentials(credentials), secrets[0]),
+    updated_at: Date.now() / 1000,
+  };
+}
+
+function decodeCredentialsDoc(doc, env) {
+  if (!doc || typeof doc !== 'object' || typeof doc.blob !== 'string' || !doc.blob) {
+    return normalizeCredentials(null);
+  }
+  for (const secret of credentialSecrets(env)) {
+    try {
+      return normalizeCredentials(decryptJsonBlob(doc.blob, secret));
+    } catch { /* try the next secret in the chain */ }
+  }
+  throw codedError(500, 'not_configured',
+    'Saved e-Passport login cannot be decrypted (check EPASSPORT_STATE_SECRET / storage secret, or remove the saved login and save it again).');
 }
 
 function docUpdatedAt(doc) {
@@ -1011,6 +1067,7 @@ function cacheIdentity(env, options) {
     uri,
     dbName: resolveMongoDbName(env, uri),
     secret: envString(env, 'EPASSPORT_STATE_SECRET'),
+    credentialSecrets: credentialSecrets(env).join('\n'),
     injected: options.store || options.collection || null,
     fns: [
       options.loadConfig, options.saveConfig,
@@ -1025,6 +1082,7 @@ function sameCacheIdentity(a, b) {
   return a.uri === b.uri
     && a.dbName === b.dbName
     && a.secret === b.secret
+    && a.credentialSecrets === b.credentialSecrets
     && a.injected === b.injected
     && a.fns.every((fn, index) => fn === b.fns[index]);
 }
@@ -1036,6 +1094,7 @@ function getEpassportCache(env, options) {
       identity,
       config: null,
       state: null,
+      credentials: null,
       // Background-worker bookkeeping for Admin status; reset whenever
       // the cache identity changes (process restart / different store).
       tokenWorker: {
@@ -1056,6 +1115,14 @@ function stateEntry(value, present, updatedAt, error = null) {
 
 function emptyConfigEntry() {
   return configEntry(normalizeConfig(null), null);
+}
+
+function credentialsEntry(value, present, updatedAt, error = null) {
+  return { value, present, updatedAt, error, loadedAtMs: Date.now() };
+}
+
+function emptyCredentialsEntry() {
+  return credentialsEntry(normalizeCredentials(null), false, null);
 }
 
 function emptyStateEntry() {
@@ -1081,6 +1148,15 @@ async function fetchStateEntry(store, stateSecret) {
     return stateEntry(decodeStateDoc(doc, stateSecret), Boolean(doc), docUpdatedAt(doc));
   } catch (err) {
     return stateEntry(normalizeState(null), Boolean(doc), docUpdatedAt(doc), err);
+  }
+}
+
+async function fetchCredentialsEntry(store, env) {
+  const doc = await loadDocOr502(store, CREDENTIALS_ID);
+  try {
+    return credentialsEntry(decodeCredentialsDoc(doc, env), Boolean(doc), docUpdatedAt(doc));
+  } catch (err) {
+    return credentialsEntry(normalizeCredentials(null), Boolean(doc), docUpdatedAt(doc), err);
   }
 }
 
@@ -1493,6 +1569,10 @@ async function buildAdminStatus(env, options) {
   let configUpdatedAt = null;
   let statePresent = false;
   let stateUpdatedAt = null;
+  let savedLogin = normalizeCredentials(null);
+  let savedLoginPresent = false;
+  let savedLoginUpdatedAt = null;
+  let savedLoginError = null;
   let mongoReachable = null;
   let error = null;
   let tokenWorker = null;
@@ -1513,6 +1593,7 @@ async function buildAdminStatus(env, options) {
       const hadCache = Boolean(cache.config || cache.state);
       let freshConfig = null;
       let freshState = null;
+      let freshCredentials = null;
       if (configStale) {
         try {
           freshConfig = await fetchConfigEntry(store, stateSecret);
@@ -1527,9 +1608,17 @@ async function buildAdminStatus(env, options) {
           transportFailed = true;
         }
       }
+      if (configStale || !cache.credentials) {
+        try {
+          freshCredentials = await fetchCredentialsEntry(store, env);
+        } catch {
+          transportFailed = true;
+        }
+      }
       if (!transportFailed || hadCache) {
         if (freshConfig) cache.config = freshConfig;
         if (freshState) cache.state = freshState;
+        if (freshCredentials) cache.credentials = freshCredentials;
       }
     }
     mongoReachable = !transportFailed;
@@ -1546,6 +1635,12 @@ async function buildAdminStatus(env, options) {
       statePresent = cache.state.present;
       stateUpdatedAt = cache.state.updatedAt;
       if (!error && cache.state.error) error = cache.state.error.message;
+    }
+    if (cache.credentials) {
+      savedLogin = cache.credentials.value;
+      savedLoginPresent = cache.credentials.present;
+      savedLoginUpdatedAt = cache.credentials.updatedAt;
+      if (cache.credentials.error) savedLoginError = cache.credentials.error.message;
     }
     if (transportFailed && !cache.config && !cache.state) {
       panelConfig = normalizeConfig(null);
@@ -1606,7 +1701,14 @@ async function buildAdminStatus(env, options) {
     last_token_refresh_error: tokenWorker ? tokenWorker.lastError : null,
     next_token_refresh_at: nextTokenRefreshAt,
     config_updated_at: configUpdatedAt,
+    // Saved portal login: presence + username for prefill only; the
+    // password is never returned to the browser.
+    has_saved_login: Boolean(savedLoginPresent && savedLogin.username && savedLogin.password),
+    saved_login_username: savedLogin.username || '',
+    saved_login_updated_at: savedLoginUpdatedAt,
+    saved_login_encryption_available: credentialSecrets(env).length > 0,
   };
+  if (savedLoginError) payload.saved_login_error = savedLoginError;
   if (error) payload.error = error;
   return { status: 200, payload };
 }
@@ -1736,10 +1838,12 @@ export async function epassportAdminReset(options = {}) {
     try {
       await storeWriteOr502(() => store.deleteDoc(CONFIG_ID));
       await storeWriteOr502(() => store.deleteDoc(STATE_ID));
+      await storeWriteOr502(() => store.deleteDoc(CREDENTIALS_ID));
       // Both documents are gone; the cache now holds the empty values,
       // so the next check/status needs no MongoDB read to learn that.
       cache.config = emptyConfigEntry();
       cache.state = emptyStateEntry();
+      cache.credentials = emptyCredentialsEntry();
       if (cache.tokenWorker) {
         cache.tokenWorker.lastOkAt = null;
         cache.tokenWorker.lastErrorAt = null;
@@ -1752,10 +1856,84 @@ export async function epassportAdminReset(options = {}) {
       // cache so the next use cold-loads whatever actually remains.
       cache.config = null;
       cache.state = null;
+      cache.credentials = null;
       if (err && Number.isInteger(err.status) && err.code) {
         return errorPayload(err.status, err.code, err.message);
       }
       return errorPayload(502, 'upstream_error', 'e-Passport admin reset failed.');
+    }
+  });
+}
+
+// Explicit saved-login controls. Saving requires an encryption secret
+// (the password is never written plain); removing deletes the document.
+// Neither response ever contains the password.
+function parseCredentialsBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: badAdminRequest('Request body must be a JSON object.') };
+  }
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  if (!username || username.length > 200) {
+    return { error: badAdminRequest('username is required (at most 200 characters).') };
+  }
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!password || password.length > 512) {
+    return { error: badAdminRequest('password is required (at most 512 characters).') };
+  }
+  return { values: { username, password } };
+}
+
+export async function epassportAdminSaveCredentials(body, options = {}) {
+  const env = options.env || process.env;
+  const { values, error } = parseCredentialsBody(body);
+  if (error) return error;
+  if (!mongoUriFromEnv(env)) {
+    values.password = '';
+    return errorPayload(500, 'not_configured', MONGO_NOT_CONFIGURED_MESSAGE);
+  }
+  const store = resolveDocStore(env, options);
+  return enqueueCheck(async () => {
+    const cache = getEpassportCache(env, options);
+    try {
+      const doc = encodeCredentialsDoc(values, env);
+      await storeWriteOr502(() => store.saveDoc(CREDENTIALS_ID, doc));
+      cache.credentials = credentialsEntry(
+        normalizeCredentials(values), true, docUpdatedAt(doc),
+      );
+      const result = await buildAdminStatus(env, options);
+      result.payload.credentials_saved = true;
+      return result;
+    } catch (err) {
+      if (err && Number.isInteger(err.status) && err.code) {
+        return errorPayload(err.status, err.code, err.message);
+      }
+      return errorPayload(502, 'upstream_error', 'Saved e-Passport login could not be stored.');
+    } finally {
+      values.password = '';
+    }
+  });
+}
+
+export async function epassportAdminRemoveCredentials(options = {}) {
+  const env = options.env || process.env;
+  if (!mongoUriFromEnv(env)) {
+    return errorPayload(500, 'not_configured', MONGO_NOT_CONFIGURED_MESSAGE);
+  }
+  const store = resolveDocStore(env, options);
+  return enqueueCheck(async () => {
+    const cache = getEpassportCache(env, options);
+    try {
+      await storeWriteOr502(() => store.deleteDoc(CREDENTIALS_ID));
+      cache.credentials = emptyCredentialsEntry();
+      const result = await buildAdminStatus(env, options);
+      result.payload.credentials_removed = true;
+      return result;
+    } catch (err) {
+      cache.credentials = null;
+      if (err && Number.isInteger(err.status) && err.code) {
+        return errorPayload(err.status, err.code, err.message);
+      }
+      return errorPayload(502, 'upstream_error', 'Saved e-Passport login could not be removed.');
     }
   });
 }
@@ -1776,15 +1954,19 @@ function parseAdminLoginBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: badAdminRequest('Request body must be a JSON object.') };
   }
+  // Username/password may be blank when a saved login exists (resolved
+  // server-side inside the queue, before any upstream call).
   const username = typeof body.username === 'string' ? body.username.trim() : '';
-  if (!username || username.length > 200) {
-    return { error: badAdminRequest('username is required (at most 200 characters).') };
+  if (username.length > 200) {
+    return { error: badAdminRequest('username must be at most 200 characters.') };
   }
   // Password is never trimmed: leading/trailing spaces may be real.
   const password = typeof body.password === 'string' ? body.password : '';
-  if (!password || password.length > 512) {
-    return { error: badAdminRequest('password is required (at most 512 characters).') };
+  if (password.length > 512) {
+    return { error: badAdminRequest('password must be at most 512 characters.') };
   }
+  const saveCredentials = body.save_credentials === true
+    || body.saveCredentials === true;
   const captchaRaw = body.captcha_token ?? body.recaptcha ?? body.hcaptcha_token;
   const captchaToken = typeof captchaRaw === 'string' ? captchaRaw.trim() : '';
   if (!captchaToken || captchaToken.length < 10 || captchaToken.length > 8192) {
@@ -1796,7 +1978,7 @@ function parseAdminLoginBody(body) {
     && ![6, 8].includes(verificationCode.length)) {
     return { error: badAdminRequest('verification_code must be 6 or 8 characters.') };
   }
-  return { values: { username, password, captchaToken, verificationCode } };
+  return { values: { username, password, captchaToken, verificationCode, saveCredentials } };
 }
 
 function loginFailure(status, code, message, extra = {}) {
@@ -1923,6 +2105,22 @@ export async function epassportAdminLogin(body, options = {}) {
       if (configEntryFresh.error) throw configEntryFresh.error;
       const stateEntryFresh = await fetchStateEntry(store, stateSecret);
       cache.state = stateEntryFresh;
+      const credentialsFresh = await fetchCredentialsEntry(store, env);
+      cache.credentials = credentialsFresh;
+      const saved = credentialsFresh.value;
+      const hasSaved = Boolean(credentialsFresh.present && saved.username && saved.password);
+      if (!values.username && hasSaved) values.username = saved.username;
+      if (!values.password && hasSaved && values.username === saved.username) {
+        // Blank password + fresh hCaptcha + admin session (route gate):
+        // the saved password is used server-side only.
+        values.password = saved.password;
+        values.usedSavedPassword = true;
+      }
+      if (!values.username || !values.password) {
+        if (credentialsFresh.error && !values.password) throw credentialsFresh.error;
+        throw loginFailure(400, 'bad_request',
+          'username and password are required (or save the login first, then leave the password blank).');
+      }
 
       const exchanged = await loginWithPassword(fetchImpl, values);
 
@@ -1968,9 +2166,29 @@ export async function epassportAdminLogin(body, options = {}) {
           cache.config = null;
         }
       }
+      // Optional encrypted save, only on successful login and only
+      // when the admin chose it (checkbox). Failure flags the response;
+      // the login itself already succeeded.
+      let credentialsSaveFailed = false;
+      if (values.saveCredentials && !values.usedSavedPassword) {
+        try {
+          const doc = encodeCredentialsDoc(
+            { username: values.username, password: values.password }, env,
+          );
+          await storeWriteOr502(() => store.saveDoc(CREDENTIALS_ID, doc));
+          cache.credentials = credentialsEntry(
+            { username: values.username, password: values.password },
+            true, docUpdatedAt(doc),
+          );
+        } catch {
+          credentialsSaveFailed = true;
+          cache.credentials = null;
+        }
+      }
       const result = await buildAdminStatus(env, options);
       result.payload.login_ok = true;
       if (seedClearFailed) result.payload.seed_clear_failed = true;
+      if (credentialsSaveFailed) result.payload.credentials_save_failed = true;
       return result;
     } catch (err) {
       if (err && Number.isInteger(err.status) && err.code) {

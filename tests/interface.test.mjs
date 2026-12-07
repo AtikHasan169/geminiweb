@@ -43,7 +43,11 @@ test('admin keeps cookie admin and e-Passport NID card', () => {
   assert.match(card, /12baaa15-55cb-409a-bbbe-900132d52afa/);
   assert.match(card, /verification_required/);
   assert.match(card, /Manual Refresh Token/);
-  assert.match(card, /never\s+stored/);
+  assert.match(card, /Save Credentials/);
+  assert.match(card, /Remove Saved Login/);
+  assert.match(card, /save_credentials/);
+  assert.match(card, /encrypted in MongoDB/);
+  assert.match(card, /\/api\/admin\/epassport\/credentials/);
 });
 
 test('auth uses geminiweb Bearer session token, not X-Admin-Token', () => {

@@ -8,7 +8,9 @@ import {
   encodeConfigDoc,
   encodeStateDoc,
   epassportAdminLogin,
+  epassportAdminRemoveCredentials,
   epassportAdminReset,
+  epassportAdminSaveCredentials,
   epassportAdminSave,
   epassportAdminStatus,
   EPASSPORT_HCAPTCHA_SITEKEY,
@@ -1993,4 +1995,91 @@ test('admin login: seed-clear failure still succeeds with stored session', async
   assert.equal(result.payload.login_ok, true);
   assert.equal(result.payload.seed_clear_failed, true);
   assert.equal(store.docs.get('active_session').state.refresh_token, 'login-refresh-marker');
+});
+
+test('saved login: encrypted save, status username only, blank-password login, remove', async () => {
+  const store = makeStore({
+    config: encodeConfigDoc({ refresh_token: '', phone: '8801711111111', check_key: '' }, ''),
+  });
+  const env = { ...MONGO_ENV, EPASSPORT_STATE_SECRET: 'fake-state-secret' };
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const options = { fetchImpl, env, store };
+
+  const saved = await epassportAdminSaveCredentials(
+    { username: LOGIN_BODY.username, password: LOGIN_BODY.password }, options,
+  );
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.credentials_saved, true);
+  assert.equal(saved.payload.has_saved_login, true);
+  assert.equal(saved.payload.saved_login_username, LOGIN_BODY.username);
+  assert.ok(!JSON.stringify(saved.payload).includes(LOGIN_BODY.password));
+  const doc = store.docs.get('login_credentials');
+  assert.ok(doc && typeof doc.blob === 'string' && doc.blob.length > 20);
+  assert.ok(!JSON.stringify(doc).includes(LOGIN_BODY.password));
+  assert.ok(!JSON.stringify(doc).includes(LOGIN_BODY.username));
+
+  // Blank username + blank password + fresh captcha uses the saved login.
+  const login = await epassportAdminLogin(
+    { username: '', password: '', captcha_token: LOGIN_BODY.captcha_token }, options,
+  );
+  assert.equal(login.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].form.get('username'), LOGIN_BODY.username);
+  assert.equal(calls[0].form.get('password'), LOGIN_BODY.password);
+  assert.ok(!JSON.stringify(login.payload).includes(LOGIN_BODY.password));
+
+  // Blank password is never used for a different username.
+  const wrong = await epassportAdminLogin(
+    { username: 'other@example.com', password: '', captcha_token: LOGIN_BODY.captcha_token },
+    options,
+  );
+  assert.equal(wrong.status, 400);
+  assert.equal(calls.length, 1);
+
+  const removed = await epassportAdminRemoveCredentials(options);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.payload.has_saved_login, false);
+  assert.ok(!store.docs.has('login_credentials'));
+});
+
+test('saved login: no encryption secret refuses to store plain', async () => {
+  const store = makeStore();
+  const result = await epassportAdminSaveCredentials(
+    { username: LOGIN_BODY.username, password: LOGIN_BODY.password },
+    { env: { ...MONGO_ENV }, store },
+  );
+  assert.equal(result.status, 500);
+  assert.equal(result.payload.code, 'not_configured');
+  assert.equal(store.docs.size, 0);
+});
+
+test('saved login: checkbox saves only after successful login', async () => {
+  const env = { ...MONGO_ENV, APP_PASSWORD: 'fake-app-secret' };
+  const failStore = makeStore();
+  const fail = makeLoginFetch(() => jsonResponse(401, { error_description: 'Bad credentials' }));
+  const failed = await epassportAdminLogin(
+    { ...LOGIN_BODY, save_credentials: true },
+    { fetchImpl: fail.fetchImpl, env, store: failStore },
+  );
+  assert.equal(failed.status, 422);
+  assert.ok(!failStore.docs.has('login_credentials'));
+
+  const store = makeStore();
+  const okFetch = makeLoginFetch(() => loginSuccessResponse());
+  const ok = await epassportAdminLogin(
+    { ...LOGIN_BODY, save_credentials: true },
+    { fetchImpl: okFetch.fetchImpl, env, store },
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(ok.payload.has_saved_login, true);
+  assert.ok(store.docs.get('login_credentials').blob);
+
+  const noSaveStore = makeStore();
+  const noSaveFetch = makeLoginFetch(() => loginSuccessResponse());
+  const noSave = await epassportAdminLogin(
+    { ...LOGIN_BODY, save_credentials: false },
+    { fetchImpl: noSaveFetch.fetchImpl, env, store: noSaveStore },
+  );
+  assert.equal(noSave.status, 200);
+  assert.ok(!noSaveStore.docs.has('login_credentials'));
 });

@@ -142,6 +142,17 @@ test('separate: e-Passport login needs admin session only, rate limited', async 
   assert.equal((await call({ 'x-api-key': API_KEY })).status, 401, 'x-api-key');
   assert.equal((await call(bearer(ADMIN_PASS))).status, 401,
     'admin password without session');
+  for (const path of ['/api/admin/epassport/credentials', '/api/admin/epassport/credentials/remove']) {
+    const credCall = (headers = {}) => fetch(`${separate.base}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: '{}',
+    });
+    assert.equal((await credCall()).status, 401, `unauth ${path}`);
+    assert.equal((await credCall(bearer(API_KEY))).status, 401, `API key ${path}`);
+    assert.equal((await credCall(bearer(ADMIN_PASS))).status, 401,
+      `admin password without session ${path}`);
+  }
 
   const res = await login(separate.base, ADMIN_PASS);
   assert.equal(res.status, 200);
