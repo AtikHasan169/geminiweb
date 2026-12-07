@@ -25,6 +25,8 @@ import {
   clearSessionCookieHeader,
   hasAdminSession,
   issueSessionToken,
+  loginThrottle,
+  revokeSessionTokensFromRequest,
   sessionCookieHeader,
   verifyAdminSessionToken,
 } from './src/auth.mjs';
@@ -50,6 +52,7 @@ import {
   resolveClaudeThinkingMode,
   resolveGeminiThinkingMode,
   runStatelessGenerate,
+  runStatelessGenerateStream,
   totalImageBytes,
 } from './src/generate.mjs';
 import { estimateTokens, usage } from './src/usage.mjs';
@@ -59,9 +62,10 @@ import {
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
 import {
-  corsHeaders, errorDetail, errorStatus, parseJsonBody, readBody,
-  relaySse, sendError, sendJson, sseHeaders, startSse,
+  corsHeaders, errorDetail, errorStatus, isPanelOrigin, parseJsonBody, readBody,
+  relaySse, sendError, sendJson, startSse,
 } from './src/http.mjs';
+import { clientIp, createRateLimiter } from './src/rate-limit.mjs';
 import {
   epassportAdminReset,
   epassportAdminSave,
@@ -233,6 +237,71 @@ function apiUnauthorized(res, cors) {
   sendJson(res, 401, { detail: UNAUTHORIZED_401 }, cors);
 }
 
+// Protocol-native error shapes: OpenAI {error:{message,type,param,
+// code}}, Claude {type:'error',error:{type,message}}, Gemini
+// {error:{code,message,status}}. Gateway routes keep {detail}.
+function openAiErrorType(status) {
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status >= 500) return 'server_error';
+  return 'invalid_request_error';
+}
+
+function openAiError(res, cors, status, message, code = null, headers = {}) {
+  sendJson(res, status, {
+    error: { message, type: openAiErrorType(status), param: null, code },
+  }, { ...cors, ...headers });
+}
+
+function claudeErrorType(status) {
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 413) return 'request_too_large';
+  if (status === 429) return 'rate_limit_error';
+  if (status === 529) return 'overloaded_error';
+  if (status >= 500) return 'api_error';
+  return 'invalid_request_error';
+}
+
+function claudeError(res, cors, status, message, headers = {}) {
+  sendJson(res, status, {
+    type: 'error',
+    error: { type: claudeErrorType(status), message },
+  }, { ...cors, ...headers });
+}
+
+function geminiErrorStatus(status) {
+  if (status === 400 || status === 413) return 'INVALID_ARGUMENT';
+  if (status === 401) return 'UNAUTHENTICATED';
+  if (status === 403) return 'PERMISSION_DENIED';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 429) return 'RESOURCE_EXHAUSTED';
+  if (status === 503) return 'UNAVAILABLE';
+  if (status === 504) return 'DEADLINE_EXCEEDED';
+  return 'INTERNAL';
+}
+
+function geminiError(res, cors, status, message, headers = {}) {
+  sendJson(res, status, {
+    error: { code: status, message, status: geminiErrorStatus(status) },
+  }, { ...cors, ...headers });
+}
+
+// Client disconnect cancels backend generation on protocol routes
+// too (gateway generate already did): no orphan holding a slot.
+function clientAbortController(res) {
+  const ctrl = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) ctrl.abort(); });
+  return ctrl;
+}
+
+function isAbortError(err) {
+  return err?.name === 'AbortError';
+}
+
 function validationError(res, cors, loc, msg) {
   const field = loc[loc.length - 1];
   sendJson(res, 400, {
@@ -246,21 +315,27 @@ function isPlainObject(v) {
 
 // /api/models payload (geminiwebapi list_api_models), shared by the
 // OpenAI / Claude / Gemini model lists.
-async function apiModelsPayload(forceRefresh = false) {
+// Detailed usage + account slot are authenticated-only: the public
+// model list carries neither. Authenticated callers (Playground
+// login / API key) get the full payload as before.
+async function apiModelsPayload(forceRefresh = false, { includeUsage = true } = {}) {
   const live = await liveModelIds(forceRefresh);
   const models = buildPublicModels(live.ids);
   const modelIds = models.map((m) => m.id).filter(Boolean);
-  const snap = usage.snapshot(modelIds);
-  const enriched = models.map((m) => publicModel(m, snap.models[m.id] || undefined));
+  const snap = includeUsage ? usage.snapshot(modelIds) : null;
+  const enriched = models.map((m) => publicModel(
+    m, snap ? (snap.models[m.id] || undefined) : undefined,
+  ));
   const status = cookieStatus();
-  return {
+  const payload = {
     models: enriched,
     liveDiscovered: live.ids.length > 0,
-    accountSlot: String(status.authUser || ''),
+    accountSlot: includeUsage ? String(status.authUser || '') : '',
     defaultModel: enriched[0]?.id || 'gemini-2.5-flash',
     thinkingModes: THINKING_MODES,
-    usage: snap,
   };
+  if (snap) payload.usage = snap;
+  return payload;
 }
 
 function geminiModelObject(model) {
@@ -310,6 +385,27 @@ function serveStatic(req, res, cors, pathname) {
   });
 }
 
+// Identity/mobile/e-Passport rate limits, per actor (device id, or
+// admin+IP). Generous enough for a full-family panel batch (each
+// member is start+guess+validate), tight enough to stop abuse
+// loops burning upstream/OCR/portal quota. Health probes exempt.
+const IDENTITY_LIMITS = {
+  start: createRateLimiter({ limit: 60, windowMs: 60_000 }),
+  guess: createRateLimiter({ limit: 60, windowMs: 60_000 }),
+  validate: createRateLimiter({ limit: 60, windowMs: 60_000 }),
+  mobile: createRateLimiter({ limit: 30, windowMs: 60_000 }),
+  epassport: createRateLimiter({ limit: 30, windowMs: 60_000 }),
+};
+
+function identityLimitBucket(pathname) {
+  if (pathname === '/api/nid/mobile') return 'mobile';
+  if (pathname === '/api/nid/epassport') return 'epassport';
+  if (pathname.endsWith('/start')) return 'start';
+  if (pathname.endsWith('/guess')) return 'guess';
+  if (pathname.endsWith('/validate')) return 'validate';
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -330,7 +426,14 @@ async function route(req, res) {
 
   // Device-token guard: when the bookmarklet panel sends x-device-token
   // on a generate route it must be a currently valid device token
-  // (invalid/off/expired/replaced -> 403).
+  // (invalid/off/expired/replaced -> 403). Panel-origin generate
+  // requests (github.io / *.bhata.gov.bd) must send one at all —
+  // omitting it there was the device-off bypass. Same-origin
+  // Playground, localhost dummy, and non-browser API-key clients
+  // (no/panel-foreign Origin) are deliberately not device-gated, so
+  // Playground/API-key generation keeps working; an Admin session
+  // is also exempt. Origin is browser-set, so this controls honest
+  // panel browsers, not API-key holders outside the panel.
   //
   // Identity routes are stricter: only an Admin login session (website)
   // or a valid active panel device token may use them. The API key,
@@ -344,7 +447,10 @@ async function route(req, res) {
     || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
   );
   if (identityPath) {
-    if (!hasAdminSession(req)) {
+    let identityActor = null;
+    if (hasAdminSession(req)) {
+      identityActor = `admin:${clientIp(req)}`;
+    } else {
       if (!deviceToken) {
         sendJson(res, 401, {
           ok: false,
@@ -360,13 +466,39 @@ async function route(req, res) {
         sendJson(res, status, check.payload, cors);
         return;
       }
+      identityActor = `device:${check.device?.id || 'unknown'}`;
     }
-  } else if (guardedPath && deviceToken) {
-    const check = await deviceValidateToken(deviceToken);
-    if (!check.ok) {
-      const status = check.payload.code === 'store_unavailable' ? 503 : 403;
-      sendJson(res, status, check.payload, cors);
-      return;
+    const bucket = method === 'POST' ? identityLimitBucket(pathname) : null;
+    if (bucket) {
+      const verdict = IDENTITY_LIMITS[bucket].hit(identityActor);
+      if (!verdict.allowed) {
+        sendJson(res, 429, {
+          ok: false,
+          error: 'Too many identity checks. Wait a moment and try again.',
+          code: 'rate_limited',
+          retry_after: verdict.retryAfter,
+        }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+        return;
+      }
+    }
+  } else if (guardedPath && (deviceToken || isPanelOrigin(req.headers.origin))) {
+    if (!deviceToken) {
+      if (!hasAdminSession(req)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Panel generation requires an active device. Activate the bookmarklet first.',
+          code: 'device_required',
+          detail: 'Panel generation requires an active device. Activate the bookmarklet first.',
+        }, cors);
+        return;
+      }
+    } else {
+      const check = await deviceValidateToken(deviceToken);
+      if (!check.ok) {
+        const status = check.payload.code === 'store_unavailable' ? 503 : 403;
+        sendJson(res, status, check.payload, cors);
+        return;
+      }
     }
   }
 
@@ -415,12 +547,24 @@ async function route(req, res) {
       sendJson(res, 200, { ok: true }, cors);
       return;
     }
+    const loginIp = clientIp(req);
+    const throttle = loginThrottle.check(loginIp);
+    if (throttle.blocked) {
+      sendJson(res, 429, {
+        detail: 'Too many failed login attempts. Try again later.',
+        code: 'rate_limited',
+        retry_after: throttle.retryAfter,
+      }, { ...cors, 'Retry-After': String(throttle.retryAfter) });
+      return;
+    }
     if (!adminPasswordMatches(body.password)) {
+      loginThrottle.recordFailure(loginIp);
       sendJson(res, 401, {
         detail: adminPasswordSeparate ? 'Invalid ADMIN_PASSWORD.' : 'Invalid APP_PASSWORD.',
       }, cors);
       return;
     }
+    loginThrottle.recordSuccess(loginIp);
     const token = issueSessionToken();
     sendJson(res, 200, { ok: true, adminToken: token }, {
       ...cors,
@@ -429,12 +573,16 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/api/logout') {
+    // Server-side revocation of the presented session token(s);
+    // other remembered logins/devices keep working.
+    revokeSessionTokensFromRequest(req);
     sendJson(res, 200, { ok: true }, { ...cors, 'Set-Cookie': clearSessionCookieHeader(req) });
     return;
   }
 
   // -- Usage ---------------------------------------------------------------
   if (method === 'GET' && pathname === '/api/usage') {
+    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
     sendJson(res, 200, usage.snapshot(), cors);
     return;
   }
@@ -476,14 +624,19 @@ async function route(req, res) {
   // -- Models --------------------------------------------------------------
   if (method === 'GET' && pathname === '/api/models') {
     const refresh = ['1', 'true', 'yes'].includes(String(query.refresh || '').toLowerCase());
-    sendJson(res, 200, await apiModelsPayload(refresh), {
+    const authenticated = isAuthenticated(req, url);
+    if (refresh && !authenticated) { apiUnauthorized(res, cors); return; }
+    sendJson(res, 200, await apiModelsPayload(refresh, { includeUsage: authenticated }), {
       ...cors,
       'Cache-Control': 'no-store',
     });
     return;
   }
   if (method === 'GET' && pathname === '/v1/models') {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      openAiError(res, cors, 401, UNAUTHORIZED_401, 'invalid_api_key');
+      return;
+    }
     const payload = await apiModelsPayload();
     const now = Math.floor(Date.now() / 1000);
     sendJson(res, 200, {
@@ -495,7 +648,10 @@ async function route(req, res) {
     return;
   }
   if (method === 'GET' && pathname === '/claude/v1/models') {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      claudeError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     const payload = await apiModelsPayload();
     const createdAt = new Date().toISOString().slice(0, 19) + 'Z';
     sendJson(res, 200, {
@@ -634,38 +790,64 @@ async function route(req, res) {
       sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
-    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
-      || req.socket?.remoteAddress || 'unknown';
+    const ip = clientIp(req);
     const { status, payload } = await deviceActivate(body, { ip });
     sendJson(res, status, payload, cors);
     return;
   }
-  if (method === 'GET' && pathname === '/api/device/status') {
-    // Optional bhata identity + sidebar counts ride the query string (or
-    // x-bhata-user-* headers) on this GET; activate/event carry them in
-    // the JSON body instead.
+  if ((method === 'GET' || method === 'POST') && pathname === '/api/device/status') {
+    // Bhata identity + sidebar counts: POST JSON body preferred
+    // ({bhataUser, sidebarCounts}, same shape as activate/heartbeat)
+    // so PII stays out of URLs/logs; x-bhata-* headers also accepted.
+    // The legacy GET query form remains a compat fallback until the
+    // panel switches over.
     const decode = (value) => {
       if (!value) return undefined;
       try { return decodeURIComponent(String(value)); } catch { return String(value); }
     };
+    let body = {};
+    if (method === 'POST') {
+      try {
+        body = await readJson();
+      } catch (err) {
+        const status = err && err.status === 413 ? 413 : 400;
+        sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+        return;
+      }
+      if (!isPlainObject(body)) body = {};
+    }
+    const bodyUser = isPlainObject(body.bhataUser) ? body.bhataUser : {};
+    const pick = (...values) => values.find(
+      (v) => v !== undefined && v !== null && v !== '',
+    );
     const bhataUser = {
-      id: query.bhataUserId || req.headers['x-bhata-user-id'],
-      username: decode(query.bhataUsername || req.headers['x-bhata-username']),
-      name: decode(query.bhataUserName || query.bhataFullName
-        || req.headers['x-bhata-user-name']),
-      role: decode(query.bhataUserRole || req.headers['x-bhata-user-role']),
-      mobile: query.bhataUserMobile,
-      email: decode(query.bhataEmail),
-      area: decode(query.bhataArea),
-      union: decode(query.bhataUnion),
-      upazila: decode(query.bhataUpazila),
-      district: decode(query.bhataDistrict),
+      id: pick(bodyUser.id, query.bhataUserId, req.headers['x-bhata-user-id']),
+      username: decode(pick(bodyUser.username, query.bhataUsername,
+        req.headers['x-bhata-username'])),
+      name: decode(pick(bodyUser.name, bodyUser.fullName, query.bhataUserName,
+        query.bhataFullName, req.headers['x-bhata-user-name'])),
+      role: decode(pick(bodyUser.role, query.bhataUserRole,
+        req.headers['x-bhata-user-role'])),
+      mobile: pick(bodyUser.mobile, query.bhataUserMobile,
+        req.headers['x-bhata-user-mobile']),
+      email: decode(pick(bodyUser.email, query.bhataEmail,
+        req.headers['x-bhata-email'])),
+      area: decode(pick(bodyUser.area, query.bhataArea, req.headers['x-bhata-area'])),
+      union: decode(pick(bodyUser.union, query.bhataUnion, req.headers['x-bhata-union'])),
+      upazila: decode(pick(bodyUser.upazila, query.bhataUpazila,
+        req.headers['x-bhata-upazila'])),
+      district: decode(pick(bodyUser.district, query.bhataDistrict,
+        req.headers['x-bhata-district'])),
     };
+    const bodyCounts = isPlainObject(body.sidebarCounts) ? body.sidebarCounts : {};
     const sidebarCounts = {};
     for (const field of ['draftNew', 'draftTransferred', 'submittedNew',
       'submittedTransferred', 'unlisted']) {
-      const raw = query[field] ?? query[`sidebar${field[0].toUpperCase()}${field.slice(1)}`];
-      sidebarCounts[field] = raw === undefined || raw === '' ? null : Number(raw);
+      const raw = bodyCounts[field]
+        ?? query[field]
+        ?? query[`sidebar${field[0].toUpperCase()}${field.slice(1)}`];
+      sidebarCounts[field] = raw === undefined || raw === null || raw === ''
+        ? null : Number(raw);
     }
     const { status, payload } = await deviceStatus(deviceToken, { bhataUser, sidebarCounts });
     sendJson(res, status, payload, cors);
@@ -761,7 +943,7 @@ async function route(req, res) {
       await requireBackend();
       const rawBody = await readBody(req);
       const parsed = await parseGenerateInput(
-        req, req.headers['content-type'] || '', rawBody, { query, headers: req.headers }, fast,
+        req, req.headers['content-type'] || '', rawBody, { query, headers: req.headers, signal: clientCtrl.signal }, fast,
       );
       if (parsed.stream) {
         // Open the stream NOW, before model lookup / backend queue /
@@ -809,32 +991,37 @@ async function route(req, res) {
 
   // -- OpenAI protocol ------------------------------------------------------
   if (method === 'POST' && pathname === '/v1/chat/completions') {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      openAiError(res, cors, 401, UNAUTHORIZED_401, 'invalid_api_key');
+      return;
+    }
     let body;
     try {
       body = await readJson();
     } catch {
-      validationError(res, cors, ['body'], 'Invalid JSON', 'json_invalid');
+      openAiError(res, cors, 400, 'Invalid JSON body.');
       return;
     }
     if (!isPlainObject(body) || !Array.isArray(body.messages)) {
-      validationError(res, cors, ['body', 'messages'], 'Field required');
+      openAiError(res, cors, 400, "Field 'messages' is required.");
       return;
     }
+    const clientCtrl = clientAbortController(res);
+    let sseStarted = false;
     try {
       await requireBackend();
       if (!body.messages.length) {
-        sendError(res, 400, "Field 'messages' cannot be empty.", {}, cors);
+        openAiError(res, cors, 400, "Field 'messages' cannot be empty.");
         return;
       }
       const reqModel = typeof body.model === 'string' && body.model ? body.model : 'gemini-2.5-flash';
-      const { prompt, images } = await extractOpenAIPrompt(body);
+      const { prompt, images } = await extractOpenAIPrompt(body, { signal: clientCtrl.signal });
       if (!prompt) {
-        sendError(res, 400, 'Messages contain no text prompt.', {}, cors);
+        openAiError(res, cors, 400, 'Messages contain no text prompt.');
         return;
       }
       if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
-        sendError(res, 413, 'Total image payload exceeds 20 MB limit.', {}, cors);
+        openAiError(res, cors, 413, 'Total image payload exceeds 20 MB limit.');
         return;
       }
       const respFmt = isPlainObject(body.response_format) ? body.response_format : {};
@@ -849,12 +1036,95 @@ async function route(req, res) {
       try {
         checkReserveOrThrow(reqModel, promptTokens);
       } catch (err) {
-        sendJson(res, 429, {
-          error: { message: err.message, type: 'rate_limit_exceeded', code: 'rate_limit_exceeded' },
-        }, { ...cors, ...(err.headers || {}) });
+        openAiError(res, cors, 429, err.message, 'rate_limit_exceeded', err.headers || {});
         return;
       }
       const live = await liveModelIds();
+      const completionId = newId('chatcmpl-');
+      const created = Math.floor(Date.now() / 1000);
+      if (body.stream) {
+        // True incremental streaming: role chunk first, then one
+        // chunk per upstream delta as it arrives.
+        startSse(res, cors);
+        sseStarted = true;
+        let streamModel = reqModel;
+        let collectedText = '';
+        let collectedThoughts = '';
+        let recorded = false;
+        const recordUsage = () => {
+          if (recorded) return {};
+          recorded = true;
+          return usage.recordCompleted(
+            streamModel, promptTokens,
+            estimateTokens(collectedText), estimateTokens(collectedThoughts),
+          );
+        };
+        const writeChunk = (delta, finishReason = null, extra = {}) => {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(`data: ${JSON.stringify({
+            id: completionId, object: 'chat.completion.chunk', created,
+            model: streamModel,
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+            ...extra,
+          })}\n\n`);
+        };
+        try {
+          const gen = await runStatelessGenerateStream({
+            prompt,
+            images,
+            requestedModel: reqModel,
+            thinkingMode: resolvedMode,
+            jsonMode: useJson,
+            jsonSchema,
+            liveModels: live.ids,
+            signal: clientCtrl.signal,
+            onStart: (info) => {
+              streamModel = info.model;
+              writeChunk({ role: 'assistant', content: '' });
+            },
+            onDelta: ({ text, thoughts }) => {
+              collectedText += text;
+              collectedThoughts += thoughts;
+              const delta = {};
+              if (thoughts) delta.reasoning_content = thoughts;
+              if (text) delta.content = text;
+              writeChunk(delta);
+            },
+          });
+          streamModel = gen.model;
+          collectedText = gen.text;
+          collectedThoughts = gen.thoughts;
+          const reasoningTokens = estimateTokens(collectedThoughts);
+          const completionTokens = estimateTokens(collectedText) + reasoningTokens;
+          recordUsage();
+          writeChunk({}, 'stop', {
+            usage: {
+              prompt_tokens: promptTokens,
+              completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
+            },
+          });
+          if (!res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+        } catch (err) {
+          recordUsage();
+          if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+          const status = errorStatus(err);
+          res.write(`data: ${JSON.stringify({
+            error: {
+              message: errorDetail(err),
+              type: openAiErrorType(status),
+              param: null,
+              code: err.code || null,
+            },
+          })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+        return;
+      }
       const gen = await runStatelessGenerate({
         prompt,
         images,
@@ -863,35 +1133,14 @@ async function route(req, res) {
         jsonMode: useJson,
         jsonSchema,
         liveModels: live.ids,
+        signal: clientCtrl.signal,
       });
-      const completionId = newId('chatcmpl-');
-      const created = Math.floor(Date.now() / 1000);
       const reasoningTokens = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
       const rawCompletionTokens = estimateTokens(gen.text);
       const completionTokens = rawCompletionTokens + reasoningTokens;
       const headers = usage.recordCompleted(
         gen.model, promptTokens, rawCompletionTokens, reasoningTokens,
       );
-      if (body.stream) {
-        const delta = { role: 'assistant', content: gen.text };
-        if (gen.thoughts) delta.reasoning_content = gen.thoughts;
-        const c1 = {
-          id: completionId, object: 'chat.completion.chunk', created, model: gen.model,
-          choices: [{ index: 0, delta, finish_reason: null }],
-        };
-        const c2 = {
-          id: completionId, object: 'chat.completion.chunk', created, model: gen.model,
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-          usage: {
-            prompt_tokens: promptTokens,
-            completion_tokens: completionTokens,
-            total_tokens: promptTokens + completionTokens,
-          },
-        };
-        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
-        res.end(`data: ${JSON.stringify(c1)}\n\ndata: ${JSON.stringify(c2)}\n\ndata: [DONE]\n\n`);
-        return;
-      }
       const message = { role: 'assistant', content: gen.text };
       if (gen.thoughts) message.reasoning_content = gen.thoughts;
       sendJson(res, 200, {
@@ -907,27 +1156,25 @@ async function route(req, res) {
         },
       }, { ...cors, ...headers });
     } catch (err) {
+      if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+      if (sseStarted) { try { res.end(); } catch { /* ignore */ } return; }
       const status = errorStatus(err);
-      sendJson(res, status, {
-        error: {
-          message: errorDetail(err),
-          type: status === 429 ? 'rate_limit_error' : 'invalid_request_error',
-          param: null,
-          code: err.code || null,
-        },
-      }, cors);
+      openAiError(res, cors, status, errorDetail(err), err.code || null, err.headers || {});
     }
     return;
   }
 
   // -- Claude protocol ------------------------------------------------------
   if (method === 'POST' && pathname === '/v1/messages/count_tokens') {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      claudeError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     let body;
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 400, 'Invalid JSON body.', {}, cors);
+      claudeError(res, cors, 400, 'Invalid JSON body.');
       return;
     }
     const { prompt } = await extractClaudePrompt(isPlainObject(body) ? body : {}, { withImages: false });
@@ -935,30 +1182,32 @@ async function route(req, res) {
     return;
   }
   if (method === 'POST' && pathname === '/v1/messages') {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      claudeError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     let body;
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 400, 'Invalid JSON body.', {}, cors);
+      claudeError(res, cors, 400, 'Invalid JSON body.');
       return;
     }
-    const claudeError = (status, type, message, headers = {}) => {
-      sendJson(res, status, { type: 'error', error: { type, message } }, { ...cors, ...headers });
-    };
     if (!isPlainObject(body) || !Array.isArray(body.messages) || !body.messages.length) {
-      claudeError(400, 'invalid_request_error', "Field 'messages' must be a non-empty array.");
+      claudeError(res, cors, 400, "Field 'messages' must be a non-empty array.");
       return;
     }
+    const clientCtrl = clientAbortController(res);
+    let sseStarted = false;
     try {
       await requireBackend();
-      const { prompt, images } = await extractClaudePrompt(body);
+      const { prompt, images } = await extractClaudePrompt(body, { signal: clientCtrl.signal });
       if (!prompt) {
-        claudeError(400, 'invalid_request_error', 'Messages contain no text prompt.');
+        claudeError(res, cors, 400, 'Messages contain no text prompt.');
         return;
       }
       if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
-        claudeError(413, 'invalid_request_error', 'Total image payload exceeds 20 MB limit.');
+        claudeError(res, cors, 413, 'Total image payload exceeds 20 MB limit.');
         return;
       }
       const reqModel = String(body.model || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
@@ -967,48 +1216,129 @@ async function route(req, res) {
       try {
         checkReserveOrThrow(reqModel, inTok);
       } catch (err) {
-        claudeError(429, 'rate_limit_error', err.message, err.headers || {});
+        claudeError(res, cors, 429, err.message, err.headers || {});
         return;
       }
       const live = await liveModelIds();
+      const msgId = newId('msg_');
+      if (body.stream) {
+        // True incremental streaming: message_start, then thinking /
+        // text content blocks opened and delta'd as upstream arrives.
+        startSse(res, cors);
+        sseStarted = true;
+        const fmt = (evt, data) => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`);
+          }
+        };
+        let streamModel = reqModel;
+        let collectedText = '';
+        let collectedThoughts = '';
+        let recorded = false;
+        const recordUsage = () => {
+          if (recorded) return;
+          recorded = true;
+          usage.recordCompleted(
+            streamModel, inTok,
+            estimateTokens(collectedText), estimateTokens(collectedThoughts),
+          );
+        };
+        let blockIdx = -1;
+        let openBlock = null; // 'thinking' | 'text' | null
+        const closeBlock = () => {
+          if (openBlock === null) return;
+          fmt('content_block_stop', { type: 'content_block_stop', index: blockIdx });
+          openBlock = null;
+        };
+        const openBlockOf = (kind) => {
+          if (openBlock === kind) return;
+          closeBlock();
+          blockIdx += 1;
+          openBlock = kind;
+          fmt('content_block_start', {
+            type: 'content_block_start',
+            index: blockIdx,
+            content_block: kind === 'thinking'
+              ? { type: 'thinking', thinking: '' }
+              : { type: 'text', text: '' },
+          });
+        };
+        try {
+          const gen = await runStatelessGenerateStream({
+            prompt,
+            images,
+            requestedModel: reqModel,
+            thinkingMode: resolvedMode,
+            liveModels: live.ids,
+            signal: clientCtrl.signal,
+            onStart: (info) => {
+              streamModel = info.model;
+              fmt('message_start', {
+                type: 'message_start',
+                message: {
+                  id: msgId, type: 'message', role: 'assistant', model: streamModel,
+                  content: [], stop_reason: null, stop_sequence: null,
+                  usage: { input_tokens: inTok, output_tokens: 0 },
+                },
+              });
+            },
+            onDelta: ({ text, thoughts }) => {
+              if (thoughts) {
+                collectedThoughts += thoughts;
+                openBlockOf('thinking');
+                fmt('content_block_delta', {
+                  type: 'content_block_delta', index: blockIdx,
+                  delta: { type: 'thinking_delta', thinking: thoughts },
+                });
+              }
+              if (text) {
+                collectedText += text;
+                openBlockOf('text');
+                fmt('content_block_delta', {
+                  type: 'content_block_delta', index: blockIdx,
+                  delta: { type: 'text_delta', text },
+                });
+              }
+            },
+          });
+          streamModel = gen.model;
+          collectedText = gen.text;
+          collectedThoughts = gen.thoughts;
+          if (openBlock === null) openBlockOf('text');
+          closeBlock();
+          const outTok = estimateTokens(collectedText) + estimateTokens(collectedThoughts);
+          recordUsage();
+          fmt('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: outTok },
+          });
+          fmt('message_stop', { type: 'message_stop' });
+          if (!res.writableEnded) res.end();
+        } catch (err) {
+          recordUsage();
+          if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+          const status = errorStatus(err);
+          fmt('error', {
+            type: 'error',
+            error: { type: claudeErrorType(status), message: errorDetail(err) },
+          });
+          if (!res.writableEnded) res.end();
+        }
+        return;
+      }
       const gen = await runStatelessGenerate({
         prompt,
         images,
         requestedModel: reqModel,
         thinkingMode: resolvedMode,
         liveModels: live.ids,
+        signal: clientCtrl.signal,
       });
-      const msgId = newId('msg_');
       const rawOutTok = estimateTokens(gen.text);
       const thoughtTok = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
       const outTok = rawOutTok + thoughtTok;
       const headers = usage.recordCompleted(gen.model, inTok, rawOutTok, thoughtTok);
-      if (body.stream) {
-        const fmt = (evt, data) => `event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`;
-        let out = fmt('message_start', {
-          type: 'message_start',
-          message: {
-            id: msgId, type: 'message', role: 'assistant', model: gen.model,
-            content: [], stop_reason: null, stop_sequence: null,
-            usage: { input_tokens: inTok, output_tokens: 0 },
-          },
-        });
-        let blockIdx = 0;
-        if (gen.thoughts) {
-          out += fmt('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'thinking', thinking: '' } });
-          out += fmt('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'thinking_delta', thinking: gen.thoughts } });
-          out += fmt('content_block_stop', { type: 'content_block_stop', index: blockIdx });
-          blockIdx += 1;
-        }
-        out += fmt('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'text', text: '' } });
-        out += fmt('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: gen.text } });
-        out += fmt('content_block_stop', { type: 'content_block_stop', index: blockIdx });
-        out += fmt('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outTok } });
-        out += fmt('message_stop', { type: 'message_stop' });
-        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
-        res.end(out);
-        return;
-      }
       const content = [];
       if (gen.thoughts) content.push({ type: 'thinking', thinking: gen.thoughts });
       content.push({ type: 'text', text: gen.text });
@@ -1023,26 +1353,34 @@ async function route(req, res) {
         usage: { input_tokens: inTok, output_tokens: outTok },
       }, { ...cors, ...headers });
     } catch (err) {
-      claudeError(errorStatus(err), errorStatus(err) >= 500 ? 'api_error' : 'invalid_request_error', errorDetail(err));
+      if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+      if (sseStarted) { try { res.end(); } catch { /* ignore */ } return; }
+      claudeError(res, cors, errorStatus(err), errorDetail(err), err.headers || {});
     }
     return;
   }
 
   // -- Gemini-native protocol ----------------------------------------------
   if (method === 'GET' && (pathname === '/v1beta/models' || pathname === '/gemini/v1beta/models')) {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      geminiError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     const payload = await apiModelsPayload();
     sendJson(res, 200, { models: payload.models.map(geminiModelObject) }, cors);
     return;
   }
   const geminiGetMatch = pathname.match(/^\/(?:gemini\/)?v1beta\/models\/(.+)$/);
   if (method === 'GET' && geminiGetMatch) {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      geminiError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     const rawId = decodeURIComponent(geminiGetMatch[1]).trim().replace(/^models\//, '');
     const payload = await apiModelsPayload();
     const match = payload.models.find((m) => m.id === rawId);
     if (!match) {
-      sendError(res, 404, `Model models/${rawId} not found.`, {}, cors);
+      geminiError(res, cors, 404, `Model models/${rawId} not found.`);
       return;
     }
     sendJson(res, 200, geminiModelObject(match), cors);
@@ -1050,42 +1388,46 @@ async function route(req, res) {
   }
   const geminiPostMatch = pathname.match(/^\/(?:gemini\/)?v1beta\/models\/(.+)$/);
   if (method === 'POST' && geminiPostMatch) {
-    if (!isAuthenticated(req, url)) { apiUnauthorized(res, cors); return; }
+    if (!isAuthenticated(req, url)) {
+      geminiError(res, cors, 401, UNAUTHORIZED_401);
+      return;
+    }
     const modelAction = decodeURIComponent(geminiPostMatch[1]);
     if (!modelAction.includes(':')) {
-      sendError(res, 400,
-        'Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.',
-        {}, cors);
+      geminiError(res, cors, 400,
+        'Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.');
       return;
     }
     const colon = modelAction.lastIndexOf(':');
     const reqModel = modelAction.slice(0, colon).trim() || 'gemini-2.5-flash';
     const action = modelAction.slice(colon + 1).trim();
     if (!['generateContent', 'streamGenerateContent'].includes(action)) {
-      sendError(res, 404, `Unsupported action :${action}.`, {}, cors);
+      geminiError(res, cors, 404, `Unsupported action :${action}.`);
       return;
     }
     let body;
     try {
       body = await readJson();
     } catch (err) {
-      sendError(res, 400, 'Invalid JSON body.', {}, cors);
+      geminiError(res, cors, 400, 'Invalid JSON body.');
       return;
     }
     const contents = isPlainObject(body) && Array.isArray(body.contents) ? body.contents : [];
     if (!contents.length) {
-      sendError(res, 400, "Field 'contents' must be a non-empty array.", {}, cors);
+      geminiError(res, cors, 400, "Field 'contents' must be a non-empty array.");
       return;
     }
+    const clientCtrl = clientAbortController(res);
+    let sseStarted = false;
     try {
       await requireBackend();
-      const { prompt, images } = await extractGeminiPrompt(body);
+      const { prompt, images } = await extractGeminiPrompt(body, { signal: clientCtrl.signal });
       if (!prompt) {
-        sendError(res, 400, 'Contents contain no text prompt.', {}, cors);
+        geminiError(res, cors, 400, 'Contents contain no text prompt.');
         return;
       }
       if (totalImageBytes(images) > MAX_TOTAL_BYTES) {
-        sendError(res, 413, 'Total image payload exceeds 20 MB limit.', {}, cors);
+        geminiError(res, cors, 413, 'Total image payload exceeds 20 MB limit.');
         return;
       }
       const genCfg = isPlainObject(body.generationConfig) ? body.generationConfig : {};
@@ -1097,12 +1439,94 @@ async function route(req, res) {
       try {
         checkReserveOrThrow(reqModel, inTok);
       } catch (err) {
-        sendJson(res, 429, {
-          error: { code: 429, message: err.message, status: 'RESOURCE_EXHAUSTED' },
-        }, { ...cors, ...(err.headers || {}) });
+        geminiError(res, cors, 429, err.message, err.headers || {});
         return;
       }
       const live = await liveModelIds();
+      if (action === 'streamGenerateContent') {
+        // True incremental streaming: one GenerateContentResponse
+        // chunk per upstream delta, final chunk carries usage.
+        startSse(res, cors);
+        sseStarted = true;
+        let streamModel = reqModel;
+        let collectedText = '';
+        let collectedThoughts = '';
+        let recorded = false;
+        const recordUsage = () => {
+          if (recorded) return;
+          recorded = true;
+          usage.recordCompleted(
+            streamModel, inTok,
+            estimateTokens(collectedText), estimateTokens(collectedThoughts),
+          );
+        };
+        const writeChunk = (parts, extra = {}) => {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(`data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts }, index: 0 }],
+            modelVersion: streamModel,
+            ...extra,
+          })}\n\n`);
+        };
+        try {
+          const gen = await runStatelessGenerateStream({
+            prompt,
+            images,
+            requestedModel: reqModel,
+            thinkingMode: resolvedMode,
+            jsonMode: useJson,
+            jsonSchema,
+            liveModels: live.ids,
+            signal: clientCtrl.signal,
+            onStart: (info) => { streamModel = info.model; },
+            onDelta: ({ text, thoughts }) => {
+              const parts = [];
+              if (thoughts) {
+                collectedThoughts += thoughts;
+                parts.push({ text: thoughts, thought: true });
+              }
+              if (text) {
+                collectedText += text;
+                parts.push({ text });
+              }
+              if (parts.length) writeChunk(parts);
+            },
+          });
+          streamModel = gen.model;
+          collectedText = gen.text;
+          collectedThoughts = gen.thoughts;
+          const thoughtTok = estimateTokens(collectedThoughts);
+          const outTok = estimateTokens(collectedText);
+          recordUsage();
+          const usageMeta = {
+            promptTokenCount: inTok,
+            candidatesTokenCount: outTok,
+            totalTokenCount: inTok + outTok + thoughtTok,
+          };
+          if (thoughtTok) usageMeta.thoughtsTokenCount = thoughtTok;
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`data: ${JSON.stringify({
+              candidates: [{
+                content: { role: 'model', parts: [] },
+                finishReason: 'STOP',
+                index: 0,
+              }],
+              usageMetadata: usageMeta,
+              modelVersion: streamModel,
+            })}\n\n`);
+            res.end();
+          }
+        } catch (err) {
+          recordUsage();
+          if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+          const status = errorStatus(err);
+          res.write(`data: ${JSON.stringify({
+            error: { code: status, message: errorDetail(err), status: geminiErrorStatus(status) },
+          })}\n\n`);
+          res.end();
+        }
+        return;
+      }
       const gen = await runStatelessGenerate({
         prompt,
         images,
@@ -1111,6 +1535,7 @@ async function route(req, res) {
         jsonMode: useJson,
         jsonSchema,
         liveModels: live.ids,
+        signal: clientCtrl.signal,
       });
       const thoughtTok = gen.thoughts ? estimateTokens(gen.thoughts) : 0;
       const outTok = estimateTokens(gen.text);
@@ -1124,7 +1549,7 @@ async function route(req, res) {
         totalTokenCount: inTok + outTok + thoughtTok,
       };
       if (thoughtTok) usageMeta.thoughtsTokenCount = thoughtTok;
-      const payload = {
+      sendJson(res, 200, {
         candidates: [{
           content: { role: 'model', parts },
           finishReason: 'STOP',
@@ -1132,22 +1557,11 @@ async function route(req, res) {
         }],
         usageMetadata: usageMeta,
         modelVersion: gen.model,
-      };
-      if (action === 'streamGenerateContent') {
-        res.writeHead(200, { ...sseHeaders(), ...cors, ...headers });
-        res.end(`data: ${JSON.stringify(payload)}\n\n`);
-        return;
-      }
-      sendJson(res, 200, payload, { ...cors, ...headers });
+      }, { ...cors, ...headers });
     } catch (err) {
-      const status = errorStatus(err);
-      sendJson(res, status, {
-        error: {
-          code: status,
-          message: errorDetail(err),
-          status: status === 404 ? 'NOT_FOUND' : status === 429 ? 'RESOURCE_EXHAUSTED' : 'INTERNAL',
-        },
-      }, cors);
+      if (isAbortError(err) || res.destroyed || res.writableEnded) return;
+      if (sseStarted) { try { res.end(); } catch { /* ignore */ } return; }
+      geminiError(res, cors, errorStatus(err), errorDetail(err), err.headers || {});
     }
     return;
   }

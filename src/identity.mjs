@@ -1,10 +1,13 @@
 // NID / BRN identity check for geminiweb.
 // Replicates geminiwebapi's api/identity_check.py + api/identity_routes.py:
-// stateless HMAC-signed session blobs (10 min TTL), captcha start/guess/
-// validate against services.nidw.gov.bd (NID) and everify.bdris.gov.bd
-// (BRN). OCR goes through this wrapper's own generate path. No auth on
-// these routes by design; OCR calls are usage-counted. Nothing here logs
-// NIDs, BRNs, DOBs or the session secret.
+// stateless AES-256-GCM-encrypted session blobs (10 min TTL; the blob
+// carries upstream cookies/CSRF/captcha image, so it is encrypted,
+// not merely signed), captcha start/guess/validate against
+// services.nidw.gov.bd (NID) and everify.bdris.gov.bd (BRN). OCR
+// goes through this wrapper's own generate path and each session
+// gets exactly one OCR guess attempt. Route auth (Admin session or
+// panel device token) lives in server.mjs. Nothing here logs NIDs,
+// BRNs, DOBs or the session secret.
 import crypto from 'node:crypto';
 import {
   BRN_BASE_URL,
@@ -25,50 +28,86 @@ const CAPTCHA_PROMPT =
   'Return ONLY JSON in this format: {"captcha": "..."} with no markdown or extra text.';
 
 // ---------------------------------------------------------------------------
-// Stateless HMAC session blob
-// Format: base64url(JSON payload, sorted keys, no padding) + "." +
-//         base64url(HMAC-SHA256(secret, body_b64))
+// Stateless encrypted session blob
+// Format: v2.<iv>.<tag>.<ciphertext> (base64url, AES-256-GCM; key is
+// SHA-256 of the session secret with a domain label). The payload
+// holds upstream cookies/CSRF/captcha image, so signing alone (the
+// old format) leaked them to anyone holding the blob; legacy signed
+// blobs are rejected — an in-flight check simply starts a fresh
+// captcha. Each blob carries a random jti binding the one OCR guess
+// attempt allowed per session.
 // ---------------------------------------------------------------------------
-function b64urlJson(obj) {
-  const sorted = {};
-  for (const k of Object.keys(obj).sort()) sorted[k] = obj[k];
-  return Buffer.from(JSON.stringify(sorted)).toString('base64url');
+function sessionBlobKey() {
+  return crypto.createHash('sha256')
+    .update(`geminiweb-identity-session:${IDENTITY_SESSION_SECRET}`)
+    .digest();
+}
+
+function badSession() {
+  return Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
 }
 
 export function issueSessionBlob(payload) {
-  const body = b64urlJson({ ...payload, exp: Math.floor(Date.now() / 1000) + IDENTITY_SESSION_TTL_S });
-  const sig = crypto.createHmac('sha256', IDENTITY_SESSION_SECRET).update(body).digest();
-  return `${body}.${sig.toString('base64url')}`;
+  const body = JSON.stringify({
+    ...payload,
+    jti: payload.jti || crypto.randomBytes(12).toString('base64url'),
+    exp: Math.floor(Date.now() / 1000) + IDENTITY_SESSION_TTL_S,
+  });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', sessionBlobKey(), iv);
+  const ciphertext = Buffer.concat([cipher.update(body, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return ['v2', iv.toString('base64url'), tag.toString('base64url'),
+    ciphertext.toString('base64url')].join('.');
 }
 
 export function verifySessionBlob(blob, kind) {
-  if (!blob || typeof blob !== 'string') {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
-  }
-  const dot = blob.lastIndexOf('.');
-  if (dot === -1) {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
-  }
-  const body = blob.slice(0, dot);
-  const sig = blob.slice(dot + 1);
-  const expected = crypto.createHmac('sha256', IDENTITY_SESSION_SECRET).update(body).digest();
-  const given = Buffer.from(sig, 'base64url');
-  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
-  }
+  if (!blob || typeof blob !== 'string') throw badSession();
+  const parts = blob.split('.');
+  if (parts.length !== 4 || parts[0] !== 'v2') throw badSession();
   let payload;
   try {
-    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm', sessionBlobKey(), Buffer.from(parts[1], 'base64url'),
+    );
+    decipher.setAuthTag(Buffer.from(parts[2], 'base64url'));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(parts[3], 'base64url')),
+      decipher.final(),
+    ]);
+    payload = JSON.parse(plain.toString('utf8'));
   } catch {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
+    throw badSession();
   }
-  if (payload.kind !== kind) {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
-  }
+  if (!payload || payload.kind !== kind) throw badSession();
   if (typeof payload.exp !== 'number' || payload.exp * 1000 < Date.now()) {
-    throw Object.assign(new Error('session expired'), { status: 400, code: 'bad_session' });
+    throw badSession();
   }
   return payload;
+}
+
+// One OCR guess per session: the first guess claims the blob's jti
+// (before OCR runs, so concurrent guesses cannot both burn OCR);
+// later guesses answer already_guessed and the panel falls back to
+// manual captcha entry. In-memory until the blob's own expiry.
+const claimedGuesses = new Map(); // jti -> exp ms
+
+export function claimGuessAttempt(payload) {
+  const now = Date.now();
+  for (const [jti, expiry] of claimedGuesses) {
+    if (expiry <= now) claimedGuesses.delete(jti);
+  }
+  const jti = payload && payload.jti;
+  if (!jti) return false;
+  if (claimedGuesses.has(jti)) return false;
+  if (claimedGuesses.size > 10_000) {
+    for (const key of claimedGuesses.keys()) {
+      claimedGuesses.delete(key);
+      if (claimedGuesses.size <= 10_000) break;
+    }
+  }
+  claimedGuesses.set(jti, (payload.exp || 0) * 1000 || now + IDENTITY_SESSION_TTL_S * 1000);
+  return true;
 }
 
 export function identityConfigured() {
@@ -242,6 +281,9 @@ export async function nidStart(fetchImpl = fetch) {
 
 export async function nidGuess(sessionId, ocrImpl = null) {
   const payload = verifySessionBlob(sessionId, 'nid');
+  if (!claimGuessAttempt(payload)) {
+    return { captcha_guess: '', ocr_ok: false, ocr_error: 'already_guessed' };
+  }
   return ocrCaptcha(payload.image_b64, payload.mime || 'image/png', ocrImpl);
 }
 
@@ -420,6 +462,12 @@ export async function brnStart() {
 
 export async function brnGuess(sessionId, ocrImpl = null) {
   const payload = verifySessionBlob(sessionId, 'brn');
+  if (!claimGuessAttempt(payload)) {
+    return {
+      captcha_guess: '', captcha_question: '',
+      ocr_ok: false, ocr_error: 'already_guessed',
+    };
+  }
   const ocr = await ocrCaptcha(payload.image_b64, payload.mime || 'image/png', ocrImpl);
   const question = ocr.captcha_guess || '';
   const solved = solveMathCaptcha(question);

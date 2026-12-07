@@ -27,7 +27,7 @@ export function DocsView({ onOpenInPlayground }: DocsViewProps) {
       endpoints: 'POST /api/generate/fast',
       authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key · Session',
       description:
-        'Lowest-latency extraction method (~35–50% smaller wire payload than Base64 JSON). Streams raw binary images via multipart/form-data (files) or direct Content-Type: image/webp body, defaulting to gemini-2.5-flash with thinking_mode="off" and strict JSON auto-repair.',
+        'Lowest-latency extraction method (~35–50% smaller wire payload than Base64 JSON). Streams raw binary images via multipart/form-data (files) or direct Content-Type: image/webp body, defaulting to gemini-auto with thinking_mode="off" and strict JSON auto-repair.',
       snippet: `import requests
 
 # Fastest method: stream binary image directly (zero Base64 overhead)
@@ -37,12 +37,12 @@ with open("document.webp", "rb") as f:
         headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
         data={
             "prompt": "Extract all visible fields into JSON",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.6-flash",
             "thinking_mode": "off",
             "json_mode": "true",
         },
         files=[("files", ("document.webp", f, "image/webp"))],
-        timeout=60,
+        timeout=240,  # server generation budget is 240s
     )
 resp.raise_for_status()
 data = resp.json()
@@ -67,12 +67,12 @@ resp = requests.post(
     headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
     json={
         "prompt": "Extract fields into JSON",
-        "model": "gemini-2.5-pro",       # gemini-2.5-flash | gemini-2.5-pro | gemini-3.0-pro
+        "model": "gemini-4-neon",       # any id from GET /api/models (22 live models)
         "thinking_mode": "high",         # off | auto | minimal | low | medium | high
         "json_mode": True,
         "images": [image_b64],
     },
-    timeout=90,
+    timeout=240,  # server generation budget is 240s
 )
 payload = resp.json()
 print("Upstream thoughts:", payload.get("thoughts"))
@@ -93,7 +93,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="gemini-2.5-flash-thinking",
+    model="gemini-4-hydrogen",
     reasoning_effort="high",  # minimal | low | medium | high
     messages=[{"role": "user", "content": "Return JSON with status='ok'"}],
     response_format={"type": "json_object"},
@@ -116,7 +116,7 @@ client = anthropic.Anthropic(
 )
 
 msg = client.messages.create(
-    model="gemini-2.5-pro",
+    model="gemini-4-neon",
     max_tokens=4096,
     thinking={"type": "enabled", "budget_tokens": 8192},
     system="Respond concisely.",
@@ -129,10 +129,10 @@ for block in msg.content:
       id: 'gemini',
       title: '05. Google Gemini Native v1beta JSON Standard (with thinkingConfig)',
       endpoints: 'GET /v1beta/models · POST /v1beta/models/{model}:generateContent · :streamGenerateContent',
-      authSummary: 'x-goog-api-key: <APP_PASSWORD> · ?key=<APP_PASSWORD>',
+      authSummary: 'x-goog-api-key: <APP_PASSWORD> header (never put the key in the URL)',
       description:
         'Matches Google Generative Language v1beta REST & GenAI SDK schemas. Supports generationConfig.thinkingConfig (thinkingLevel: MINIMAL/LOW/MEDIUM/HIGH or thinkingBudget) and returns {"text": ..., "thought": true} parts.',
-      snippet: `curl -X POST "${origin}/v1beta/models/gemini-2.5-pro:generateContent" \\
+      snippet: `curl -X POST "${origin}/v1beta/models/gemini-4-neon:generateContent" \\
   -H "x-goog-api-key: YOUR_APP_PASSWORD" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -219,7 +219,7 @@ for block in msg.content:
       </section>
 
       {/* Authentication & Architecture Strip */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0D1320]">
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#0D1320]">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div>
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
@@ -237,7 +237,7 @@ for block in msg.content:
                 x-api-key: &lt;APP_PASSWORD&gt; <span className="text-slate-500">· Anthropic Claude SDK</span>
               </div>
               <div>
-                x-goog-api-key: &lt;APP_PASSWORD&gt; <span className="text-slate-500">· Google GenAI / ?key=</span>
+                x-goog-api-key: &lt;APP_PASSWORD&gt; <span className="text-slate-500">· Google GenAI header</span>
               </div>
             </div>
           </div>
@@ -253,6 +253,43 @@ for block in msg.content:
               <code className="font-mono">GzXR5e</code>) plus temporary image files in <code className="font-mono">finally</code>.
             </p>
           </div>
+        </div>
+      </section>
+
+      {/* Current models + extra APIs */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#0D1320]">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+          Current Models, Socket &amp; Identity APIs
+        </h2>
+        <div className="mt-2 space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+          <p>
+            The model list is live: <code className="font-mono">GET /api/models</code> returns
+            all 22 models the backend currently reports (media, thinking twins and
+            aliases included, nothing hidden), exactly as returned. Use those ids
+            as-is; friendly aliases such as <code className="font-mono">gemini-auto</code> still
+            resolve. Detailed usage in that payload and{' '}
+            <code className="font-mono">?refresh=1</code> require authentication.
+          </p>
+          <p>
+            Generation budget is 240s end to end (queue + upstream): set client
+            timeouts to at least 240 seconds. Streaming endpoints emit deltas
+            incrementally; disconnecting cancels the upstream generation.
+          </p>
+          <p>
+            AI socket: <code className="font-mono">/api/ai/socket</code> (WebSocket, first
+            message <code className="font-mono">{'{"type":"auth","token":"<APP_PASSWORD>"}'}</code>,
+            then <code className="font-mono">generate</code>/<code className="font-mono">cancel</code> messages;
+            HTTP generate stays as fallback). Panel-origin connections must also
+            send an active device token.
+          </p>
+          <p>
+            Identity (Admin session or active panel device token only, never the
+            API key alone): <code className="font-mono">POST /api/nid/start|guess|validate</code>,{' '}
+            <code className="font-mono">POST /api/brn/start|guess|validate</code>,{' '}
+            <code className="font-mono">POST /api/nid/epassport</code> and the
+            number-belongs-to check <code className="font-mono">POST /api/nid/mobile</code>{' '}
+            with <code className="font-mono">{'{"nid","dob","mobile"}'}</code>.
+          </p>
         </div>
       </section>
 
@@ -286,7 +323,7 @@ for block in msg.content:
                 {proto.description}
               </p>
 
-              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
                 Auth: {proto.authSummary}
               </div>
 
@@ -303,7 +340,7 @@ for block in msg.content:
               <button
                 type="button"
                 onClick={() => void handleCopy(proto.id, proto.snippet)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200"
               >
                 {copiedId === proto.id ? (
                   <Check className="h-3.5 w-3.5 text-emerald-500" />

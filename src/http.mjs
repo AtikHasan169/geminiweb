@@ -16,15 +16,53 @@ const EXPOSE_HEADERS = [
   'X-RateLimit-Model-Remaining-RPM',
 ].join(', ');
 
+// Credentialed CORS is narrowed to known browser origins: the panel
+// (atikhasan169.github.io), the bhata site the panel runs on
+// (*.bhata.gov.bd), localhost dummy/dev, and same origin (Playground).
+// Any other Origin gets no Access-Control-Allow-Origin, so browsers
+// block reading the response. Non-browser API clients send no Origin
+// and are unaffected (CORS never applied to them).
+function parseOrigin(origin) {
+  if (!origin || typeof origin !== 'string') return null;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+export function isPanelOrigin(origin) {
+  const url = parseOrigin(origin);
+  if (!url) return false;
+  const host = url.hostname.toLowerCase();
+  return host === 'atikhasan169.github.io'
+    || host === 'bhata.gov.bd'
+    || host.endsWith('.bhata.gov.bd');
+}
+
+export function isAllowedCorsOrigin(origin, reqHost = '') {
+  const url = parseOrigin(origin);
+  if (!url) return false;
+  const host = url.hostname.toLowerCase();
+  if (isPanelOrigin(origin)) return true;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  const hostHeader = String(reqHost || '').toLowerCase();
+  return Boolean(hostHeader) && url.host.toLowerCase() === hostHeader;
+}
+
 export function corsHeaders(req) {
-  const origin = req.headers.origin || '*';
+  const origin = req.headers.origin;
+  const base = { Vary: 'Origin' };
+  if (!origin || !isAllowedCorsOrigin(origin, req.headers.host)) return base;
   return {
+    ...base,
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, x-api-key, x-goog-api-key, X-Admin-Token, X-Prompt, X-Model, X-Thinking-Mode, X-Thinking, X-Json-Mode, X-Temporary, X-Epassport-Key, X-Device-Token, X-Bhata-User-Id, X-Bhata-User-Name, X-Bhata-User-Role, X-Bhata-Username',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, x-api-key, x-goog-api-key, X-Admin-Token, X-Prompt, X-Model, X-Thinking-Mode, X-Thinking, X-Json-Mode, X-Temporary, X-Stream, X-Epassport-Key, X-Device-Token, X-Bhata-User-Id, X-Bhata-User-Name, X-Bhata-User-Role, X-Bhata-Username, X-Bhata-User-Mobile, X-Bhata-Email, X-Bhata-Area, X-Bhata-Union, X-Bhata-Upazila, X-Bhata-District',
     'Access-Control-Expose-Headers': EXPOSE_HEADERS,
-    Vary: 'Origin',
   };
 }
 

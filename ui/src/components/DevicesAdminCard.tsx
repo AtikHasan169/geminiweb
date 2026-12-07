@@ -719,16 +719,16 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
             <table className="w-full min-w-[760px] text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Device / bhata user</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Today</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Yesterday</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">7-day avg</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Best day</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Streak</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Extract/work</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Identity</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap uppercase">Last 7 days</th>
-                  <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Notes</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Device / bhata user</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Today</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Yesterday</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">7-day avg</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Best day</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Streak</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Extract/work</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Identity</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap uppercase">Last 7 days</th>
+                  <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Notes</th>
                 </tr>
               </thead>
               <tbody>
@@ -789,10 +789,10 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       <span className="text-[15px] font-bold tracking-tight break-words text-slate-900 dark:text-slate-100">
                         {device.name}
                       </span>
-                      <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
+                      <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
                         {device.status}
                       </span>
-                      <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
+                      <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold tracking-wide uppercase ${
                         device.online
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
                           : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
@@ -820,15 +820,15 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       <span className="mt-0.5 block text-xs leading-relaxed break-words text-slate-500 dark:text-slate-400">
                         {bhataLabel(device.lastBhataUser)}
                       </span>
-                      <code className="mt-2 inline-block max-w-full rounded-md bg-white px-2 py-1 font-mono text-[11px] break-all text-slate-500 ring-1 ring-slate-200 dark:bg-[#111827] dark:text-slate-400 dark:ring-slate-700">
+                      <code className="mt-2 inline-block max-w-full rounded-md bg-white px-2 py-1 font-mono text-xs break-all text-slate-500 ring-1 ring-slate-200 dark:bg-[#111827] dark:text-slate-400 dark:ring-slate-700">
                         Key {device.keyPrefix}…{device.keyLast4}
                       </code>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
+                      <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold tracking-wide uppercase ${statusBadgeClass(device.status)}`}>
                         {device.status}
                       </span>
-                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold tracking-wide uppercase ${
+                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold tracking-wide uppercase ${
                         device.online
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
                           : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
@@ -851,13 +851,13 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         key={label}
                         className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]"
                       >
-                        <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                        <div className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
                           {label}
                         </div>
                         <div className="mt-0.5 text-xl leading-tight font-bold tabular-nums text-slate-900 dark:text-white">
                           {value}
                         </div>
-                        <div className="mt-0.5 text-[11px] leading-snug break-words text-slate-500 dark:text-slate-400">
+                        <div className="mt-0.5 text-xs leading-snug break-words text-slate-500 dark:text-slate-400">
                           {sub}
                         </div>
                       </div>
@@ -885,7 +885,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       ],
                     ] as [string, string][]).map(([label, value]) => (
                       <div key={label} className="min-w-0">
-                        <dt className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                        <dt className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
                           {label}
                         </dt>
                         <dd className="mt-0.5 font-medium break-words [overflow-wrap:anywhere] text-slate-700 tabular-nums dark:text-slate-200">
@@ -938,7 +938,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                           key={label}
                           className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-[#111827]"
                         >
-                          <dt className="flex items-center justify-between gap-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+                          <dt className="flex items-center justify-between gap-2 text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
                             <span>{label}</span>
                             {revealKey && (
                               <button
@@ -946,7 +946,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                                 aria-label={`${revealed ? 'Hide' : 'Show'} ${label.toLowerCase()}`}
                                 aria-pressed={revealed}
                                 onClick={() => toggleRevealedAccountField(revealKey)}
-                                className="inline-flex min-h-[32px] shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold tracking-normal text-slate-700 normal-case shadow-sm transition-colors hover:border-emerald-400 hover:text-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-400 dark:hover:text-emerald-300"
+                                className="inline-flex min-h-[32px] shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white min-h-[36px] px-2.5 py-1.5 text-xs font-semibold tracking-normal text-slate-700 normal-case shadow-sm transition-colors hover:border-emerald-400 hover:text-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-400 dark:hover:text-emerald-300"
                               >
                                 {revealed ? 'Hide' : 'Show'}
                               </button>
@@ -978,7 +978,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     </summary>
                     <div className="pb-3">
                     <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
                         Updated {formatDate(device.sidebarCountsUpdatedAt)}
                         {device.baseline ? ` · Previous at ${formatDate(device.baseline.at)}` : ''}
                       </span>
@@ -991,13 +991,13 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                             key={key}
                             className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]"
                           >
-                            <div className="text-[11px] leading-snug font-medium break-words text-slate-500 dark:text-slate-400">
+                            <div className="text-xs leading-snug font-medium break-words text-slate-500 dark:text-slate-400">
                               {label}
                             </div>
                             <div className="mt-1 text-lg leading-tight font-bold tabular-nums text-slate-900 dark:text-white">
                               {fmt(device.sidebarCounts?.[key])}
                             </div>
-                            <div className="mt-1 space-y-0.5 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                            <div className="mt-1 space-y-0.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
                               <div>Previous {fmt(device.baseline?.counts[key])}</div>
                               <div
                                 className={
@@ -1069,13 +1069,13 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         <table className="w-full min-w-[640px] text-left text-xs">
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Count</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Previous</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Now</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Before rate/day</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">After rate/day</th>
-                              <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Rate change</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Count</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Previous</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Now</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Change</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Before rate/day</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">After rate/day</th>
+                              <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Rate change</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -1093,7 +1093,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                           </tbody>
                         </table>
                       </div>
-                      <p className="-mt-2 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      <p className="-mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                         Panel rows: previous rate is 0 — there was no bookmarklet before.
                       </p>
 
@@ -1189,7 +1189,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         <button type="submit" disabled={busy !== null} className={smallButtonClass}>
                           Save baseline
                         </button>
-                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                           Day-by-day data before first activation cannot be recovered from
                           sidebar totals alone, so no past daily rows are shown for that period.
                         </p>
@@ -1225,12 +1225,12 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                           <table className="w-full min-w-[720px] text-left text-xs">
                             <thead>
                               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400">
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Date (Dhaka)</th>
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Sidebar counts</th>
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change that day</th>
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Change since activation</th>
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Work / Extract / Identity</th>
-                                <th className="px-3 py-2.5 text-[11px] font-semibold tracking-wide uppercase">Last seen</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Date (Dhaka)</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Sidebar counts</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Change that day</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Change since activation</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Work / Extract / Identity</th>
+                                <th className="px-3 py-2.5 text-xs font-semibold tracking-wide uppercase">Last seen</th>
                               </tr>
                             </thead>
                             <tbody>

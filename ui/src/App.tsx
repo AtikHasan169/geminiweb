@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Activity,
@@ -13,15 +13,23 @@ import {
   ShieldCheck,
   Sun,
 } from 'lucide-react';
-import { DeployGuideView } from './components/DeployGuideView.tsx';
-import { DevicesAdminCard } from './components/DevicesAdminCard.tsx';
-import { EpassportAdminCard } from './components/EpassportAdminCard.tsx';
-import { DocsView } from './components/DocsView.tsx';
 import { LoginGate } from './components/LoginGate.tsx';
 import { MobileNavBar } from './components/MobileNavBar.tsx';
-import { ModelsView } from './components/ModelsView.tsx';
 import { PlaygroundView } from './components/PlaygroundView.tsx';
 import { TopBar } from './components/TopBar.tsx';
+
+// Non-default views load on demand so the first paint does not carry
+// Models/Docs/Deploy/Admin code in the initial bundle.
+const DeployGuideView = lazy(() =>
+  import('./components/DeployGuideView.tsx').then((m) => ({ default: m.DeployGuideView })));
+const DevicesAdminCard = lazy(() =>
+  import('./components/DevicesAdminCard.tsx').then((m) => ({ default: m.DevicesAdminCard })));
+const EpassportAdminCard = lazy(() =>
+  import('./components/EpassportAdminCard.tsx').then((m) => ({ default: m.EpassportAdminCard })));
+const DocsView = lazy(() =>
+  import('./components/DocsView.tsx').then((m) => ({ default: m.DocsView })));
+const ModelsView = lazy(() =>
+  import('./components/ModelsView.tsx').then((m) => ({ default: m.ModelsView })));
 import type {
   AuthStatus,
   CookieStatus,
@@ -46,10 +54,14 @@ function parseViewValue(value: string | null | undefined): StudioView | null {
 }
 
 // Refresh must land back on the page that was open (Admin included), not
-// always on the playground: URL hash first, then ?view=, then the last
-// view this browser used.
+// always on the playground: /admin path first, then URL hash, ?view=,
+// then the last view this browser used.
 function readInitialView(): StudioView {
   try {
+    if (window.location.pathname === '/admin'
+      || window.location.pathname.startsWith('/admin/')) {
+      return 'admin';
+    }
     const searchParams = new URLSearchParams(window.location.search);
     return (
       parseViewValue(window.location.hash) ||
@@ -361,6 +373,24 @@ export default function App() {
     [adminToken],
   );
 
+  // Credential refs keep fetchUsage/fetchModels stable (no auth-effect
+  // loops when the sliding token rotates) while still sending the
+  // current login/API key: detailed usage and models refresh are
+  // authenticated-only now.
+  const adminTokenRef = useRef<string | null>(adminToken);
+  adminTokenRef.current = adminToken;
+  const apiKeyRef = useRef(apiKeyInput);
+  apiKeyRef.current = apiKeyInput;
+  const buildApiHeaders = useCallback(
+    (tokenOverride?: string | null): Record<string, string> => {
+      const token = tokenOverride ?? adminTokenRef.current;
+      if (token) return { Authorization: `Bearer ${token}` };
+      const key = apiKeyRef.current.trim();
+      return key ? { 'X-API-Key': key } : {};
+    },
+    [],
+  );
+
   const syncUsageFormFromSnapshot = useCallback((snap: UsageSnapshot) => {
     setUsageSnapshot((prev) => (prev && sameJson(prev, snap) ? prev : snap));
     setLimitsEnabled(Boolean(snap.config.enabled));
@@ -388,9 +418,11 @@ export default function App() {
   }, []);
 
   const fetchUsageSnapshot = useCallback(
-    async (syncFormInputs = true) => {
+    async (syncFormInputs = true, tokenOverride?: string | null) => {
       try {
-        const res = await fetch('/api/usage');
+        const res = await fetch('/api/usage', {
+          headers: buildApiHeaders(tokenOverride),
+        });
         if (!res.ok) return;
         const snap = (await res.json()) as UsageSnapshot;
         if (snap && snap.config) {
@@ -403,7 +435,7 @@ export default function App() {
         // Ignore transient error
       }
     },
-    [mergeLiveUsageIntoModels, syncUsageFormFromSnapshot],
+    [buildApiHeaders, mergeLiveUsageIntoModels, syncUsageFormFromSnapshot],
   );
 
   const modelsFetchInFlight = useRef<Promise<void> | null>(null);
@@ -431,7 +463,7 @@ export default function App() {
         try {
           const res = await fetch(
             forceRefresh ? `/api/models?refresh=1&_=${Date.now()}` : '/api/models',
-            { cache: 'no-store' },
+            { cache: 'no-store', headers: buildApiHeaders() },
           );
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = (await res.json()) as ModelsResponse;
@@ -469,7 +501,7 @@ export default function App() {
       modelsFetchInFlight.current = run;
       return run;
     },
-    [syncUsageFormFromSnapshot],
+    [buildApiHeaders, syncUsageFormFromSnapshot],
   );
 
   const refreshCookieStatus = useCallback(
@@ -534,21 +566,24 @@ export default function App() {
         setAuthLoaded(true);
       });
     void fetchModels(false);
-    void fetchUsageSnapshot(true);
-  }, [fetchModels, fetchUsageSnapshot, handleUnauthorized, refreshCookieStatus, updateAdminToken]);
+  }, [fetchModels, handleUnauthorized, refreshCookieStatus, updateAdminToken]);
 
+  // Usage polling only when it is shown (Models/Admin) and a
+  // credential exists to read it with; no background polling on
+  // Playground/Docs/Deploy or while logged out.
+  const usageVisible = activeView === 'models' || activeView === 'admin';
+  const usageCredentialReady = Boolean(adminToken || apiKeyInput.trim())
+    || (authLoaded && !authState.authRequired);
   useEffect(() => {
+    if (!usageVisible || !usageCredentialReady) return undefined;
+    void fetchUsageSnapshot(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void fetchUsageSnapshot(false);
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [fetchUsageSnapshot]);
-
-  useEffect(() => {
-    void fetchUsageSnapshot(false);
-  }, [activeView, fetchUsageSnapshot]);
+  }, [usageVisible, usageCredentialReady, fetchUsageSnapshot]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -921,7 +956,8 @@ export default function App() {
     updateAdminToken(nextToken);
     setAuthState((prev) => ({ ...prev, authRequired: true, authenticated: true }));
     void refreshCookieStatus(nextToken);
-    void fetchUsageSnapshot();
+    void fetchUsageSnapshot(true, nextToken);
+    void fetchModels(false);
   }
 
   function getAdminSnippet(tab: SnippetTab): string {
@@ -1022,7 +1058,7 @@ for block in msg.content:
   const tpdRatio = tpdLimitInput > 0 ? Math.min(1, gTokDay / tpdLimitInput) : 0;
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-slate-100/70 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
         activeView={activeView}
         onSelectView={selectView}
@@ -1048,18 +1084,18 @@ for block in msg.content:
         }
       />
 
-      <main className="mx-auto max-w-[1400px] space-y-4 px-3.5 py-4 pb-24 sm:px-4 md:space-y-6 md:px-6 md:py-6 md:pb-8">
+      <main className="mx-auto max-w-[1440px] space-y-5 px-3.5 py-5 pb-28 sm:px-5 md:space-y-7 md:px-6 md:py-8 lg:pb-10">
         {/* Workspace Toolbar Header */}
-        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-4 md:gap-4 dark:border-slate-800">
+        <div className="flex flex-wrap items-end justify-between gap-4 pb-1 md:gap-6">
           <div className="min-w-0">
-            <h1 className="text-lg font-bold tracking-tight text-balance text-slate-900 sm:text-xl dark:text-white">
+            <h1 className="text-2xl font-extrabold tracking-tight text-balance text-slate-950 sm:text-3xl dark:text-white">
               {meta.title}
             </h1>
-            <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-500 sm:text-[13px] dark:text-slate-400">{meta.subtitle}</p>
+            <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <span className="max-w-full rounded-full border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] leading-relaxed break-words text-slate-600 shadow-sm dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300">
+            <span className="max-w-full rounded-full border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs leading-relaxed break-words text-slate-600 shadow-sm dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300">
               {statusLabel}
             </span>
 
@@ -1120,6 +1156,7 @@ for block in msg.content:
         )}
 
         {activeView === 'models' && (
+          <Suspense fallback={null}>
           <ModelsView
             models={models}
             liveDiscovered={liveDiscovered}
@@ -1129,17 +1166,22 @@ for block in msg.content:
             onRefresh={() => void fetchModels(true)}
             onTestModel={(preset, modelId) => openInPlayground(preset, modelId)}
           />
+          </Suspense>
         )}
 
         {activeView === 'docs' && (
-          <DocsView onOpenInPlayground={(preset) => openInPlayground(preset)} />
+          <Suspense fallback={null}>
+            <DocsView onOpenInPlayground={(preset) => openInPlayground(preset)} />
+          </Suspense>
         )}
 
         {activeView === 'deploy' &&
           (isAdminLocked ? (
             <LoginGate onSuccess={handleLoginSuccess} />
           ) : (
-            <DeployGuideView adminToken={adminToken} />
+            <Suspense fallback={null}>
+              <DeployGuideView adminToken={adminToken} />
+            </Suspense>
           ))}
 
         {activeView === 'admin' &&
@@ -1171,7 +1213,7 @@ for block in msg.content:
                 </div>
               )}
 
-              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
                     <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
@@ -1384,18 +1426,22 @@ for block in msg.content:
                 </form>
               </section>
 
-              <EpassportAdminCard
-                adminToken={adminToken}
-                onUnauthorized={handleUnauthorized}
-              />
+              <Suspense fallback={null}>
+                <EpassportAdminCard
+                  adminToken={adminToken}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </Suspense>
 
-              <DevicesAdminCard
-                adminToken={adminToken}
-                onUnauthorized={handleUnauthorized}
-              />
+              <Suspense fallback={null}>
+                <DevicesAdminCard
+                  adminToken={adminToken}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </Suspense>
 
               {/* Gateway Rate Limits & Per-Model Usage Quotas */}
-              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
                     <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
@@ -1711,7 +1757,7 @@ for block in msg.content:
                 </form>
               </section>
 
-              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">

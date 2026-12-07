@@ -181,7 +181,7 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
 
     // Open basics stay open.
     assert.equal((await call('GET', '/api/health')).status, 200);
-    assert.equal((await call('GET', '/api/usage')).status, 200);
+    assert.equal((await call('GET', '/api/usage')).status, 401); // detailed usage is authenticated now
     const authStatus = await call('GET', '/api/auth/status');
     assert.equal(authStatus.status, 200);
     assert.equal(authStatus.json.authRequired, true);

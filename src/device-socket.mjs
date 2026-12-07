@@ -20,6 +20,7 @@
 // view — no tokens, keys, or citizen data beyond what Admin already
 // shows (sensitive account fields stay masked in the UI).
 import crypto from 'node:crypto';
+import { isAllowedCorsOrigin } from './http.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_PAYLOAD = 64 * 1024;
@@ -180,18 +181,14 @@ export class WsFrameParser {
   }
 }
 
-// Origin allowlist: the panel iframe origin, dummy/localhost, and
-// same-origin Admin. Anything else is rejected before the upgrade.
+// Origin allowlist: the panel origins (github.io + *.bhata.gov.bd),
+// dummy/localhost, and same-origin Admin — the same set as
+// credentialed CORS. Anything else (or no Origin) is rejected
+// before the upgrade.
 export function wsOriginAllowed(req) {
   const origin = req.headers && req.headers.origin;
   if (!origin) return false;
-  let url;
-  try { url = new URL(String(origin)); } catch { return false; }
-  const host = url.hostname.toLowerCase();
-  if (host === 'atikhasan169.github.io') return true;
-  if (host === 'localhost' || host === '127.0.0.1') return true;
-  const reqHost = String((req.headers && req.headers.host) || '').toLowerCase();
-  return Boolean(reqHost) && url.host.toLowerCase() === reqHost;
+  return isAllowedCorsOrigin(String(origin), req.headers.host);
 }
 
 export function createDeviceSocketHub(options = {}) {

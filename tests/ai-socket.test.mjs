@@ -113,7 +113,7 @@ async function makeWorld(overrides = {}) {
 }
 
 // Minimal raw WebSocket client: HTTP upgrade + masked frames.
-function wsClient(port, { origin = 'https://atikhasan169.github.io' } = {}) {
+function wsClient(port, { origin = 'http://localhost:5173' } = {}) {
   return new Promise((resolve, reject) => {
     const key = crypto.randomBytes(16).toString('base64');
     const socket = net.connect(port, '127.0.0.1');

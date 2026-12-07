@@ -86,7 +86,7 @@ function ResultRows({ rows }: { rows: Array<[string, string]> }) {
     <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
       {shown.map(([label, value]) => (
         <div key={label} className="flex flex-col">
-          <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+          <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
             {label}
           </dt>
           <dd className="break-words text-sm text-slate-900 dark:text-slate-100">{value}</dd>
@@ -125,7 +125,7 @@ function ResultPanel({
       </div>
       <ResultRows rows={rows} />
       <details className="group mt-2">
-        <summary className="cursor-pointer select-none py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200">
+        <summary className="cursor-pointer select-none py-1 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200">
           Raw response
         </summary>
         <pre className="mt-2 max-h-[320px] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100 dark:bg-black/60">

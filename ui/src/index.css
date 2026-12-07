@@ -16,8 +16,37 @@
 
   body {
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    font-size: 15px;
+    line-height: 1.55;
+    letter-spacing: -0.006em;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  /* One visible keyboard focus treatment everywhere. */
+  :focus-visible {
+    outline: 2px solid rgb(5 150 105);
+    outline-offset: 2px;
+  }
+
+  .dark :focus-visible {
+    outline-color: rgb(52 211 153);
+  }
+
+  /* Tablet/mobile: 16px form text stops focus zoom and reads better. */
+  @media (max-width: 767px) {
+    input, textarea, select {
+      font-size: 16px;
+    }
   }
 
   code,
@@ -48,4 +77,17 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Reduced motion: no animation/transition/smooth-scroll for users
+   who ask the OS for it (spinners become static, still visible). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

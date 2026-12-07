@@ -150,7 +150,7 @@ export function SyntaxCodeBlock({
             {showLineNumbers && (
               <span
                 aria-hidden="true"
-                className="w-9 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-slate-400 dark:text-slate-600"
+                className="w-9 shrink-0 select-none pr-3 text-right text-xs tabular-nums text-slate-400 dark:text-slate-600"
               >
                 {index + 1}
               </span>

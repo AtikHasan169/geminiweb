@@ -169,7 +169,7 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
     for (let i = 0; i < imageItems.length; i++) {
       const item = imageItems[i];
       if (typeof item === 'string' && !item.trim()) continue;
-      const img = await stageFlexibleImage(item, i + 1);
+      const img = await stageFlexibleImage(item, i + 1, { signal: meta.signal });
       imageBytes += img.bytes;
       if (imageBytes > MAX_TOTAL_BYTES) {
         throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
@@ -242,7 +242,7 @@ export async function parseGenerateInput(req, contentType, rawBody, meta = {}, f
       out.images.push({ mime: ctype, base64: raw.toString('base64'), bytes: raw.length });
     } else if (typeof item === 'string' && item.trim()) {
       imgIdx += 1;
-      const img = await stageFlexibleImage(item.trim(), imgIdx);
+      const img = await stageFlexibleImage(item.trim(), imgIdx, { signal: meta.signal });
       imageBytes += img.bytes;
       if (imageBytes > MAX_TOTAL_BYTES) {
         throw httpError(413, 'Total upload payload exceeds 20 MB limit.');
@@ -653,6 +653,190 @@ export async function runStatelessGenerate({
 }
 
 // ---------------------------------------------------------------------------
+// True incremental streaming for the protocol endpoints: upstream SSE
+// deltas are forwarded to onDelta as they arrive (the old protocol
+// handlers generated in full, then faked one chunk). Disconnect
+// (signal abort) cancels the upstream read and releases the backend
+// slot. An inner[31] failure frame before any delta retries once,
+// then once on the fallback model, like the non-stream path; after
+// deltas have flowed an error is reported, never silently restarted.
+// No new timeout is added: binaryChatStream keeps the existing
+// time-to-headers budget and streams may run while data flows.
+// ---------------------------------------------------------------------------
+export async function consumeUpstreamSse(response, { signal = null, onDelta } = {}) {
+  if (!response || !response.body) {
+    throw httpError(502, 'Upstream stream had no body.', { code: 'GENERATION_ERROR' });
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const onAbort = () => { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } };
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  let buffer = '';
+  let terminal = false;
+  let text = '';
+  let thoughts = '';
+  const processBlock = (block) => {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    const data = dataLines.join('\n');
+    if (!data) return false;
+    if (data === '[DONE]') return true;
+    let parsed = null;
+    try { parsed = JSON.parse(data); } catch { return false; }
+    if (parsed && parsed.error) {
+      const upstream = parsed.error;
+      const message = typeof upstream === 'string'
+        ? upstream
+        : String(upstream.message || 'Generation failed.');
+      throw httpError(
+        Number.isInteger(upstream.status) ? upstream.status : 502,
+        message,
+        { code: typeof upstream.code === 'string' && upstream.code ? upstream.code : 'GENERATION_ERROR' },
+      );
+    }
+    const choice = parsed?.choices?.[0];
+    const delta = choice?.delta || {};
+    const dText = typeof delta.content === 'string' ? delta.content : '';
+    const dThoughts = typeof delta.reasoning_content === 'string'
+      ? delta.reasoning_content : '';
+    if (dText || dThoughts) {
+      text += dText;
+      thoughts += dThoughts;
+      if (onDelta) onDelta({ text: dText, thoughts: dThoughts });
+    }
+    return choice?.finish_reason !== null && choice?.finish_reason !== undefined;
+  };
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (block.trim() && processBlock(block)) { terminal = true; break; }
+      }
+      if (terminal) break;
+    }
+    if (!terminal && !signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) processBlock(buffer.trim());
+    }
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    if (terminal || signal?.aborted) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return { text, thoughts };
+}
+
+export async function runStatelessGenerateStream({
+  prompt,
+  images = [],
+  requestedModel,
+  thinkingMode,
+  legacyThinking = null,
+  jsonMode = false,
+  jsonSchema = null,
+  temporary = null,
+  liveModels = [],
+  signal = null,
+  onStart = null,
+  onDelta = null,
+  onStage = null,
+}) {
+  let effectivePrompt = prompt;
+  if (jsonMode) {
+    const schemaNote = jsonSchema
+      ? `Match this JSON Schema strictly:\n${JSON.stringify(jsonSchema)}`
+      : 'Return a single valid JSON object or array.';
+    effectivePrompt =
+      'Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.\n' +
+      `${schemaNote}\n\n${prompt}`;
+  }
+  const target = selectTargetModel(requestedModel, thinkingMode, legacyThinking, liveModels);
+  const { id: binaryModelId, reasoningEffort } = binaryModelFor(
+    target.model, target.mode, null, target.thinkingEnabled,
+  );
+  const isTemporary = temporary !== null && temporary !== undefined
+    ? Boolean(temporary) : DEFAULT_TEMPORARY;
+  const info = {
+    model: target.activeModel,
+    thinking_mode: target.mode,
+    thinking_enabled: target.thinkingEnabled,
+    temporary: isTemporary,
+  };
+  if (onStart) onStart(info);
+
+  let emitted = false;
+  const attempt = async (modelId, effort) => {
+    const response = await binaryChatStream({
+      modelId,
+      reasoningEffort: effort,
+      messages: openAIMessages(effectivePrompt, images),
+      jsonMode,
+      jsonSchema,
+      signal,
+      onStage,
+    });
+    return consumeUpstreamSse(response, {
+      signal,
+      onDelta: (delta) => {
+        emitted = true;
+        if (onDelta) onDelta(delta);
+      },
+    });
+  };
+  const baseId = String(binaryModelId || '').replace(/-thinking(-medium)?$/, '');
+  let fallbackModel = null;
+  const fallbackFn = baseId && baseId !== FALLBACK_BINARY_MODEL
+    ? async () => {
+      if (emitted) {
+        throw httpError(502, 'Gemini returned a failure reply mid-stream.', {
+          code: 'UPSTREAM_FAILURE_REPLY',
+        });
+      }
+      const out = await attempt(FALLBACK_BINARY_MODEL, 'none');
+      fallbackModel = FALLBACK_BINARY_MODEL;
+      return out;
+    }
+    : null;
+  let attempts = 0;
+  const { text, thoughts } = await withUpstreamRetry(
+    async () => {
+      attempts += 1;
+      if (attempts > 1 && emitted) {
+        // Deltas already reached the client: never restart silently.
+        throw httpError(502, 'Gemini returned a failure reply (inner[31] set) mid-stream.', {
+          code: 'UPSTREAM_FAILURE_REPLY',
+        });
+      }
+      return attempt(binaryModelId, reasoningEffort);
+    },
+    fallbackFn,
+  );
+  scheduleBackendStateBackup('generate');
+  return {
+    text,
+    thoughts,
+    model: fallbackModel || target.activeModel,
+    thinking_mode: target.mode,
+    thinking_enabled: fallbackModel ? false : target.thinkingEnabled,
+    temporary: isTemporary,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Gateway /api/generate and /api/generate/fast
 // ---------------------------------------------------------------------------
 export async function handleGenerate(parsed, { fast = false, liveModels = [], signal = null, onReserved = null, onStage = null } = {}) {
@@ -742,7 +926,7 @@ export async function handleGenerateStream(parsed, { fast = false, liveModels = 
 // ---------------------------------------------------------------------------
 // Protocol prompt extraction (geminiwebapi flattening rules)
 // ---------------------------------------------------------------------------
-export async function extractOpenAIPrompt(body) {
+export async function extractOpenAIPrompt(body, { signal = null } = {}) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const segments = [];
   const images = [];
@@ -767,7 +951,7 @@ export async function extractOpenAIPrompt(body) {
             ? part.image_url : String(part.image_url.url || '');
           if (urlVal) {
             imgIdx += 1;
-            images.push(await stageImageUrl(urlVal, imgIdx));
+            images.push(await stageImageUrl(urlVal, imgIdx, { signal }));
           }
         }
       }
@@ -780,7 +964,7 @@ export async function extractOpenAIPrompt(body) {
   return { prompt: segments.join('\n\n').trim(), images };
 }
 
-export async function extractClaudePrompt(body, { withImages = true } = {}) {
+export async function extractClaudePrompt(body, { withImages = true, signal = null } = {}) {
   const segments = [];
   const images = [];
   let imgIdx = 0;
@@ -817,7 +1001,7 @@ export async function extractClaudePrompt(body, { withImages = true } = {}) {
               String(src.data), String(src.media_type || 'image/jpeg'), imgIdx,
             ));
           } else if (src.type === 'url' && src.url) {
-            images.push(await stageImageUrl(String(src.url), imgIdx));
+            images.push(await stageImageUrl(String(src.url), imgIdx, { signal }));
           } else {
             imgIdx -= 1;
           }
@@ -844,7 +1028,7 @@ export async function extractClaudePrompt(body, { withImages = true } = {}) {
   return { prompt: segments.join('\n\n').trim(), images };
 }
 
-export async function extractGeminiPrompt(body) {
+export async function extractGeminiPrompt(body, { signal = null } = {}) {
   const contents = Array.isArray(body.contents) ? body.contents : [];
   const segments = [];
   const images = [];
@@ -878,7 +1062,7 @@ export async function extractGeminiPrompt(body) {
         const uri = String(fileData.fileUri || fileData.file_uri || '');
         if (uri.startsWith('http://') || uri.startsWith('https://')) {
           imgIdx += 1;
-          images.push(await stageImageUrl(uri, imgIdx));
+          images.push(await stageImageUrl(uri, imgIdx, { signal }));
         }
       }
     }

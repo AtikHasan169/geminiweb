@@ -8,7 +8,10 @@
 // like HTTP. A present deviceToken must additionally be a valid
 // ACTIVE device token (deviceValidateToken: off/expired/replaced
 // devices are rejected, unlike the device-presence socket which
-// keeps them connected blocked for the unblock push).
+// keeps them connected blocked for the unblock push). Panel-origin
+// connections (github.io / *.bhata.gov.bd) must present one —
+// omitting it there is the device-off bypass; same-origin
+// Playground and non-panel API clients are not device-gated.
 //
 // Generate: {type:'generate', id, fast, model, prompt, messages?,
 // thinking_mode, thinking, json_mode, json_schema, temporary,
@@ -48,6 +51,7 @@ import {
   parseGenerateInput,
 } from './generate.mjs';
 import { estimateTokens, usage } from './usage.mjs';
+import { isPanelOrigin } from './http.mjs';
 
 // Base64 inflates a 20 MB image to ~26.7 MB of JSON; leave headroom
 // for the prompt/fields around it.
@@ -440,6 +444,7 @@ export function createAiSocketHub(options = {}) {
       maxPayload: AI_SOCKET_MAX_PAYLOAD,
     });
     const conn = {
+      origin: headers.origin || '',
       authed: false,
       authPending: false,
       queued: [],
@@ -504,6 +509,11 @@ export function createAiSocketHub(options = {}) {
       } catch { tokenOk = false; }
       if (!tokenOk) { authError('unauthorized'); return; }
       const deviceToken = message.deviceToken;
+      if ((deviceToken === undefined || deviceToken === null || deviceToken === '')
+        && isPanelOrigin(conn.origin)) {
+        authError('device_required');
+        return;
+      }
       if (deviceToken !== undefined && deviceToken !== null && deviceToken !== '') {
         if (typeof deviceToken !== 'string') { authError('token_invalid'); return; }
         if (!validateDeviceToken) { authError('store_unavailable'); return; }

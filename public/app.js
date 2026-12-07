@@ -18,7 +18,7 @@ Rules:
   }
 
   const state = {
-    view: "test",
+    view: window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/") ? "admin" : "test",
     authRequired: false,
     authenticated: true,
     adminToken: null,
@@ -162,7 +162,7 @@ Rules:
     const generateUrl = `${origin}/api/generate`;
     const openaiBase = `${origin}/v1`;
     if (tab === "python") {
-      return `import requests\n\nresp = requests.post(\n    "${generateUrl}",\n    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},\n    data={"prompt": "Describe this image", "model": "gemini-auto", "json_mode": "true"},\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json()["text"])`;
+      return `import requests\n\nresp = requests.post(\n    "${generateUrl}",\n    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},\n    data={"prompt": "Describe this image", "model": "gemini-auto", "json_mode": "true"},\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=240,\n)\nresp.raise_for_status()\nprint(resp.json()["text"])`;
     }
     if (tab === "openai") {
       return `from openai import OpenAI\n\nclient = OpenAI(base_url="${openaiBase}", api_key="YOUR_APP_PASSWORD")\nresp = client.chat.completions.create(\n    model="gemini-auto",\n    messages=[{"role": "user", "content": "Return JSON with status=ok"}],\n    response_format={"type": "json_object"},\n)\nprint(resp.choices[0].message.content)`;
@@ -184,7 +184,7 @@ Rules:
 
   async function refreshModels(force = false) {
     try {
-      const res = await fetch(force ? "/api/models?refresh=1" : "/api/models");
+      const res = await fetch(force ? "/api/models?refresh=1" : "/api/models", { headers: adminHeaders() });
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.models) && data.models.length > 0) {

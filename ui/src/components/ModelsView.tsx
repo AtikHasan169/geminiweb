@@ -155,7 +155,7 @@ export function ModelsView({
               style={{ width: `${Math.max(2, Math.round(globalReqRatio * 100))}%` }}
             />
           </div>
-          <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+          <div className="mt-1.5 flex items-center justify-between font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
             <span>
               RPM: {usageSnapshot?.global.requestsThisMinute ?? 0}/
               {usageSnapshot?.config.rpmLimit || '∞'}
@@ -280,16 +280,16 @@ export function ModelsView({
                           {model.displayName}
                         </div>
                       </div>
-                      <span className="shrink-0 font-mono text-[11px] uppercase text-slate-500 dark:text-slate-400">
+                      <span className="shrink-0 font-mono text-xs uppercase text-slate-500 dark:text-slate-400">
                         {model.category}
                       </span>
                     </div>
                     {model.description && (
-                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                         {model.description}
                       </p>
                     )}
-                    <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
                       {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'}
                       {model.upstreamModelId ? ` · hex=${model.upstreamModelId}` : ''}
                       {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
@@ -300,7 +300,7 @@ export function ModelsView({
 
                     {/* Mobile Usage & Quota Progress Bar */}
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-[#090D16]">
-                      <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between font-mono text-xs tabular-nums">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">
                           Daily: {reqToday} / {rpdLimit > 0 ? rpdLimit : '∞'} req
                         </span>
@@ -395,7 +395,7 @@ export function ModelsView({
                         <td className="px-5 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                           <div>{model.id}</div>
                           {model.upstreamModelId && (
-                            <div className="mt-0.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                            <div className="mt-0.5 text-xs font-normal text-slate-500 dark:text-slate-400">
                               hex: {model.upstreamModelId}
                               {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
                             </div>
@@ -406,12 +406,12 @@ export function ModelsView({
                             {model.displayName}
                           </div>
                           {model.description && (
-                            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                               {model.description}
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                        <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                           <div className="font-sans text-xs font-medium text-slate-800 dark:text-slate-200">
                             {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'} ·{' '}
                             <span className="uppercase">{model.category}</span>
@@ -421,7 +421,7 @@ export function ModelsView({
                             {model.defaultThinkingMode || 'auto'})
                           </div>
                         </td>
-                        <td className="min-w-[210px] px-4 py-3 font-mono text-[11px] tabular-nums">
+                        <td className="min-w-[210px] px-4 py-3 font-mono text-xs tabular-nums">
                           <div className="flex items-center justify-between text-slate-800 dark:text-slate-200">
                             <span className="font-semibold">
                               {reqToday} / {rpdLimit > 0 ? rpdLimit : '∞'} day
@@ -436,7 +436,7 @@ export function ModelsView({
                               style={{ width: `${Math.max(2, Math.round(ratio * 100))}%` }}
                             />
                           </div>
-                          <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                          <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                             <span>
                               RPM: {reqMin}/{rpmLimit > 0 ? rpmLimit : '∞'}
                             </span>
@@ -448,7 +448,7 @@ export function ModelsView({
                             <button
                               type="button"
                               onClick={() => onTestModel('multipart', model.id)}
-                              className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               <Play className="h-3 w-3" />
                               <span>Multipart</span>
@@ -456,21 +456,21 @@ export function ModelsView({
                             <button
                               type="button"
                               onClick={() => onTestModel('openai', model.id)}
-                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               OpenAI
                             </button>
                             <button
                               type="button"
                               onClick={() => onTestModel('claude', model.id)}
-                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               Claude
                             </button>
                             <button
                               type="button"
                               onClick={() => onTestModel('gemini', model.id)}
-                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                              className="inline-flex min-h-[36px] items-center whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                             >
                               Gemini
                             </button>
@@ -512,7 +512,7 @@ export function ModelsView({
                   key={tabKey}
                   type="button"
                   onClick={() => setSchemaTab(tabKey)}
-                  className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors sm:min-h-0 ${
+                  className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-mono text-xs font-semibold transition-colors sm:min-h-0 ${
                     schemaTab === tabKey
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'

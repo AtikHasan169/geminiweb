@@ -14,30 +14,48 @@ whole point — the Python reimplementation's image path hangs.
 |---|---|
 | `GET /` | Playground dashboard (model picker, chat, photo attach, streaming, API key field, admin, docs) |
 | `GET /api/health` | `{status, maxUploadBytes, maxSingleFileBytes}` |
-| `GET /api/models` | Model catalog (friendly IDs, live-discovered flag, usage) |
+| `GET /api/models` | All 22 live backend models exactly as returned (nothing hidden). Public list carries no usage/account slot; detailed usage + `?refresh=1` require auth |
 | `POST /api/generate`, `POST /api/generate/fast` | Gateway generate — JSON, multipart, or raw image body. `"stream": true` returns SSE (unlike geminiwebapi, where the flag was ignored). |
 | `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible (stream supported) |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /claude/v1/models` | Claude-compatible (stream supported) |
 | `GET/POST /v1beta/models…`, `GET/POST /gemini/v1beta/models…` | Gemini-native `:generateContent` / `:streamGenerateContent` |
-| `POST /api/login`, `GET /api/auth/status`, `POST /api/logout` | Password login (12 h HMAC session cookie) |
+| `POST /api/login`, `GET /api/auth/status`, `POST /api/logout` | Password login (30-day sliding HMAC session; per-IP brute-force throttle; logout revokes the presented token) |
 | `GET/POST/DELETE /api/admin/cookies`, `POST /api/admin/cookies/refresh` | Google cookie admin (paste full cookie header + authuser; the backend validates it live) |
-| `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot, limits config, reset |
+| `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot (auth required), limits config, reset |
 | `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
 | `GET /api/nid/health`, `POST /api/nid/start\|guess\|validate`, `GET /api/brn/health`, `POST /api/brn/start\|guess\|validate` | NID/BRN identity check (Admin session or valid panel `x-device-token` only; stateless HMAC sessions, OCR via the wrapper itself) |
 | `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values) |
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
+| `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
+| `WS /api/ai/socket` | AI generation socket (first-message auth: API key / admin session, plus active device token from panel origins; HTTP generate remains the fallback) |
+| `WS /api/device/socket` | Live Admin Devices presence/control socket (first-message auth) |
+| `POST /api/device/status` | Device status with bhata identity + sidebar counts in the JSON body (PII out of the URL; legacy GET query form kept as compat fallback) |
 
 Auth: `APP_PASSWORD` is the API/panel key (`Authorization: Bearer`,
-`X-API-Key` / `x-goog-api-key`, `?key=`) for generate/models only — it
-does not unlock Identity Check. `ADMIN_PASSWORD` is the Admin login
+`X-API-Key` / `x-goog-api-key` headers) for generate/models only — it
+does not unlock Identity Check. `?key=` is deprecated: it now
+authenticates the API key only, never Admin, so put the key in a
+header instead of the URL. `ADMIN_PASSWORD` is the Admin login
 (`POST /api/login` → `gateway_session` cookie / session token, also
 accepted as `X-Admin-Token`); an admin session can also use the API
 and website Identity Check. Identity endpoints accept only that admin
-session or a valid active panel `x-device-token`. When
-`ADMIN_PASSWORD` is unset the API key still opens Admin (legacy) and
-`/api/auth/status` + the Admin UI warn to set it.
+session or a valid active panel `x-device-token`, and are rate
+limited per device/admin. Panel-origin generation
+(atikhasan169.github.io / *.bhata.gov.bd) requires an active device
+token; same-origin Playground and non-browser API-key clients are
+not device-gated. Credentialed CORS is limited to those panel
+origins, localhost, and same origin. When `ADMIN_PASSWORD` is unset
+the API key still opens Admin (legacy) and `/api/auth/status` + the
+Admin UI warn to set it.
+
+Generation budget is 240s end to end (queue + upstream): set client
+timeouts to at least 240 seconds. Protocol streaming
+(OpenAI/Claude/Gemini) emits deltas incrementally, and a client
+disconnect cancels the upstream generation. Remote image URLs are
+SSRF-guarded (private/localhost/metadata targets blocked, redirects
+revalidated, 20 MB streaming cap).
 
 ## e-Passport NID check
 
@@ -136,14 +154,17 @@ Never commit real values for any of these.
 
 ## Models
 
-Friendly IDs (same as geminiwebapi): `gemini-3.6-flash` (default),
-`gemini-auto`, `gemini-3.5-flash-lite`, `gemini-4-hydrogen`,
-`gemini-4-neon`, `gemini-4-carbon`, plus compat aliases
+`GET /api/models` shows all 22 models the backend currently reports,
+exactly as returned — media-special, thinking twins, everything;
+nothing is filtered or hidden, and the name is the id. Use those ids
+as-is. Friendly aliases still resolve when generating
+(`gemini-auto`, `gemini-3.6-flash` default, `gemini-3.5-flash-lite`,
+`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, compat
 `gemini-2.5-flash` → 3.6 Flash, `gemini-3.0-flash` → 4 Hydrogen,
-`gemini-2.5-pro` → 4 Neon, `gemini-3.0-pro` → 4 Carbon (by design), and
-the live-picker pins `gemini-everyday-help` → Hydrogen,
-`gemini-deeper-analysis-neon` → Neon,
-`gemini-code-and-complex-work-carbon` → Carbon.
+`gemini-2.5-pro` → 4 Neon, `gemini-3.0-pro` → 4 Carbon, live-picker
+pins `gemini-everyday-help`, `gemini-deeper-analysis-neon`,
+`gemini-code-and-complex-work-carbon`). When the backend list is
+unavailable the friendly catalog is the fallback.
 
 ## Run locally
 
@@ -207,10 +228,12 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/backend-state.mjs` — backend DB (`gemini.db`) MongoDB snapshot: cold-start restore into ephemeral storage before spawn, background write-back of rotations
 - `src/generate.mjs` — gateway + OpenAI/Claude/Gemini protocol translation
 - `src/images.mjs` — image input normalisation, multipart parsing
-- `src/identity.mjs` — NID/BRN start/guess/validate, HMAC session blobs
+- `src/identity.mjs` — NID/BRN start/guess/validate, AES-256-GCM encrypted session blobs, one OCR guess per session
 - `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
 - `src/devices.mjs` — activation-key device control + bhata progress/daily stats (MongoDB `bookmarklet_devices`)
-- `src/http.mjs` — small HTTP helpers
+- `src/http.mjs` — small HTTP helpers, narrowed credentialed CORS
+- `src/rate-limit.mjs` — per-actor fixed-window limiter (identity/mobile/e-Passport)
+- `src/ai-socket.mjs` / `src/device-socket.mjs` — AI generation socket / live Admin Devices socket
 - `ui/` — React studio interface (Vite + Tailwind; `npm run build:ui` → `dist/`, built in the Dockerfile and served at `/`)
 - `public/` — static fallback interface, served only when `dist/` has not been built
 - `scripts/download-binary.mjs` — binary download (build-time + fallback)

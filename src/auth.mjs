@@ -7,9 +7,14 @@
 // Session: original geminiweb HMAC-signed `issuedAtMs.nonce.sig` token
 // (base64url, no padding), 30-day sliding TTL. Accepted as:
 // Authorization: Bearer <password|token>, X-Admin-Token <token>,
-// x-api-key / x-goog-api-key <password>, ?key=<password>, or the
-// gateway_session cookie. (Parity-era hex tokens are still verified so
-// existing logins survive the revert.)
+// x-api-key / x-goog-api-key <password>, or the gateway_session
+// cookie. (Parity-era hex tokens are still verified so existing
+// logins survive the revert.)
+//
+// ?key= is DEPRECATED (passwords in URLs leak into logs/history):
+// it now authenticates the API key only, never Admin, so Google-SDK
+// style ?key=<APP_PASSWORD> generate/models calls keep working while
+// ?key=<ADMIN_PASSWORD> opens nothing. Use headers instead.
 import crypto from 'node:crypto';
 import { ADMIN_PASSWORD, APP_PASSWORD, SESSION_SECRET, SESSION_TTL_MS } from './config.mjs';
 
@@ -65,8 +70,70 @@ export function issueSessionToken() {
   return `${body}.${sig.toString('base64url')}`;
 }
 
+// Logout revocation: hashes of revoked session tokens, kept until
+// the token would have expired anyway. In-memory by design — verify
+// is synchronous on every route, and a Mongo-backed denylist would
+// make every auth check async for a logout-only benefit; a restart
+// forgets revocations (tokens still expire within their 30-day TTL
+// and remembered login is untouched). Only the token presented at
+// logout is revoked, never the owner's other devices/sessions.
+const revokedTokenHashes = new Map(); // sha256 hex -> expiry ms
+
+function tokenHash(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+export function revokeSessionToken(token) {
+  if (!token || typeof token !== 'string') return false;
+  const now = Date.now();
+  for (const [hash, expiry] of revokedTokenHashes) {
+    if (expiry <= now) revokedTokenHashes.delete(hash);
+  }
+  if (revokedTokenHashes.size > 10_000) {
+    for (const hash of revokedTokenHashes.keys()) {
+      revokedTokenHashes.delete(hash);
+      if (revokedTokenHashes.size <= 10_000) break;
+    }
+  }
+  revokedTokenHashes.set(tokenHash(token), now + SESSION_TTL_MS);
+  return true;
+}
+
+function isRevokedToken(token) {
+  const expiry = revokedTokenHashes.get(tokenHash(token));
+  if (!expiry) return false;
+  if (expiry <= Date.now()) {
+    revokedTokenHashes.delete(tokenHash(token));
+    return false;
+  }
+  return true;
+}
+
+// Revoke every session token presented on a request (cookie, Bearer,
+// X-Admin-Token) — the logout route's server-side sign-out.
+export function revokeSessionTokensFromRequest(req) {
+  const headers = req.headers || {};
+  const cookies = parseCookies(headers.cookie || headers.Cookie || '');
+  const candidates = [cookies.gateway_session || ''];
+  const authHeader = headers.authorization || headers.Authorization || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    candidates.push(authHeader.slice(7).trim());
+  }
+  const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';
+  if (adminToken) candidates.push(String(adminToken).trim());
+  let revoked = 0;
+  for (const candidate of candidates) {
+    if (candidate && verifySessionToken(candidate)) {
+      revokeSessionToken(candidate);
+      revoked += 1;
+    }
+  }
+  return revoked;
+}
+
 export function verifySessionToken(token) {
   if (!token || typeof token !== 'string') return false;
+  if (isRevokedToken(token)) return false;
   const parts = token.split('.');
   if (parts.length !== 3) return false;
   const [issuedAtStr, nonce, sig] = parts;
@@ -90,11 +157,81 @@ export function verifySessionToken(token) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// Constant-time password compare: hash both sides first so length
+// and prefix timing leak nothing. The historical trim tolerance
+// (pasted password with surrounding spaces) is kept.
+function constantTimeEqual(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest();
+  const hashB = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
 function matches(candidate, expected) {
   if (!expected || candidate === undefined || candidate === null) return false;
   const value = String(candidate);
-  return value === expected || value.trim() === expected;
+  const exact = constantTimeEqual(value, expected);
+  const trimmed = constantTimeEqual(value.trim(), expected);
+  return exact || trimmed;
 }
+
+// Admin login brute-force throttle: per source IP (the one admin
+// account has no username to key on, and a global account lock
+// would let anyone lock the owner out). 10 failures in 10 minutes
+// blocks that IP for 5 minutes; success clears the IP. Temporary
+// only — never a permanent lockout.
+export function createLoginThrottle({
+  maxFailures = 10,
+  windowMs = 10 * 60_000,
+  blockMs = 5 * 60_000,
+  now = () => Date.now(),
+  maxKeys = 10_000,
+} = {}) {
+  const byIp = new Map(); // ip -> {failures: number[], blockedUntil}
+  const entryFor = (ip) => {
+    const id = String(ip || 'unknown');
+    let entry = byIp.get(id);
+    if (!entry) {
+      entry = { failures: [], blockedUntil: 0 };
+      byIp.set(id, entry);
+      if (byIp.size > maxKeys) {
+        for (const key of byIp.keys()) {
+          byIp.delete(key);
+          if (byIp.size <= maxKeys) break;
+        }
+      }
+    }
+    return entry;
+  };
+  return {
+    check(ip) {
+      const at = now();
+      const entry = byIp.get(String(ip || 'unknown'));
+      if (entry && entry.blockedUntil > at) {
+        return {
+          blocked: true,
+          retryAfter: Math.max(1, Math.ceil((entry.blockedUntil - at) / 1000)),
+        };
+      }
+      return { blocked: false, retryAfter: 0 };
+    },
+    recordFailure(ip) {
+      const at = now();
+      const entry = entryFor(ip);
+      entry.failures = entry.failures.filter((t) => at - t < windowMs);
+      entry.failures.push(at);
+      if (entry.failures.length >= maxFailures) {
+        entry.blockedUntil = at + blockMs;
+        entry.failures = [];
+      }
+      return { blocked: entry.blockedUntil > at, retryAfter: entry.blockedUntil > at ? Math.max(1, Math.ceil((entry.blockedUntil - at) / 1000)) : 0 };
+    },
+    recordSuccess(ip) {
+      byIp.delete(String(ip || 'unknown'));
+    },
+  };
+}
+
+export const loginThrottle = createLoginThrottle();
 
 // Login credential (Admin only).
 export function adminPasswordMatches(candidate) {
@@ -140,10 +277,6 @@ export function authenticate(req, url = null) {
   if (headers['x-goog-api-key']) {
     passwordCandidates.push(String(headers['x-goog-api-key']).trim());
   }
-  if (u) {
-    const key = u.searchParams.get('key');
-    if (key) passwordCandidates.push(key);
-  }
   const tokenCandidates = [...bearerCandidates, session];
   const adminToken = headers['x-admin-token'] || headers['X-Admin-Token'] || '';
   if (adminToken) tokenCandidates.push(String(adminToken).trim());
@@ -156,6 +289,15 @@ export function authenticate(req, url = null) {
   }
   for (const c of tokenCandidates) {
     if (c && verifySessionToken(c)) return { authenticated: true, admin: true };
+  }
+  // Deprecated ?key=: API key only, never Admin (see header note).
+  // Checked last so header credentials/session still win over a
+  // stray query key.
+  if (u && typeof u.searchParams?.get === 'function') {
+    const key = u.searchParams.get('key');
+    if (key && apiKeyMatches(key)) {
+      return { authenticated: true, admin: false };
+    }
   }
   if (!authRequired) return { authenticated: true, admin: true };
   return { authenticated: false, admin: false };

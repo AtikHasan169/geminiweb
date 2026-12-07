@@ -1909,9 +1909,9 @@ export function PlaygroundView({
         : 'text-red-600 dark:text-red-400';
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Top Request Controls Bar */}
-      <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#0D1320]">
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 dark:border-slate-800 dark:bg-[#0D1320]">
         <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
           <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-slate-200/80 bg-slate-100 p-1 dark:border-slate-800 dark:bg-[#070B12]">
             {PRESET_LABELS.map((item) => (
@@ -1951,7 +1951,7 @@ export function PlaygroundView({
       <IdentityCheckCard adminToken={adminToken} locked={identityLocked} />
 
       {/* Unified Split Postman Request / Response Workbench */}
-      <div className="grid grid-cols-1 items-stretch divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-[minmax(420px,48%)_1fr] lg:divide-x lg:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0D1320]">
+      <div className="grid grid-cols-1 items-stretch divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm lg:grid-cols-[minmax(420px,48%)_1fr] lg:divide-x lg:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0D1320]">
         {/* Left Pane: Request Builder */}
         <section className="flex min-w-0 flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-3.5 py-2.5 sm:px-4 dark:border-slate-800 dark:bg-[#0A0F1A]">
@@ -1980,7 +1980,7 @@ export function PlaygroundView({
             </div>
 
             {bodyMode !== 'none' && reqTab === 'body' && (
-              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                 {bodyMode === 'multipart' && generateWireMode === 'multipart-form'
                   ? 'multipart/form-data'
                   : 'application/json'}
@@ -2041,7 +2041,7 @@ export function PlaygroundView({
                         <button
                           type="button"
                           onClick={() => setBase64Format('data-uri')}
-                          className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                          className={`rounded-md px-2 py-1 font-mono text-xs font-medium transition-colors ${
                             base64Format === 'data-uri'
                               ? 'bg-white text-emerald-700 shadow-xs dark:bg-[#1A2334] dark:text-emerald-300'
                               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
@@ -2052,7 +2052,7 @@ export function PlaygroundView({
                         <button
                           type="button"
                           onClick={() => setBase64Format('raw')}
-                          className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                          className={`rounded-md px-2 py-1 font-mono text-xs font-medium transition-colors ${
                             base64Format === 'raw'
                               ? 'bg-white text-emerald-700 shadow-xs dark:bg-[#1A2334] dark:text-emerald-300'
                               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
@@ -2062,7 +2062,7 @@ export function PlaygroundView({
                         </button>
                       </div>
                     ) : (
-                      <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      <span className="font-mono text-xs font-medium text-emerald-700 dark:text-emerald-400">
                         Zero Base64 · Original unmodified bytes
                       </span>
                     )}
@@ -2122,7 +2122,7 @@ export function PlaygroundView({
                           key={opt.id}
                           type="button"
                           onClick={() => setThinkingMode(opt.id)}
-                          className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold transition-colors ${
+                          className={`rounded px-2 py-0.5 font-mono text-xs font-semibold transition-colors ${
                             thinkingMode === opt.id
                               ? 'bg-emerald-700 text-white dark:bg-emerald-600'
                               : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300'
@@ -2175,7 +2175,7 @@ export function PlaygroundView({
                     <button
                       type="button"
                       onClick={() => setPrompt(DEFAULT_EXTRACTION_PROMPT)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       <RotateCcw className="h-3 w-3" />
                       <span>Reset Default</span>
@@ -2263,12 +2263,12 @@ export function PlaygroundView({
                               type="button"
                               onClick={() => removeImage(img.id)}
                               aria-label={`Remove ${img.name}`}
-                              className="absolute top-1 right-1 flex h-7 w-7 items-center justify-center rounded bg-slate-950/80 text-white hover:bg-red-600 sm:h-5 sm:w-5"
+                              className="absolute top-1 right-1 flex h-9 w-9 items-center justify-center rounded-lg bg-slate-950/85 text-white hover:bg-red-600"
                             >
                               <X className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                             </button>
                           </div>
-                          <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                          <div className="flex items-center justify-between px-2 py-1 font-mono text-xs text-slate-600 dark:text-slate-300">
                             <span>#{idx + 1}</span>
                             <span className="tabular-nums">{formatByteCount(img.bytes)}</span>
                           </div>
@@ -2280,7 +2280,7 @@ export function PlaygroundView({
 
                 {generateWireMode === 'base64-json' ? (
                   <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between text-[11px]">
+                    <div className="flex items-center justify-between text-xs">
                       <span className="font-mono font-semibold text-slate-600 dark:text-slate-400">
                         Synchronized JSON Payload Preview (images: Base64[])
                       </span>
@@ -2307,7 +2307,7 @@ export function PlaygroundView({
                   </div>
                 ) : (
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
-                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
                       <span className="font-semibold">
                         POST /api/generate/fast · Original Binary Stream
                       </span>
@@ -2323,7 +2323,7 @@ export function PlaygroundView({
                         </span>
                       )}
                     </div>
-                    <p className="mt-1 text-[11px] text-emerald-900/90 dark:text-emerald-300/90">
+                    <p className="mt-1 text-xs text-emerald-900/90 dark:text-emerald-300/90">
                       Streams your original unmodified JPEG, PNG, or WebP bytes directly via <code className="font-mono">multipart/form-data</code> (or raw <code className="font-mono">image/*</code> body) with zero canvas resizing or Base64 overhead.
                     </p>
                   </div>
@@ -2406,7 +2406,7 @@ export function PlaygroundView({
                     <button
                       type="button"
                       onClick={() => jsonImageInputRef.current?.click()}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       <ImagePlus className="h-3 w-3" />
                       <span>Attach Image</span>
@@ -2415,7 +2415,7 @@ export function PlaygroundView({
                       <button
                         type="button"
                         onClick={formatJsonBody}
-                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="rounded-md border border-slate-200 bg-slate-50 min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
                       >
                         Format JSON
                       </button>
@@ -2423,7 +2423,7 @@ export function PlaygroundView({
                     <button
                       type="button"
                       onClick={() => applyPreset(preset)}
-                      className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="rounded-md border border-slate-200 bg-slate-50 min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       Reset
                     </button>
@@ -2463,7 +2463,7 @@ export function PlaygroundView({
                     </label>
                   </div>
 
-                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                     Synced with application/json
                   </span>
                 </div>
@@ -2583,7 +2583,7 @@ export function PlaygroundView({
                                   <X className="h-3 w-3" />
                                 </button>
                               </div>
-                              <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                              <div className="flex items-center justify-between px-2 py-1 font-mono text-xs text-slate-600 dark:text-slate-300">
                                 <span>#{idx + 1}</span>
                                 <span className="tabular-nums">
                                   {Math.round(img.bytes / 1024)} KB
@@ -2596,7 +2596,7 @@ export function PlaygroundView({
                     </div>
 
                     <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center justify-between text-xs">
                         <span className="font-semibold text-slate-700 dark:text-slate-300">
                           Synchronized JSON Payload Preview
                         </span>
@@ -2619,7 +2619,7 @@ export function PlaygroundView({
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       {jsonValidation.valid ? (
                         <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -2808,7 +2808,7 @@ export function PlaygroundView({
                         </span>
                         <span className="truncate text-slate-800 dark:text-slate-200">{item.path}</span>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                         <span>{item.status}</span>
                         <span aria-hidden="true">·</span>
                         <span>{item.durationMs} ms</span>
@@ -2868,7 +2868,7 @@ export function PlaygroundView({
                 >
                   <Play className="h-3.5 w-3.5" />
                   <span>{running ? 'Sending...' : 'Send Request'}</span>
-                  <span className="hidden font-mono text-[10px] font-medium text-emerald-100/80 lg:inline">
+                  <span className="hidden font-mono text-xs font-medium text-emerald-100/80 lg:inline">
                     Ctrl+↵
                   </span>
                 </button>
@@ -2942,7 +2942,7 @@ export function PlaygroundView({
                       type="button"
                       onClick={() => setWrapLines((w) => !w)}
                       aria-pressed={wrapLines}
-                      className={`inline-flex min-h-[36px] items-center gap-1 rounded-md border px-2 py-1 font-sans text-[11px] font-semibold transition-colors sm:min-h-0 ${
+                      className={`inline-flex min-h-[36px] items-center gap-1 rounded-md border px-2 py-1 font-sans text-xs font-semibold transition-colors sm:min-h-0 ${
                         wrapLines
                           ? 'border-emerald-500/50 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300'
                           : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300'
@@ -2960,7 +2960,7 @@ export function PlaygroundView({
                         response.answerText || response.errorText || response.prettyText || response.rawText,
                       )
                     }
-                    className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200"
                   >
                     {copiedKey === 'resp' ? (
                       <Check className="h-3 w-3 text-emerald-500" />
@@ -2973,7 +2973,7 @@ export function PlaygroundView({
                     <button
                       type="button"
                       onClick={() => void copyText('resp-raw', response.rawText)}
-                      className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-500 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-400"
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-sans text-xs font-semibold text-slate-500 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-400"
                     >
                       {copiedKey === 'resp-raw' ? (
                         <Check className="h-3 w-3 text-emerald-500" />
@@ -3058,7 +3058,7 @@ export function PlaygroundView({
                   if (!remReq && !modelDayRem && response.status !== 429) return null;
                   return (
                     <div
-                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 font-mono text-[11px] tabular-nums ${
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 font-mono text-xs tabular-nums ${
                         response.status === 429
                           ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
                           : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-[#070B12] dark:text-slate-300'
@@ -3087,7 +3087,7 @@ export function PlaygroundView({
                       <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900 dark:text-indigo-200">
                         <span>Upstream Reasoning Trace (thoughts)</span>
                         {response.resolvedThinkingMode && (
-                          <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300">
+                          <span className="font-mono text-xs text-indigo-700 dark:text-indigo-300">
                             · mode={response.resolvedThinkingMode}
                           </span>
                         )}
@@ -3095,7 +3095,7 @@ export function PlaygroundView({
                       <button
                         type="button"
                         onClick={() => setShowThoughtsTrace((v) => !v)}
-                        className="font-mono text-[11px] font-semibold text-indigo-700 hover:underline dark:text-indigo-300"
+                        className="font-mono text-xs font-semibold text-indigo-700 hover:underline dark:text-indigo-300"
                       >
                         {showThoughtsTrace ? 'Collapse Trace' : 'Expand Trace'}
                       </button>
@@ -3117,7 +3117,7 @@ export function PlaygroundView({
                   </div>
                 ) : response.answerText ? (
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/30">
-                    <div className="mb-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    <div className="mb-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
                       Output
                     </div>
                     <div className="max-h-[560px] overflow-y-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-900 dark:text-slate-100">
@@ -3127,7 +3127,7 @@ export function PlaygroundView({
                 ) : null}
                 {response.answerText || response.errorText ? (
                   <details className="group">
-                    <summary className="cursor-pointer select-none py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200">
+                    <summary className="cursor-pointer select-none py-1 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200">
                       Raw response
                     </summary>
                     <div className="mt-2">

@@ -180,7 +180,7 @@ export function EpassportAdminCard({ adminToken, onUnauthorized }: EpassportAdmi
             </p>
           </div>
         </div>
-        <div className="flex max-w-full items-start gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] leading-relaxed font-medium break-words text-slate-600 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300">
+        <div className="flex max-w-full items-start gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs leading-relaxed font-medium break-words text-slate-600 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300">
           <ShieldCheck
             className={`h-4 w-4 shrink-0 ${status?.configured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
           />

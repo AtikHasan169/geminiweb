@@ -47,6 +47,18 @@ const mock = http.createServer((req, res) => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       const text = (body.messages?.[0]?.content || [])
         .filter((p) => p.type === 'text').map((p) => p.text).join(' ');
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const chunk = (delta) => `data: ${JSON.stringify({
+          id: 'chatcmpl-mock', object: 'chat.completion.chunk', created: 1,
+          model: body.model,
+          choices: [{ index: 0, delta, finish_reason: null }],
+        })}\n\n`;
+        res.write(chunk({ reasoning_content: 'mock thoughts' }));
+        res.write(chunk({ content: `echo: ${text}` }));
+        res.end('data: [DONE]\n\n');
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         id: 'chatcmpl-mock', object: 'chat.completion', created: 1, model: body.model,
@@ -110,12 +122,18 @@ test('health is the original shape with backend version', async () => {
   assert.ok(body.backendVersion);
 });
 
-test('401 body is the original single shape', async () => {
-  for (const path of ['/api/admin/usage', '/v1/models']) {
-    const res = await fetch(`${BASE}${path}`);
-    assert.equal(res.status, 401);
-    assert.deepEqual(await res.json(), { detail: 'Invalid APP_PASSWORD.' });
-  }
+test('401 body: gateway detail shape, OpenAI error shape on protocol', async () => {
+  const admin = await fetch(`${BASE}/api/admin/usage`);
+  assert.equal(admin.status, 401);
+  assert.deepEqual(await admin.json(), { detail: 'Invalid APP_PASSWORD.' });
+  const models = await fetch(`${BASE}/v1/models`);
+  assert.equal(models.status, 401);
+  assert.deepEqual(await models.json(), {
+    error: {
+      message: 'Invalid APP_PASSWORD.', type: 'authentication_error',
+      param: null, code: 'invalid_api_key',
+    },
+  });
   const gen = await fetch(`${BASE}/api/generate`, { method: 'POST' });
   assert.equal(gen.status, 401);
   assert.deepEqual(await gen.json(), { detail: 'Invalid APP_PASSWORD.' });
@@ -148,9 +166,9 @@ test('login issues original-format token; X-Admin-Token accepted', async () => {
   assert.equal(viaKey.status, 200);
   const viaApiKey = await fetch(`${BASE}/v1/models`, { headers: { 'x-api-key': PASSWORD } });
   assert.equal(viaApiKey.status, 200);
-  // Original behavior: ?key= / x-goog-api-key satisfy every guard.
+  // ?key= is deprecated to API-key-only: it never opens Admin.
   const adminViaKey = await fetch(`${BASE}/api/admin/usage?key=${PASSWORD}`);
-  assert.equal(adminViaKey.status, 200);
+  assert.equal(adminViaKey.status, 401);
   const adminViaGoog = await fetch(`${BASE}/api/admin/usage`, {
     headers: { 'x-goog-api-key': PASSWORD },
   });
@@ -158,7 +176,7 @@ test('login issues original-format token; X-Admin-Token accepted', async () => {
 });
 
 test('models: ALL backend models shown, nothing hidden, accountSlot string, thinking catalog', async () => {
-  const res = await fetch(`${BASE}/api/models`);
+  const res = await fetch(`${BASE}/api/models`, { headers: auth });
   const body = await res.json();
   assert.deepEqual(body.models.map((m) => m.id),
     ['gemini-3.6-flash', 'gemini-3.6-flash-thinking', 'gemini-4-hydrogen']);
@@ -185,7 +203,9 @@ test('models: ALL backend models shown, nothing hidden, accountSlot string, thin
   assert.equal(single.status, 200);
   const missing = await fetch(`${BASE}/v1beta/models/gemini-2.5-flash`, { headers: auth });
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { detail: 'Model models/gemini-2.5-flash not found.' });
+  assert.deepEqual(await missing.json(), {
+    error: { code: 404, message: 'Model models/gemini-2.5-flash not found.', status: 'NOT_FOUND' },
+  });
 });
 
 test('generate: shape, payload_bytes, rate-limit headers', async () => {
@@ -219,13 +239,13 @@ test('openai: validation, flattening, usage estimates, stream chunks', async () 
     method: 'POST', headers: jsonAuth, body: JSON.stringify({}),
   });
   assert.equal(noMessages.status, 400);
-  assert.match((await noMessages.json()).detail, /messages/);
+  assert.match((await noMessages.json()).error.message, /messages/);
 
   const empty = await fetch(`${BASE}/v1/chat/completions`, {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({ messages: [] }),
   });
   assert.equal(empty.status, 400);
-  assert.deepEqual(await empty.json(), { detail: "Field 'messages' cannot be empty." });
+  assert.equal((await empty.json()).error.message, "Field 'messages' cannot be empty.");
 
   const res = await fetch(`${BASE}/v1/chat/completions`, {
     method: 'POST', headers: jsonAuth,
@@ -242,13 +262,17 @@ test('openai: validation, flattening, usage estimates, stream chunks', async () 
     body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'hi' }] }),
   });
   const text = await stream.text();
-  const events = text.trim().split('\n\n');
-  assert.equal(events.length, 3);
-  assert.equal(events[2], 'data: [DONE]');
+  const events = text.trim().split('\n\n').filter((e) => e.startsWith('data:'));
+  assert.equal(events.length, 5);
+  assert.equal(events[4], 'data: [DONE]');
   const c1 = JSON.parse(events[0].slice(6));
   assert.equal(c1.choices[0].delta.role, 'assistant');
   assert.equal(c1.choices[0].finish_reason, null);
-  const c2 = JSON.parse(events[1].slice(6));
+  const cReason = JSON.parse(events[1].slice(6));
+  assert.equal(cReason.choices[0].delta.reasoning_content, 'mock thoughts');
+  const cText = JSON.parse(events[2].slice(6));
+  assert.match(cText.choices[0].delta.content, /echo:/);
+  const c2 = JSON.parse(events[3].slice(6));
   assert.equal(c2.choices[0].finish_reason, 'stop');
   assert.ok(c2.usage);
 });
@@ -285,13 +309,17 @@ test('gemini native: validation, payload, stream single event', async () => {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({ contents: [] }),
   });
   assert.equal(bad.status, 400);
-  assert.deepEqual(await bad.json(), { detail: "Field 'contents' must be a non-empty array." });
+  assert.deepEqual(await bad.json(), {
+    error: { code: 400, message: "Field 'contents' must be a non-empty array.", status: 'INVALID_ARGUMENT' },
+  });
 
   const unsupported = await fetch(`${BASE}/v1beta/models/gemini-3.6-flash:countTokens`, {
     method: 'POST', headers: jsonAuth, body: JSON.stringify({ contents: [{ parts: [{ text: 'x' }] }] }),
   });
   assert.equal(unsupported.status, 404);
-  assert.deepEqual(await unsupported.json(), { detail: 'Unsupported action :countTokens.' });
+  assert.deepEqual(await unsupported.json(), {
+    error: { code: 404, message: 'Unsupported action :countTokens.', status: 'NOT_FOUND' },
+  });
 
   const res = await fetch(`${BASE}/v1beta/models/gemini-3.6-flash:generateContent`, {
     method: 'POST', headers: jsonAuth,
@@ -313,8 +341,12 @@ test('gemini native: validation, payload, stream single event', async () => {
     body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }),
   });
   const text = await stream.text();
-  assert.ok(text.startsWith('data: {'));
+  assert.ok(text.includes('data: {'));
   assert.ok(!text.includes('[DONE]'));
+  const geminiEvents = text.trim().split('\n\n')
+    .filter((e) => e.startsWith('data:')).map((e) => JSON.parse(e.slice(6)));
+  assert.ok(geminiEvents.some((e) => e.candidates?.[0]?.content?.parts?.some((part) => part.thought)));
+  assert.equal(geminiEvents.at(-1).candidates[0].finishReason, 'STOP');
 });
 
 test('no python-bundle route; identity error shapes + 404/405', async () => {
@@ -363,16 +395,20 @@ test('no python-bundle route; identity error shapes + 404/405', async () => {
   assert.deepEqual(await wrongMethod.json(), { detail: 'Method Not Allowed' });
 });
 
-test('cors reflects origin, original allow-headers, exposes rate limits', async () => {
+test('cors narrowed to known origins, allow-headers, exposes rate limits', async () => {
+  const unknown = await fetch(`${BASE}/api/health`, {
+    method: 'OPTIONS', headers: { Origin: 'https://example.com' },
+  });
+  assert.equal(unknown.headers.get('access-control-allow-origin'), null);
   const res = await fetch(`${BASE}/api/health`, {
     method: 'OPTIONS',
     headers: {
-      Origin: 'https://example.com',
+      Origin: 'https://fc.bhata.gov.bd',
       'Access-Control-Request-Headers': 'x-stream, content-type',
     },
   });
   assert.equal(res.status, 204);
-  assert.equal(res.headers.get('access-control-allow-origin'), 'https://example.com');
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://fc.bhata.gov.bd');
   assert.match(res.headers.get('access-control-allow-headers'), /X-Epassport-Key/);
   assert.match(res.headers.get('access-control-expose-headers'), /X-RateLimit-Model-Remaining-RPM/);
 });

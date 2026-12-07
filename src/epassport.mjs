@@ -897,21 +897,50 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) 
 // Main entry points. Each returns {status, payload} for every expected
 // outcome. Checks and admin operations share one FIFO queue: several
 // users share the one portal account and its one check draft, so checks
-// run strictly in arrival order (fair queueing, no server-side queue
-// timeout), and an admin save must not interleave with a check rotating
-// the session. The reuse path is kept fast (list + save + check) so
-// queue wait stays well inside client timeouts.
+// run strictly in arrival order (fair queueing), and an admin save
+// must not interleave with a check rotating the session. The reuse
+// path is kept fast (list + save + check) so queue wait stays well
+// inside client timeouts. Check jobs are bounded (running + waiting):
+// past the bound a check answers a clear 429 busy error at once
+// instead of queueing unboundedly behind a stuck portal. Admin and
+// token-worker jobs are never bounded.
 // options: {fetchImpl, env, checkKey, store/collection,
 //           loadConfig, saveConfig, deleteDocs, loadState, saveState}
 //   checkKey is the value of the x-epassport-key request header.
 //   Store injection is described at resolveDocStore; defaults use MongoDB.
 // ---------------------------------------------------------------------------
-let checkQueue = Promise.resolve();
+export const EPASSPORT_MAX_QUEUED_CHECKS = 10;
 
-function enqueueCheck(task) {
-  const run = checkQueue.then(task);
-  checkQueue = run.catch(() => {});
-  return run;
+// FIFO queue with a bound on check jobs. enqueue(task, {bounded})
+// returns null when a bounded job would exceed the bound (the
+// caller answers busy); unbounded jobs (admin/worker) always run.
+export function createBoundedCheckQueue(maxQueued = EPASSPORT_MAX_QUEUED_CHECKS) {
+  let tail = Promise.resolve();
+  let boundedInFlight = 0;
+  return {
+    enqueue(task, { bounded = true } = {}) {
+      if (bounded && boundedInFlight >= maxQueued) return null;
+      if (bounded) boundedInFlight += 1;
+      const run = tail.then(task);
+      tail = run.catch(() => {});
+      if (bounded) {
+        run.then(
+          () => { boundedInFlight -= 1; },
+          () => { boundedInFlight -= 1; },
+        );
+      }
+      return run;
+    },
+    get boundedInFlight() { return boundedInFlight; },
+  };
+}
+
+const checkQueue = createBoundedCheckQueue();
+
+// Internal default is unbounded (admin/worker); the check route
+// opts into the bound explicitly.
+function enqueueCheck(task, options = { bounded: false }) {
+  return checkQueue.enqueue(task, options);
 }
 
 function checkKeyGate(requiredKey, options) {
@@ -1181,8 +1210,9 @@ export async function epassportNidCheck(body, options = {}) {
 
   // Serialized, and the cache is only touched inside the queue, so an
   // admin save cannot land between reading the config and using the
-  // session.
-  return enqueueCheck(async () => {
+  // session. Bounded: past EPASSPORT_MAX_QUEUED_CHECKS running+waiting
+  // checks, answer busy at once instead of queueing without limit.
+  const queued = enqueueCheck(async () => {
     try {
       const cache = getEpassportCache(env, options);
       // Panel config first (from memory within its TTL, reloaded once
@@ -1315,7 +1345,19 @@ export async function epassportNidCheck(body, options = {}) {
       }
       return errorPayload(502, 'upstream_error', 'e-Passport check failed.');
     }
-  });
+  }, { bounded: true });
+  if (!queued) {
+    return {
+      status: 429,
+      payload: {
+        ok: false,
+        error: 'e-Passport check queue is busy. Try again in a few seconds.',
+        code: 'busy',
+        retry_after: 5,
+      },
+    };
+  }
+  return queued;
 }
 
 // ---------------------------------------------------------------------------
