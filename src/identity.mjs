@@ -665,7 +665,14 @@ export async function brnValidate(body) {
 // {success:true,id,name} — the name the NID/mobile belongs to;
 // failure answers {success:false,ErrorMessage,errorFor}. The upstream
 // id is not forwarded. Nothing here logs NID/DOB/mobile.
+// /TinApplication/Index now redirects to the login page but still
+// sets the ASP.NET_SessionId cookie the captured browser flow carried;
+// prime that session first (fail-soft: a priming failure still tries
+// the verify POST exactly as before).
 // ---------------------------------------------------------------------------
+const TIN_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36';
+
 export function normalizeTinMobile(raw) {
   const digits = String(raw || '').replace(/\D+/g, '');
   let intl = '';
@@ -686,6 +693,16 @@ export async function mobileNidCheck(body, fetchImpl = fetch) {
     );
   }
   const form = new URLSearchParams({ NID: nid, DOB: dob, mobileNumber });
+  const jar = newJar();
+  try {
+    const prime = await fetchImpl(`${TIN_BASE_URL}/TinApplication/Index`, {
+      headers: { 'User-Agent': TIN_USER_AGENT },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(Math.min(10_000, IDENTITY_UPSTREAM_TIMEOUT_MS)),
+    });
+    collectCookies(jar, prime);
+    await prime.text().catch(() => '');
+  } catch { /* fail-soft: verify without a primed session */ }
   let res;
   try {
     res = await fetchImpl(`${TIN_BASE_URL}/TinApplication/VerifyMobileAgainstNid`, {
@@ -695,7 +712,8 @@ export async function mobileNidCheck(body, fetchImpl = fetch) {
         'X-Requested-With': 'XMLHttpRequest',
         Origin: TIN_BASE_URL,
         Referer: `${TIN_BASE_URL}/TinApplication/Index`,
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36',
+        'User-Agent': TIN_USER_AGENT,
+        ...(jar.length ? { Cookie: jarToHeader(jar) } : {}),
       },
       body: form.toString(),
       signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),

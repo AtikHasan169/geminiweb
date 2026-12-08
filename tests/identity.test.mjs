@@ -337,6 +337,41 @@ test('mobile NID check failure shape and validation', async () => {
   );
 });
 
+test('mobile NID check primes TIN session cookie, fail-soft', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith('/TinApplication/Index')) {
+      return new Response('Object moved', {
+        status: 302,
+        headers: new Headers({
+          Location: '/Registration/Login',
+          'Set-Cookie': 'ASP.NET_SessionId=synthetic-session; path=/; HttpOnly',
+        }),
+      });
+    }
+    return new Response(JSON.stringify({ success: true, id: 42, name: 'SYNTHETIC PERSON' }),
+      { status: 200, headers: new Headers({ 'Content-Type': 'application/json' }) });
+  };
+  const out = await identity.mobileNidCheck(
+    { nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, fetchImpl);
+  assert.deepEqual(out, { success: true, name: 'SYNTHETIC PERSON' });
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.endsWith('/TinApplication/Index'));
+  assert.equal(calls[0].init.redirect, 'manual');
+  assert.ok(calls[1].url.endsWith('/TinApplication/VerifyMobileAgainstNid'));
+  assert.equal(calls[1].init.headers.Cookie, 'ASP.NET_SessionId=synthetic-session');
+  // Priming failure must not block the verify POST.
+  const primeDown = async (url) => {
+    if (String(url).endsWith('/TinApplication/Index')) throw new Error('down');
+    return new Response(JSON.stringify({ success: false, ErrorMessage: 'Invalid National ID (NID)', errorFor: 'NID' }),
+      { status: 200, headers: new Headers({ 'Content-Type': 'application/json' }) });
+  };
+  const out2 = await identity.mobileNidCheck(
+    { nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, primeDown);
+  assert.equal(out2.success, false);
+});
+
 
 test('benefit check: beneficiary on 422 gender gate, application-only, none, unverifiable', async () => {
   const seen = [];
