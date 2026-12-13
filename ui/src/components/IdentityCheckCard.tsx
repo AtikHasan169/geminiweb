@@ -7,21 +7,6 @@ interface ApiError {
   message: string;
   code?: string;
   status?: number;
-  fallback?: string;
-  recaptcha_site_key?: string;
-  recaptcha_action?: string;
-  detail?: string;
-  actionUrl?: string;
-  actionLabel?: string;
-}
-
-declare global {
-  interface Window {
-    grecaptcha?: {
-      ready: (callback: () => void) => void;
-      execute: (siteKey: string, options: { action: string }) => Promise<string>;
-    };
-  }
 }
 
 const inputClass =
@@ -60,11 +45,6 @@ async function postJson(
       message: typeof data.error === 'string' ? data.error : `Request failed (HTTP ${res.status}).`,
       code: typeof data.code === 'string' ? data.code : undefined,
       status: res.status,
-      fallback: typeof data.fallback === 'string' ? data.fallback : undefined,
-      recaptcha_site_key:
-        typeof data.recaptcha_site_key === 'string' ? data.recaptcha_site_key : undefined,
-      recaptcha_action:
-        typeof data.recaptcha_action === 'string' ? data.recaptcha_action : undefined,
     } as ApiError;
   }
   return data;
@@ -103,25 +83,6 @@ function ErrorBox({ error }: { error: ApiError }) {
       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
       <span className="whitespace-pre-wrap break-words">
         {error.message}
-        {error.detail && (
-          <>
-            {'\n'}
-            <span className="text-xs opacity-80">Browser detail: {error.detail}</span>
-          </>
-        )}
-        {error.actionUrl && (
-          <>
-            {'\n'}
-            <a
-              href={error.actionUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold underline underline-offset-2"
-            >
-              {error.actionLabel || 'Open'}
-            </a>
-          </>
-        )}
         {error.code === 'not_configured' && (
           <>
             {' '}
@@ -488,87 +449,6 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
 }
 
 
-const recaptchaLoads = new Map<string, Promise<void>>();
-
-// Keep the browser's own error text for display, minus anything that
-// looks like a site key, token, or URL query string.
-function sanitizeRecaptchaError(err: unknown): string {
-  const raw =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-  const cleaned = raw
-    .replace(/https?:\/\/\S+/g, (url) => url.split('?')[0])
-    .replace(/[A-Za-z0-9_-]{24,}/g, '[redacted]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 200);
-  return cleaned || 'unknown browser error';
-}
-
-function loadRecaptchaScript(host: string, siteKey: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = `https://${host}/recaptcha/api.js?render=${encodeURIComponent(siteKey)}`;
-    script.async = true;
-    script.defer = true;
-    script.dataset.neirRecaptcha = siteKey;
-    script.onload = () => resolve();
-    script.onerror = () => {
-      script.remove();
-      reject(new Error(`reCAPTCHA script could not load from ${host}.`));
-    };
-    document.head.appendChild(script);
-  });
-}
-
-function loadRecaptcha(siteKey: string): Promise<void> {
-  const existing = recaptchaLoads.get(siteKey);
-  if (existing) return existing;
-  // One retry through recaptcha.net covers networks/browsers that block
-  // www.google.com; it does not change the site key's domain binding.
-  const loading = loadRecaptchaScript('www.google.com', siteKey).catch(() =>
-    loadRecaptchaScript('www.recaptcha.net', siteKey),
-  );
-  recaptchaLoads.set(siteKey, loading);
-  loading.catch(() => recaptchaLoads.delete(siteKey));
-  return loading;
-}
-
-async function executeNeirRecaptcha(siteKey: string, action: string): Promise<string> {
-  await loadRecaptcha(siteKey);
-  const grecaptcha = window.grecaptcha;
-  if (!grecaptcha) throw new Error('Invisible reCAPTCHA is unavailable in this browser.');
-  await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(
-      () => reject(new Error('Invisible reCAPTCHA ready timed out (site key may not be valid for this domain).')),
-      15000,
-    );
-    try {
-      grecaptcha.ready(() => {
-        window.clearTimeout(timer);
-        resolve();
-      });
-    } catch (err) {
-      window.clearTimeout(timer);
-      reject(new Error(`Invisible reCAPTCHA ready failed: ${sanitizeRecaptchaError(err)}`));
-    }
-  });
-  let token: string;
-  try {
-    token = await Promise.race([
-      grecaptcha.execute(siteKey, { action }),
-      new Promise<never>((_, reject) =>
-        window.setTimeout(
-          () => reject(new Error('Invisible reCAPTCHA execute timed out (site key may not be valid for this domain).')),
-          15000,
-        ),
-      ),
-    ]);
-  } catch (err) {
-    throw new Error(`Invisible reCAPTCHA execute failed: ${sanitizeRecaptchaError(err)}`);
-  }
-  if (!token) throw new Error('Invisible reCAPTCHA returned no token.');
-  return token;
-}
 
 function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
   const [nid, setNid] = useState('');
@@ -590,45 +470,11 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
     setRunning(true);
     try {
       setStage('Checking Income Tax…');
-      try {
-        setData(await postJson('/api/nid/mobile', body, adminToken));
-      } catch (err) {
-        const apiError = err as ApiError;
-        if (apiError.status !== 428 || apiError.fallback !== 'neir') throw apiError;
-        if (!apiError.recaptcha_site_key || !apiError.recaptcha_action) {
-          throw { message: 'Income Tax is unavailable and the NEIR fallback details were missing.' } as ApiError;
-        }
-        setStage('Income Tax unavailable. Running invisible NEIR reCAPTCHA…');
-        let token: string;
-        try {
-          token = await executeNeirRecaptcha(apiError.recaptcha_site_key, apiError.recaptcha_action);
-        } catch (recaptchaErr) {
-          throw {
-            message:
-              'NEIR invisible reCAPTCHA could not run on this site, so the fallback check was not sent. ' +
-              'The NEIR site key is bound to the NEIR domain, so token generation here may be blocked. ' +
-              'Open NEIR and complete the registration check there instead.',
-            code: 'neir_recaptcha_unavailable',
-            detail: sanitizeRecaptchaError(recaptchaErr),
-            actionUrl: 'https://neir.btrc.gov.bd/',
-            actionLabel: 'Open NEIR',
-          } as ApiError;
-        }
-        setStage('Checking with NEIR fallback…');
-        setData(await postJson('/api/nid/mobile', {
-          ...body,
-          fallback: 'neir',
-          neir_recaptcha_token: token,
-          recaptcha_token: token,
-        }, adminToken));
-      }
+      setData(await postJson('/api/nid/mobile', body, adminToken));
     } catch (err) { setError(err as ApiError); } finally { setRunning(false); setStage(''); }
   }
   const ok = data?.success === true;
-  const source = str(data?.source).toLowerCase() === 'neir' ? 'NEIR fallback' : 'Income Tax';
-  const title = ok
-    ? (source === 'NEIR fallback' ? 'Number belongs to this NID' : 'Number belongs to')
-    : 'Not matched / could not verify';
+  const title = ok ? 'Number belongs to' : 'Not matched / could not verify';
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -639,24 +485,6 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
         <div><label htmlFor="identity-mobile-number" className={labelClass}>Mobile number</label>
           <input id="identity-mobile-number" type="text" inputMode="numeric" autoComplete="off" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="01XXXXXXXXX" className={inputClass} /></div>
       </div>
-      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-[13px] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#070B12] dark:text-slate-400">
-        <strong className="font-semibold text-slate-900 dark:text-slate-100">NEIR fallback:</strong>{' '}
-        if Income Tax is unavailable, this manual check tries invisible reCAPTCHA and checks the
-        mobile against the NID last 4 digits using the placeholder name{' '}
-        <strong className="font-semibold text-slate-900 dark:text-slate-100">MD. RAHIM UDDIN</strong>.
-        NEIR may send an OTP on success and returns belongs yes/no without the owner name.
-        The NEIR site key is bound to the NEIR domain, so reCAPTCHA may not run on this site;
-        if it fails, use{' '}
-        <a
-          href="https://neir.btrc.gov.bd/"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="font-semibold underline underline-offset-2"
-        >
-          Open NEIR
-        </a>{' '}
-        and complete the check there.
-      </div>
       <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
         <ShieldCheck className="h-3.5 w-3.5" />{running ? 'Checking…' : 'Check Number Belongs To'}
       </button>
@@ -664,7 +492,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
       {error && <ErrorBox error={error} />}
       {data && <ResultPanel ok={ok} title={title}
         rows={[
-          ['Source', source],
+          ['Source', 'Income Tax'],
           ['Name', str(data.name)],
           ['Result', ok ? 'Belongs to this NID' : str(data.error)],
         ]} raw={data} />}

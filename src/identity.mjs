@@ -682,65 +682,7 @@ export function normalizeTinMobile(raw) {
   return intl;
 }
 
-export const NEIR_RECAPTCHA_SITE_KEY = '6Lfkyj8sAAAAANt9MIrh-WqgIJI8CIc_ektBL96S';
-export const NEIR_RECAPTCHA_ACTION = 'CITIZEN_REGISTRATION';
-const NEIR_CREATE_URL = 'https://neir.btrc.gov.bd/services/NeirUserManagementV1/api/citizen-user/create';
-
-export function classifyNeirMobilePayload(status, payload) {
-  if (payload && payload.success === true) {
-    return { success: true, source: 'neir', name: '' };
-  }
-  const message = String((payload && (payload.errorMessage || payload.replyMessage || payload.message)) || '');
-  if (/not registered|not matched|does not match|mismatch|invalid.*(mobile|msisdn|nid|doc|digit)|mobile.*invalid|no record|not found/i.test(message)) {
-    return { success: false, source: 'neir', error: 'Mobile number not registered using the provided NID last 4 digits', errorFor: 'mobile' };
-  }
-  return null;
-}
-
-export async function neirMobileCheck(nid, mobileNumber, recaptchaToken, fetchImpl = fetch) {
-  const token = String(recaptchaToken || '').trim();
-  if (!token || token.length > 8192) {
-    throw Object.assign(new Error('NEIR reCAPTCHA completion is required.'), {
-      status: 428, code: 'mobile_neir_recaptcha_required', fallback: 'neir',
-      recaptcha_site_key: NEIR_RECAPTCHA_SITE_KEY, recaptcha_action: NEIR_RECAPTCHA_ACTION,
-    });
-  }
-  let res;
-  try {
-    res = await fetchImpl(NEIR_CREATE_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/plain, */*',
-        Origin: 'https://neir.btrc.gov.bd',
-        Referer: 'https://neir.btrc.gov.bd/',
-        'User-Agent': TIN_USER_AGENT,
-        'X-RECAPTCHA-TOKEN': token,
-      },
-      body: JSON.stringify({
-        name: 'MD. RAHIM UDDIN',
-        msisdn: mobileNumber.replace(/^\+/, ''),
-        docDigits: nid.slice(-4),
-        purpose: 'registration',
-      }),
-      signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),
-    });
-  } catch {
-    throw Object.assign(new Error('NEIR site unreachable.'), { status: 502, code: 'neir_unverifiable' });
-  }
-  let payload;
-  try { payload = JSON.parse(await res.text()); } catch { payload = null; }
-  const classified = classifyNeirMobilePayload(res.status, payload);
-  if (classified) return classified;
-  // Success sends an OTP; it is never entered or forwarded. Unknown,
-  // reCAPTCHA, already-registered and rate-limit answers are not proof
-  // of mismatch, so they stay unverifiable. replyMessage is not forwarded.
-  throw Object.assign(new Error('NEIR could not verify the mobile number.'), {
-    status: 502, code: 'neir_unverifiable',
-  });
-}
-
-async function mobileNidCheckIncomeTax(body, fetchImpl = fetch) {
+export async function mobileNidCheck(body, fetchImpl = fetch) {
   const nid = normalizeBanglaDigits((body && body.nid) || '').replace(/\D+/g, '');
   const dob = String((body && body.dob) || '').trim();
   const mobileNumber = normalizeTinMobile(body && (body.mobile ?? body.mobileNumber));
@@ -780,11 +722,15 @@ async function mobileNidCheckIncomeTax(body, fetchImpl = fetch) {
   } catch {
     throw Object.assign(new Error('Income Tax site unreachable.'), { status: 502, code: 'upstream_error' });
   }
+  const responseText = await res.text();
   let payload;
   try {
-    payload = JSON.parse(await res.text());
+    payload = JSON.parse(responseText);
   } catch {
-    throw Object.assign(new Error('Income Tax site returned an unparseable response.'), { status: 502, code: 'upstream_error' });
+    const maintenance = /under maintenance|maintenance|e-?tin registration/i.test(responseText);
+    throw Object.assign(new Error(maintenance
+      ? 'Income Tax site is under maintenance, so the mobile check could not be completed. Try again when the e-TIN service returns.'
+      : 'Income Tax site returned an unparseable response, so the mobile check could not be completed.'), { status: 502, code: 'upstream_error' });
   }
   if (payload && payload.success === true && typeof payload.name === 'string' && payload.name.trim()) {
     return { success: true, name: payload.name.replace(/\s+/g, ' ').trim() };
@@ -799,29 +745,6 @@ async function mobileNidCheckIncomeTax(body, fetchImpl = fetch) {
   throw Object.assign(new Error('Income Tax site returned an unexpected response.'), { status: 502, code: 'upstream_error' });
 }
 
-
-export async function mobileNidCheck(body, fetchImpl = fetch) {
-  const nid = normalizeBanglaDigits((body && body.nid) || '').replace(/\D+/g, '');
-  const mobileNumber = normalizeTinMobile(body && (body.mobile ?? body.mobileNumber));
-  const token = body && (body.recaptcha_token || body.recaptchaToken);
-  if (body && body.fallback === 'neir') {
-    if (!/^(?:\d{10}|\d{13}|\d{17})$/.test(nid) || !mobileNumber) {
-      throw Object.assign(new Error('nid and a valid mobile number are required.'),
-        { status: 400, code: 'bad_request' });
-    }
-    return neirMobileCheck(nid, mobileNumber, token, fetchImpl);
-  }
-  try {
-    return await mobileNidCheckIncomeTax(body, fetchImpl);
-  } catch (err) {
-    if (!err || err.code !== 'upstream_error') throw err;
-    if (token) return neirMobileCheck(nid, mobileNumber, token, fetchImpl);
-    throw Object.assign(new Error('Income Tax site unavailable; NEIR reCAPTCHA fallback is available.'), {
-      status: 428, code: 'mobile_neir_recaptcha_required', fallback: 'neir',
-      recaptcha_site_key: NEIR_RECAPTCHA_SITE_KEY, recaptcha_action: NEIR_RECAPTCHA_ACTION,
-    });
-  }
-}
 
 
 // ---------------------------------------------------------------------------

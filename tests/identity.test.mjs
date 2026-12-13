@@ -337,7 +337,7 @@ test('mobile NID check failure shape and validation', async () => {
   const down = async () => { throw new Error('down'); };
   await assert.rejects(
     () => identity.mobileNidCheck({ nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, down),
-    (err) => err.code === 'mobile_neir_recaptcha_required' && err.status === 428,
+    (err) => err.code === 'upstream_error' && err.status === 502 && /Income Tax site unreachable/.test(err.message),
   );
 });
 
@@ -509,38 +509,18 @@ test('Bangla/mixed digits normalize to English before every upstream NID/BRN pay
 
 after(() => { globalThis.fetch = realFetch; });
 
-test('mobile check NEIR fallback after Income Tax maintenance', async () => {
-  const calls = [];
-  const fetchImpl = async (url, init) => {
-    calls.push({ url: String(url), init });
-    if (String(url).includes('neir.btrc.gov.bd')) {
-      return new Response(JSON.stringify({ replyMessage: 'synthetic-uuid', success: true }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } });
-    }
-    return new Response('<html>maintenance</html>', { status: 200 });
-  };
+test('mobile check Income Tax maintenance and unparseable errors are clear', async () => {
+  const maintenance = async () => new Response(
+    '<html><title>Under Maintenance - NBR TIN Registration</title></html>', { status: 200 });
   await assert.rejects(
-    () => identity.mobileNidCheck({ nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, fetchImpl),
-    (err) => err.code === 'mobile_neir_recaptcha_required' && err.status === 428
-      && err.recaptcha_action === 'CITIZEN_REGISTRATION',
+    () => identity.mobileNidCheck({ nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, maintenance),
+    (err) => err.code === 'upstream_error' && err.status === 502
+      && /Income Tax site is under maintenance/.test(err.message),
   );
-  const out = await identity.mobileNidCheck({
-    nid: '1234567890', dob: '1990-01-15', mobile: '01712345678',
-    fallback: 'neir', recaptcha_token: 'synthetic-token',
-  }, fetchImpl);
-  assert.deepEqual(out, { success: true, source: 'neir', name: '' });
-  const neir = calls.at(-1);
-  assert.equal(neir.init.headers['X-RECAPTCHA-TOKEN'], 'synthetic-token');
-  assert.deepEqual(JSON.parse(neir.init.body), {
-    name: 'MD. RAHIM UDDIN', msisdn: '8801712345678', docDigits: '7890', purpose: 'registration',
-  });
-});
-
-test('NEIR mismatch exact, unknown stays unverifiable', async () => {
-  assert.equal(identity.classifyNeirMobilePayload(200,
-    { success: false, replyMessage: 'Mobile not registered with NID' }).success, false);
-  assert.equal(identity.classifyNeirMobilePayload(400,
-    { success: false, errorMessage: 'reCAPTCHA verification failed' }), null);
-  assert.equal(identity.classifyNeirMobilePayload(200,
-    { success: false, replyMessage: 'User already exists' }), null);
+  const unparseable = async () => new Response('<html>unexpected</html>', { status: 200 });
+  await assert.rejects(
+    () => identity.mobileNidCheck({ nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' }, unparseable),
+    (err) => err.code === 'upstream_error' && err.status === 502
+      && /unparseable response/.test(err.message),
+  );
 });
