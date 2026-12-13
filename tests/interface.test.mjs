@@ -547,3 +547,87 @@ test('Admin Device Groups card: groups, Public, DMs, text/voice, auto-accept cal
   assert.match(card, /min-h-\[44px\]/);
   assert.match(card, /rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6/);
 });
+
+test('Admin Device Groups card: photo/file attachments and shared location', () => {
+  const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
+  // Attach photo/file: picker, pending preview chip, caption from the
+  // text box, size guard, and the JSON attachment contract on the
+  // existing message endpoints.
+  for (const label of [
+    'Attach photo/file', 'Send attachment', 'Add a caption (optional)',
+    'Remove attachment', 'Share current location', 'Getting location',
+    'Shared location', 'Directions', 'Walk', 'Open Maps', 'Download',
+    'View photo', 'Loading photo',
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  assert.match(card, /type="file"/);
+  assert.match(card, /MAX_ATTACHMENT_BYTES/);
+  assert.match(card, /kind: 'attachment'/);
+  assert.match(card, /fileName: file\.name/);
+  assert.match(card, /mimeType: file\.type \|\| 'application\/octet-stream'/);
+  assert.match(card, /size: file\.size/);
+  assert.match(card, /dataBase64,/);
+  assert.match(card, /caption: textDraft\.trim\(\) \|\| null/);
+  assert.match(card, /request\(messagesPath\(key\)/);
+  // Inline photo preview + file download go through the authenticated
+  // attachment endpoint (Admin bearer header) as a blob object URL,
+  // never a bare unauthenticated src.
+  assert.match(card, /\$\{messagesPath\(key\)\}\/\$\{encodeURIComponent\(message\.id\)\}\/attachment/);
+  assert.match(card, /fetchAttachmentBlob/);
+  assert.match(card, /\{ headers: headers\(\) \}/);
+  assert.match(card, /URL\.createObjectURL\(blob\)/);
+  assert.match(card, /<img/);
+  assert.match(card, /link\.download = meta\.fileName/);
+  assert.match(card, /isImageAttachment\(message\)/);
+  // Location: current position posted with the location contract,
+  // permission/timeout errors surfaced.
+  assert.match(card, /navigator\.geolocation\.getCurrentPosition/);
+  assert.match(card, /enableHighAccuracy: true/);
+  assert.match(card, /kind: 'location'/);
+  assert.match(card, /latitude: position\.coords\.latitude/);
+  assert.match(card, /longitude: position\.coords\.longitude/);
+  assert.match(card, /accuracy: position\.coords\.accuracy/);
+  assert.match(card, /capturedAt: new Date\(position\.timestamp\)\.toISOString\(\)/);
+  assert.match(card, /Location permission denied/);
+  // Location message: embedded Google map (no API key) plus
+  // Directions (driving) / Walk (walking) / Open Maps actions;
+  // directions omit origin so they start from the viewer's location.
+  assert.match(card, /maps\.google\.com\/maps\?q=\$\{coords\}&z=17&output=embed/);
+  assert.match(card, /google\.com\/maps\/dir\/\?api=1/);
+  assert.match(card, /destination=\$\{coords\}&travelmode=driving/);
+  assert.match(card, /destination=\$\{coords\}&travelmode=walking/);
+  assert.match(card, /google\.com\/maps\?q=\$\{coords\}/);
+  assert.doesNotMatch(card, /maps\/dir\/\?api=1&origin=/);
+  assert.match(card, /title=\{`Shared location from/);
+  // New kinds flow through reply/DM previews and live socket events.
+  assert.match(card, /messagePreview/);
+  assert.match(card, /attachment_message_created/);
+  assert.match(card, /location_message_created/);
+  // Existing surfaces preserved: text, voice recording, live call.
+  for (const label of [
+    'Type a message', 'Record voice message', 'Stop &amp; send',
+    'Live voice call', 'Start call', 'Join call',
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  assert.match(card, /kind: 'text'/);
+  assert.match(card, /kind: 'voice'/);
+});
+
+test('Admin Device Groups card: incoming call ringtone/vibration/banner', () => {
+  const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
+  for (const label of [
+    'startRinging', 'stopRinging', 'ringBeep', 'createOscillator',
+    'navigator.vibrate?.([400, 200, 400])', 'navigator.vibrate?.(0)',
+    'Incoming call from', 'ringing…', 'ringUnlockedRef',
+    "document.addEventListener('pointerdown', unlock",
+    'stopRinging(true)', '30000',
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  // Ring/show incoming before auto-accept join; stop on
+  // decline / leave / call end.
+  assert.match(card, /startRinging\(incoming\.sessionId\);\s+setInvite\(incoming\)/);
+  assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);\s+stopRinging\(\);/);
+});

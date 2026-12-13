@@ -11,15 +11,20 @@
 //           DMs Admin is not a party to (no list, read, delete, or
 //           socket fan-out for those).
 //
-// Messages are one unified model: kind 'text' | 'voice', stored in
-// the existing device_voice_messages collection (legacy group voice
-// docs have no kind/conversation fields and read back as group
-// voice). Text and audio are both AES-256-GCM encrypted at rest
+// Messages are one unified model: kind 'text' | 'voice' |
+// 'attachment' | 'location', stored in the existing
+// device_voice_messages collection (legacy group voice docs have
+// no kind/conversation fields and read back as group voice). Text,
+// audio, attachment bytes + metadata (file name/mime/size/caption)
+// and location fields are all AES-256-GCM encrypted at rest
 // (encryptBytesBlob) with a server-only secret — never the
 // panel-held APP_PASSWORD. With no server-only secret configured,
 // message storage is refused (503) rather than storing plaintext.
-// List/socket payloads carry decrypted text only to authorized
-// parties/members; audio bytes only via the audio endpoint.
+// List/socket payloads carry decrypted text, attachment metadata
+// (never file bytes) and location fields only to authorized
+// parties/members; audio/attachment bytes only via their download
+// endpoints, which re-check current membership/party/active
+// status on every fetch (removal revokes access).
 //
 // Read/played state: readBy/playedBy hold actor keys ('admin' or
 // 'device:<id>'); unread = others' unexpired messages not in
@@ -28,9 +33,11 @@
 // Live calls (signaling in device-socket.mjs) are authorized here
 // per room: group, public, or DM (2-person room).
 //
-// Limits: 100 groups, 50 members/group, text <= 2000 chars, voice
-// <= 120 s and <= 2 MiB decoded, 500 messages/conversation (oldest
-// pruned), 30-day retention (expired pruned on read/write).
+// Limits: 100 groups, 50 members/group, text/caption <= 2000
+// chars, voice <= 120 s and <= 2 MiB decoded, attachment <= 5 MiB
+// decoded (allowlisted image/pdf/txt/office/zip types only,
+// magic-byte checked), 500 messages/conversation (oldest pruned),
+// 30-day retention (expired pruned on read/write).
 import crypto from 'node:crypto';
 import {
   decryptBytesBlob, encryptBytesBlob, getMongoCollection,
@@ -52,13 +59,19 @@ export const GROUP_LIMITS = {
   voiceMaxDurationMs: 120_000,
   voiceMinDurationMs: 300,
   voiceMaxBytes: 2 * 1024 * 1024,
+  attachmentMaxBytes: 5 * 1024 * 1024,
+  captionMaxChars: 2000,
+  locationLabelMaxChars: 200,
+  locationAccuracyMaxMeters: 100_000,
   messageMaxPerConversation: 500,
   voiceMaxPerGroup: 500,
   messageRetentionDays: 30,
   voiceRetentionDays: 30,
-  // JSON body cap for an upload: base64 of voiceMaxBytes + metadata.
+  // JSON body cap for an upload: base64 of attachmentMaxBytes
+  // (~7 MiB) + metadata.
   voiceMaxBodyBytes: 4 * 1024 * 1024,
-  messageMaxBodyBytes: 4 * 1024 * 1024,
+  attachmentMaxBodyBytes: 8 * 1024 * 1024,
+  messageMaxBodyBytes: 8 * 1024 * 1024,
 };
 
 const VOICE_MIME_TYPES = new Set([
@@ -136,6 +149,187 @@ export function sanitizeChatText(raw) {
   const text = raw.replace(/\0/g, '').trim();
   if (!text || [...text].length > GROUP_LIMITS.textMaxChars) return null;
   return text;
+}
+
+// Attachment allowlist: extension -> canonical mime type. Anything
+// else (executables, html, svg, scripts, archives other than zip)
+// is rejected, and the declared mime must match the extension.
+export const ATTACHMENT_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  zip: 'application/zip',
+};
+const ATTACHMENT_MIME_ALIASES = { 'image/jpg': 'image/jpeg' };
+
+// Basename only, no path separators / header-breaking or control
+// characters, no leading dots (hidden files / traversal), length
+// capped with the extension preserved. Returns null when nothing
+// usable (or no extension) remains.
+export function sanitizeAttachmentFileName(raw) {
+  if (typeof raw !== 'string') return null;
+  let name = raw.split(/[\\/]/).pop() || '';
+  name = name.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '')
+    .replace(/\s+/g, ' ').trim()
+    .replace(/^\.+/, '').replace(/[. ]+$/, '');
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot === name.length - 1) return null;
+  const ext = name.slice(dot + 1).toLowerCase();
+  if (!/^[a-z0-9]{1,10}$/.test(ext)) return null;
+  let base = name.slice(0, dot).replace(/[. ]+$/, '').trim();
+  if (!base) return null;
+  const maxBase = 120 - ext.length - 1;
+  if ([...base].length > maxBase) base = [...base].slice(0, maxBase).join('').trim();
+  if (!base) return null;
+  return `${base}.${ext}`;
+}
+
+export function sanitizeAttachmentMimeType(raw) {
+  if (typeof raw !== 'string') return null;
+  const mime = raw.split(';')[0].trim().toLowerCase();
+  const canonical = ATTACHMENT_MIME_ALIASES[mime] || mime;
+  return Object.values(ATTACHMENT_TYPES).includes(canonical) ? canonical : null;
+}
+
+// Strict base64 like voice, capped at attachmentMaxBytes decoded.
+export function decodeAttachmentBase64(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const compact = raw.startsWith('data:')
+    ? raw.slice(raw.indexOf(',') + 1) : raw;
+  if (compact.length > Math.ceil(GROUP_LIMITS.attachmentMaxBytes / 3) * 4 + 4) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  const bytes = Buffer.from(compact, 'base64');
+  if (!bytes.length || bytes.length > GROUP_LIMITS.attachmentMaxBytes) return null;
+  return bytes;
+}
+
+// Magic-byte check so a renamed executable / html / svg / script
+// cannot pass under an allowlisted extension + mime pair.
+function attachmentBytesMatchType(ext, bytes) {
+  const starts = (...nums) => nums.every((n, i) => bytes[i] === n);
+  const ascii = (from, text) => bytes.subarray(from, from + text.length)
+    .toString('latin1') === text;
+  switch (ext) {
+    case 'jpg': case 'jpeg': return starts(0xff, 0xd8, 0xff);
+    case 'png': return starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+    case 'gif': return ascii(0, 'GIF87a') || ascii(0, 'GIF89a');
+    case 'webp': return ascii(0, 'RIFF') && ascii(8, 'WEBP');
+    case 'pdf': return ascii(0, '%PDF-');
+    case 'zip': case 'docx': case 'xlsx': case 'pptx':
+      // Local file header, empty archive, or spanned archive.
+      return starts(0x50, 0x4b, 0x03, 0x04)
+        || starts(0x50, 0x4b, 0x05, 0x06)
+        || starts(0x50, 0x4b, 0x07, 0x08);
+    case 'doc': case 'xls': case 'ppt':
+      return starts(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1);
+    case 'txt': {
+      if (bytes.includes(0)) return false;
+      let text;
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch { return false; }
+      const head = text.replace(/^\uFEFF/, '').trimStart().toLowerCase();
+      // No markup or shebang scripts hiding in a .txt.
+      return !head.startsWith('<') && !head.startsWith('#!');
+    }
+    default: return false;
+  }
+}
+
+// Validate one attachment create body. Returns
+// {fileName,mimeType,size,bytes,caption} or {error} (message).
+export function validateAttachmentBody(body) {
+  const fileName = sanitizeAttachmentFileName(body.fileName);
+  if (!fileName) return { error: 'fileName must be a plain file name with an extension.' };
+  const ext = fileName.slice(fileName.lastIndexOf('.') + 1);
+  const expectedMime = ATTACHMENT_TYPES[ext];
+  if (!expectedMime) {
+    return {
+      error: 'Attachment type is not allowed. Allowed: jpeg/png/webp/gif images, pdf, txt, doc/docx/xls/xlsx/ppt/pptx, zip.',
+    };
+  }
+  const mimeType = sanitizeAttachmentMimeType(body.mimeType);
+  if (!mimeType || mimeType !== expectedMime) {
+    return { error: `mimeType must be ${expectedMime} for a .${ext} file.` };
+  }
+  const bytes = decodeAttachmentBase64(body.dataBase64);
+  if (!bytes) {
+    return {
+      error: `dataBase64 must be base64 file data of at most ${GROUP_LIMITS.attachmentMaxBytes} bytes.`,
+    };
+  }
+  if (body.size !== undefined
+    && (!Number.isInteger(body.size) || body.size !== bytes.length)) {
+    return { error: 'size must equal the decoded dataBase64 byte length.' };
+  }
+  if (!attachmentBytesMatchType(ext, bytes)) {
+    return { error: 'File contents do not match the declared attachment type.' };
+  }
+  let caption = null;
+  if (body.caption !== undefined && body.caption !== null && body.caption !== '') {
+    if (typeof body.caption !== 'string') return { error: 'caption must be a string.' };
+    caption = sanitizeChatText(body.caption);
+    if (!caption || [...caption].length > GROUP_LIMITS.captionMaxChars) {
+      return { error: `caption must be at most ${GROUP_LIMITS.captionMaxChars} characters.` };
+    }
+  }
+  return { fileName, mimeType, size: bytes.length, bytes, caption };
+}
+
+// Validate one location create body. Returns
+// {latitude,longitude,accuracy,capturedAt,label} or {error}.
+export function validateLocationBody(body, nowMs = Date.now()) {
+  const { latitude, longitude, accuracy } = body;
+  if (typeof latitude !== 'number' || !Number.isFinite(latitude)
+    || latitude < -90 || latitude > 90) {
+    return { error: 'latitude must be a number between -90 and 90.' };
+  }
+  if (typeof longitude !== 'number' || !Number.isFinite(longitude)
+    || longitude < -180 || longitude > 180) {
+    return { error: 'longitude must be a number between -180 and 180.' };
+  }
+  if (typeof accuracy !== 'number' || !Number.isFinite(accuracy)
+    || accuracy < 0 || accuracy > GROUP_LIMITS.locationAccuracyMaxMeters) {
+    return {
+      error: `accuracy must be a number of metres between 0 and ${GROUP_LIMITS.locationAccuracyMaxMeters}.`,
+    };
+  }
+  let capturedMs = NaN;
+  if (typeof body.capturedAt === 'number') capturedMs = body.capturedAt;
+  else if (typeof body.capturedAt === 'string') capturedMs = Date.parse(body.capturedAt);
+  if (!Number.isFinite(capturedMs)
+    || capturedMs < Date.UTC(2000, 0, 1)
+    || capturedMs > nowMs + 24 * 60 * 60_000) {
+    return { error: 'capturedAt must be an ISO timestamp or epoch milliseconds.' };
+  }
+  let label = null;
+  if (body.label !== undefined && body.label !== null && body.label !== '') {
+    if (typeof body.label !== 'string') return { error: 'label must be a string.' };
+    label = body.label.replace(/[\u0000-\u001f\u007f]/g, '')
+      .replace(/\s+/g, ' ').trim();
+    if (!label || [...label].length > GROUP_LIMITS.locationLabelMaxChars) {
+      return { error: `label must be at most ${GROUP_LIMITS.locationLabelMaxChars} characters.` };
+    }
+  }
+  return {
+    latitude,
+    longitude,
+    accuracy,
+    capturedAt: new Date(capturedMs).toISOString(),
+    label,
+  };
 }
 
 export function createDeviceGroupService(options = {}) {
@@ -249,7 +443,10 @@ export function createDeviceGroupService(options = {}) {
     }
     return { type: 'group', id: doc.groupId };
   }
-  function docKind(doc) { return doc.kind === 'text' ? 'text' : 'voice'; }
+  function docKind(doc) {
+    return ['text', 'attachment', 'location'].includes(doc.kind)
+      ? doc.kind : 'voice';
+  }
   function isLive(doc) {
     return !(doc.expiresAt && Date.parse(doc.expiresAt) <= now());
   }
@@ -257,13 +454,52 @@ export function createDeviceGroupService(options = {}) {
     return doc.senderKind === 'admin' ? 'admin' : `device:${doc.senderDeviceId}`;
   }
 
-  function decryptText(doc) {
-    if (!doc.textBlob) return null;
+  function decryptBlob(blob) {
+    if (!blob) return null;
     for (const secret of voiceSecrets()) {
-      try { return decryptBytesBlob(doc.textBlob, secret).toString('utf8'); }
+      try { return decryptBytesBlob(blob, secret); }
       catch { /* try next configured secret */ }
     }
     return null;
+  }
+  function decryptText(doc) {
+    const bytes = decryptBlob(doc.textBlob);
+    return bytes ? bytes.toString('utf8') : null;
+  }
+  // Attachment metadata / location fields: encrypted JSON blobs,
+  // so no file name, caption, label or coordinates sit in MongoDB
+  // as plaintext. Null when undecryptable (wrong/rotated secret).
+  function decryptJsonBlob(blob) {
+    const bytes = decryptBlob(blob);
+    if (!bytes) return null;
+    try {
+      const value = JSON.parse(bytes.toString('utf8'));
+      return isPlainObject(value) ? value : null;
+    } catch { return null; }
+  }
+  function attachmentMetaOf(doc) {
+    if (docKind(doc) !== 'attachment') return null;
+    const meta = decryptJsonBlob(doc.attachmentMetaBlob);
+    if (!meta) return null;
+    // Re-sanitize on the way out: stored metadata is ours, but a
+    // hand-edited doc must not inject a header-breaking file name.
+    const fileName = sanitizeAttachmentFileName(meta.fileName);
+    const mimeType = sanitizeAttachmentMimeType(meta.mimeType);
+    if (!fileName || !mimeType) return null;
+    return {
+      fileName,
+      mimeType,
+      size: Number.isInteger(meta.size) ? meta.size : null,
+      sizeBytes: Number.isInteger(meta.size) ? meta.size : null,
+      caption: typeof meta.caption === 'string' ? meta.caption : null,
+    };
+  }
+  function locationOf(doc) {
+    if (docKind(doc) !== 'location') return null;
+    const loc = decryptJsonBlob(doc.locationBlob);
+    if (!loc) return null;
+    const checked = validateLocationBody(loc, Number.MAX_SAFE_INTEGER);
+    return checked.error ? null : checked;
   }
 
   function messageView(doc, actor = null) {
@@ -273,6 +509,8 @@ export function createDeviceGroupService(options = {}) {
     const playedBy = Array.isArray(doc.playedBy) ? doc.playedBy : [];
     const mine = actor ? senderKeyOf(doc) === actorKey(actor) : false;
     const text = kind === 'text' ? decryptText(doc) : null;
+    const attachment = attachmentMetaOf(doc);
+    const location = locationOf(doc);
     return {
       id: doc._id,
       kind,
@@ -285,9 +523,25 @@ export function createDeviceGroupService(options = {}) {
       replyToId: doc.replyToId || null,
       text,
       ...(kind === 'text' && text === null ? { textUnavailable: true } : {}),
-      mimeType: kind === 'voice' ? doc.mimeType : null,
+      // Attachment metadata only — file bytes come from the
+      // attachment download endpoint, never list/socket payloads.
+      attachment,
+      ...(kind === 'attachment' && attachment === null
+        ? { attachmentUnavailable: true } : {}),
+      caption: attachment ? attachment.caption : null,
+      location,
+      ...(kind === 'location' && location === null
+        ? { locationUnavailable: true } : {}),
+      latitude: location ? location.latitude : null,
+      longitude: location ? location.longitude : null,
+      accuracy: location ? location.accuracy : null,
+      capturedAt: location ? location.capturedAt : null,
+      label: location ? location.label : null,
+      mimeType: kind === 'voice' ? doc.mimeType
+        : attachment ? attachment.mimeType : null,
       durationMs: kind === 'voice' ? doc.durationMs : null,
-      sizeBytes: kind === 'voice' ? doc.sizeBytes : null,
+      sizeBytes: kind === 'voice' ? doc.sizeBytes
+        : attachment ? attachment.sizeBytes : null,
       readBy,
       playedBy,
       readCount: readBy.filter((k) => k !== senderKeyOf(doc)).length,
@@ -829,7 +1083,7 @@ export function createDeviceGroupService(options = {}) {
     return authorizeCallRoom({ type: 'group', id: groupId }, actor);
   }
 
-  // ---- Unified messages (text + voice) -----------------------------------
+  // ---- Unified messages (text + voice + attachment + location) ----------
 
   async function listMessages(ref, actor, query = {}, { voiceOnly = false } = {}) {
     return enqueue(() => withStore(async (store) => {
@@ -863,11 +1117,23 @@ export function createDeviceGroupService(options = {}) {
     }
     const kind = forceKind || body.kind
       || (typeof body.text === 'string' ? 'text' : 'voice');
-    if (kind !== 'text' && kind !== 'voice') {
-      return errorResult(400, 'bad_request', 'kind must be "text" or "voice".');
+    if (!['text', 'voice', 'attachment', 'location'].includes(kind)) {
+      return errorResult(400, 'bad_request',
+        'kind must be "text", "voice", "attachment" or "location".');
     }
     let text = null; let mimeType = null; let durationMs = null; let audio = null;
-    if (kind === 'text') {
+    let attachment = null; let location = null;
+    if (kind === 'attachment') {
+      attachment = validateAttachmentBody(body);
+      if (attachment.error) {
+        return errorResult(400, 'bad_request', attachment.error);
+      }
+    } else if (kind === 'location') {
+      location = validateLocationBody(body, now());
+      if (location.error) {
+        return errorResult(400, 'bad_request', location.error);
+      }
+    } else if (kind === 'text') {
       text = sanitizeChatText(body.text);
       if (!text) {
         return errorResult(400, 'bad_request',
@@ -925,10 +1191,24 @@ export function createDeviceGroupService(options = {}) {
         replyToId,
         textBlob: kind === 'text'
           ? encryptBytesBlob(Buffer.from(text, 'utf8'), secrets[0]) : null,
-        mimeType,
+        mimeType: kind === 'voice' ? mimeType : null,
         durationMs: kind === 'voice' ? Math.round(durationMs) : null,
         sizeBytes: kind === 'voice' ? audio.length : null,
         audioBlob: kind === 'voice' ? encryptBytesBlob(audio, secrets[0]) : null,
+        // Attachment bytes and metadata encrypted separately; no
+        // plaintext fileName/mimeType/size/caption fields at rest.
+        attachmentBlob: kind === 'attachment'
+          ? encryptBytesBlob(attachment.bytes, secrets[0]) : null,
+        attachmentMetaBlob: kind === 'attachment'
+          ? encryptBytesBlob(Buffer.from(JSON.stringify({
+            fileName: attachment.fileName,
+            mimeType: attachment.mimeType,
+            size: attachment.size,
+            caption: attachment.caption,
+          }), 'utf8'), secrets[0]) : null,
+        locationBlob: kind === 'location'
+          ? encryptBytesBlob(
+            Buffer.from(JSON.stringify(location), 'utf8'), secrets[0]) : null,
         readBy: [actorKey(actor)],
         playedBy: [],
         createdAt: new Date(createdMs).toISOString(),
@@ -982,6 +1262,35 @@ export function createDeviceGroupService(options = {}) {
       }
       return errorResult(503, 'decryption_unavailable',
         'Stored voice message cannot be decrypted; check the storage encryption secret.');
+    }));
+  }
+
+  // {status,payload} errors, or {status:200,data,fileName,mimeType,
+  // size,message}. resolveConversation re-checks CURRENT group
+  // membership / DM party / Public active status, so a removed or
+  // deactivated device is revoked even for old messages.
+  async function getMessageAttachment(ref, messageId, actor) {
+    return enqueue(() => withStore(async (store) => {
+      const { conv, error } = await resolveConversation(store, ref, actor);
+      if (error) return error;
+      const doc = await findMessage(store, conv, messageId);
+      if (!doc || docKind(doc) !== 'attachment') {
+        return errorResult(404, 'not_found', 'Attachment not found.');
+      }
+      const meta = attachmentMetaOf(doc);
+      const data = decryptBlob(doc.attachmentBlob);
+      if (!meta || !data) {
+        return errorResult(503, 'decryption_unavailable',
+          'Stored attachment cannot be decrypted; check the storage encryption secret.');
+      }
+      return {
+        status: 200,
+        data,
+        fileName: meta.fileName,
+        mimeType: meta.mimeType,
+        size: data.length,
+        message: messageView(doc, actor),
+      };
     }));
   }
 
@@ -1111,6 +1420,7 @@ export function createDeviceGroupService(options = {}) {
     listMessages,
     createMessage,
     getMessageAudio,
+    getMessageAttachment,
     deleteMessage,
     markRead,
     markPlayed,
@@ -1158,6 +1468,8 @@ export const chatMessagesList = (ref, actor, query) => defaultService.listMessag
 export const chatMessageCreate = (ref, actor, body) => defaultService.createMessage(ref, actor, body);
 export const chatMessageAudio = (ref, messageId, actor) => (
   defaultService.getMessageAudio(ref, messageId, actor));
+export const chatMessageAttachment = (ref, messageId, actor) => (
+  defaultService.getMessageAttachment(ref, messageId, actor));
 export const chatMessageDelete = (ref, messageId, actor) => (
   defaultService.deleteMessage(ref, messageId, actor));
 export const chatMessagesMarkRead = (ref, actor, body) => (

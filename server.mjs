@@ -99,6 +99,7 @@ import {
   GROUP_LIMITS,
   chatAuthorizeCallRoom,
   chatDmList,
+  chatMessageAttachment,
   chatMessageAudio,
   chatMessageCreate,
   chatMessageDelete,
@@ -1080,12 +1081,13 @@ async function route(req, res) {
   }
 
 
-  // -- Device groups + chat (text/voice, DM, Public) -----------------------
+  // -- Device groups + chat (text/voice/attachment/location) --------------
   // Admin: existing admin auth (session / ADMIN_PASSWORD). Panel:
   // active x-device-token; group membership / DM party / Public
   // active-device rules are enforced in device-groups.mjs. DM
   // history is only for its two parties (Admin never sees
-  // device-device DMs). Text+audio encrypted at rest. Live calls
+  // device-device DMs). Text, audio, attachment bytes+metadata and
+  // location fields are encrypted at rest. Live calls
   // (group/Public/DM) signal over /api/device/socket with
   // call_invite auto-accept for online audience members.
   const withCallState = (payload) => {
@@ -1145,6 +1147,24 @@ async function route(req, res) {
     }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
     return true;
   };
+  const sendAttachment = (result) => {
+    // ASCII fallback + RFC 5987 name; always a download (never
+    // inline) with nosniff + sandboxed CSP, so an uploaded file
+    // cannot execute in this origin even if a client opens it.
+    const asciiName = result.fileName.replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': result.mimeType,
+      'Content-Length': result.data.length,
+      'Content-Disposition': `attachment; filename="${asciiName}"; `
+        + `filename*=UTF-8''${encodeURIComponent(result.fileName)}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      ...cors,
+    });
+    res.end(result.data);
+  };
   const sendAudio = (audioResult) => {
     res.writeHead(200, {
       'Content-Type': audioResult.mimeType,
@@ -1161,9 +1181,16 @@ async function route(req, res) {
   //   GET    messages                 list (?limit=&before=)
   //   POST   messages                 {kind:'text',text} |
   //                                   {kind:'voice',mimeType,
-  //                                    durationMs,audioBase64}
+  //                                    durationMs,audioBase64} |
+  //                                   {kind:'attachment',fileName,
+  //                                    mimeType,size,dataBase64,
+  //                                    caption?} |
+  //                                   {kind:'location',latitude,
+  //                                    longitude,accuracy,
+  //                                    capturedAt,label?}
   //   POST   messages/read            {} | {upToId} | {messageIds}
   //   GET    messages/:id/audio       voice audio bytes
+  //   GET    messages/:id/attachment  attachment file bytes
   //   GET    messages/:id             voice audio bytes (compat)
   //   POST   messages/:id/played      mark voice played (+read)
   //   DELETE messages/:id             sender or Admin (party only)
@@ -1200,6 +1227,16 @@ async function route(req, res) {
     }
     if (seg.length >= 1 && seg.length <= 2) {
       const messageId = seg[0];
+      if (!voiceOnly && method === 'GET' && seg[1] === 'attachment') {
+        if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+        const attachmentResult = await chatMessageAttachment(ref, messageId, actor);
+        if (attachmentResult.status !== 200) {
+          sendJson(res, attachmentResult.status, attachmentResult.payload, cors);
+          return true;
+        }
+        sendAttachment(attachmentResult);
+        return true;
+      }
       if (method === 'GET' && (seg.length === 1 || seg[1] === 'audio')) {
         if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
         const audioResult = voiceOnly

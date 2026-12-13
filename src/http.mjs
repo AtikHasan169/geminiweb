@@ -3,6 +3,7 @@ import { MAX_TOTAL_BYTES } from './config.mjs';
 
 const EXPOSE_HEADERS = [
   'Retry-After',
+  'Content-Disposition',
   'X-RateLimit-Limit-Requests',
   'X-RateLimit-Remaining-Requests',
   'X-RateLimit-Reset-Requests',

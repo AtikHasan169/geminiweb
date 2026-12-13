@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  Check, CheckCheck, Globe, MessageCircle, Mic, MicOff, PhoneCall,
-  PhoneOff, Play, Plus, RefreshCw, Reply, Send, Trash2, Users, X,
+  Check, CheckCheck, Download, FileText, Footprints, Globe,
+  Image as ImageIcon, MapPin, MessageCircle, Mic, MicOff, Navigation,
+  Paperclip, PhoneCall, PhoneOff, Play, Plus, RefreshCw, Reply, Send,
+  Trash2, Users, X,
 } from 'lucide-react';
 
 // Admin device chat: groups, Public room (all active devices), and
 // personal DMs (Admin's own only — device-device DMs are private
-// and never shown here). Text + voice messages in every
-// conversation, unread badges, read/played state, and live WebRTC
-// voice calls (mesh, signaling over /api/device/socket).
+// and never shown here). Text, voice, photo/file attachment and
+// shared-location messages in every conversation, unread badges,
+// read/played state, and live WebRTC voice calls (mesh, signaling
+// over /api/device/socket).
 //
 // Auto-accept: a call_invite for a new session auto-joins when mic
 // permission is already granted (navigator.permissions); otherwise
@@ -54,9 +57,25 @@ interface DeviceGroup {
   call?: CallState;
 }
 
+interface AttachmentMeta {
+  kind?: string;
+  fileName?: string | null;
+  mimeType?: string | null;
+  size?: number | null;
+  caption?: string | null;
+}
+
+interface LocationMeta {
+  kind?: string;
+  latitude: number;
+  longitude: number;
+  accuracy?: number | null;
+  capturedAt?: string | null;
+}
+
 interface ChatMessage {
   id: string;
-  kind: 'text' | 'voice';
+  kind: 'text' | 'voice' | 'attachment' | 'location';
   conversationType: 'group' | 'public' | 'dm';
   conversationId: string;
   groupId: string | null;
@@ -68,6 +87,16 @@ interface ChatMessage {
   mimeType: string | null;
   durationMs: number | null;
   sizeBytes: number | null;
+  // Attachment / location metadata (nested, with flat fallbacks).
+  attachment?: AttachmentMeta | null;
+  location?: LocationMeta | null;
+  fileName?: string | null;
+  caption?: string | null;
+  size?: number | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  accuracy?: number | null;
+  capturedAt?: string | null;
   readBy: string[];
   playedBy: string[];
   readCount: number;
@@ -128,6 +157,7 @@ interface Props {
 
 const MAX_RECORD_MS = 120_000;
 const MAX_TEXT_CHARS = 2000;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 
 function formatDuration(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));
@@ -140,6 +170,56 @@ function formatWhen(iso: string): string {
   return date.toLocaleString(undefined, {
     day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
   });
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentOf(message: ChatMessage): Required<Omit<AttachmentMeta, 'kind'>> {
+  const meta = message.attachment || {};
+  return {
+    fileName: meta.fileName || message.fileName || 'attachment',
+    mimeType: meta.mimeType || message.mimeType || 'application/octet-stream',
+    size: meta.size ?? message.size ?? message.sizeBytes ?? null,
+    caption: meta.caption || message.caption || null,
+  };
+}
+
+function isImageAttachment(message: ChatMessage): boolean {
+  return (attachmentOf(message).mimeType || '').startsWith('image/');
+}
+
+function locationOf(message: ChatMessage): LocationMeta | null {
+  const meta = message.location || null;
+  const latitude = meta?.latitude ?? message.latitude;
+  const longitude = meta?.longitude ?? message.longitude;
+  if (typeof latitude !== 'number' || typeof longitude !== 'number'
+    || !Number.isFinite(latitude) || !Number.isFinite(longitude)
+    || latitude < -90 || latitude > 90
+    || longitude < -180 || longitude > 180) return null;
+  return {
+    latitude,
+    longitude,
+    accuracy: meta?.accuracy ?? message.accuracy ?? null,
+    capturedAt: meta?.capturedAt ?? message.capturedAt ?? null,
+  };
+}
+
+function messagePreview(message: ChatMessage): string {
+  if (message.kind === 'text') return message.text || '';
+  if (message.kind === 'voice') {
+    return `Voice message (${formatDuration(message.durationMs || 0)})`;
+  }
+  if (message.kind === 'attachment') {
+    const meta = attachmentOf(message);
+    return `${isImageAttachment(message) ? 'Photo' : 'File'}: ${meta.fileName}`;
+  }
+  if (message.kind === 'location') return 'Shared location';
+  return 'Message';
 }
 
 function pickRecorderMime(): string {
@@ -218,6 +298,13 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const [recordingMs, setRecordingMs] = useState<number | null>(null);
   const [sendingVoice, setSendingVoice] = useState(false);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
+  const [sendingAttachment, setSendingAttachment] = useState(false);
+  const [sendingLocation, setSendingLocation] = useState(false);
+  const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
+  const [attachmentState, setAttachmentState] = useState<
+    Record<string, 'loading' | 'error'>>({});
   const [invite, setInvite] = useState<CallInvite | null>(null);
   const [callStates, setCallStates] = useState<Record<string, CallState>>({});
 
@@ -251,7 +338,22 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const audioContextRef = useRef<AudioContext | null>(null);
   // Sessions Admin manually left / declined: never auto-rejoin.
   const suppressedSessionsRef = useRef<Set<string>>(new Set());
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingPreviewUrlRef = useRef<string | null>(null);
+  pendingPreviewUrlRef.current = pendingPreviewUrl;
+  const attachmentUrlsRef = useRef<Record<string, string>>({});
+  attachmentUrlsRef.current = attachmentUrls;
+  const attachmentLoadingRef = useRef<Set<string>>(new Set());
   const joiningRef = useRef(false);
+  // Incoming-call ringing: oscillator after user interaction
+  // (autoplay-safe), vibration where available, visual banner
+  // always. Stops on join / leave / decline / call end, 30s cap.
+  const ringRef = useRef<{
+    sessionId: string; startedAt: number;
+    interval: number; cap: number; stopTimer: number | null;
+  } | null>(null);
+  const ringAudioRef = useRef<AudioContext | null>(null);
+  const ringUnlockedRef = useRef(false);
 
   const selected = groups.find((g) => g.id === selectedId) || null;
   const selectedDm = dmConversations.find(
@@ -386,6 +488,17 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     setReplyTo(null);
     setTextDraft('');
     setMessages([]);
+    setPendingFile(null);
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+      setPendingPreviewUrl(null);
+    }
+    setAttachmentState({});
+    attachmentLoadingRef.current.clear();
+    setAttachmentUrls((prev) => {
+      for (const url of Object.values(prev)) URL.revokeObjectURL(url);
+      return {};
+    });
     setAudioUrls((prev) => {
       for (const url of Object.values(prev)) URL.revokeObjectURL(url);
       return {};
@@ -420,7 +533,89 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     }
   }, []);
 
+const ringBeep = useCallback(() => {
+    try {
+      if (!ringAudioRef.current) ringAudioRef.current = new AudioContext();
+      const ctx = ringAudioRef.current;
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+      if (ctx.state !== 'running' || !ringUnlockedRef.current) return;
+      const now = ctx.currentTime;
+      [880, 660].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const start = now + i * 0.28;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.12, start + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.26);
+      });
+    } catch { /* ringtone is best-effort */ }
+  }, []);
+
+  const stopRinging = useCallback((brief = false) => {
+    const ring = ringRef.current;
+    if (!ring) return;
+    if (brief) {
+      const remain = 1200 - (Date.now() - ring.startedAt);
+      if (remain > 0) {
+        if (ring.stopTimer === null) {
+          ring.stopTimer = window.setTimeout(() => stopRinging(), remain);
+        }
+        return;
+      }
+    }
+    window.clearInterval(ring.interval);
+    window.clearTimeout(ring.cap);
+    if (ring.stopTimer !== null) window.clearTimeout(ring.stopTimer);
+    ringRef.current = null;
+    try { navigator.vibrate?.(0); } catch { /* ignore */ }
+  }, []);
+
+  const startRinging = useCallback((sessionId: string) => {
+    if (ringRef.current?.sessionId === sessionId) return;
+    stopRinging();
+    const pulse = () => {
+      ringBeep();
+      try { navigator.vibrate?.([400, 200, 400]); } catch { /* ignore */ }
+    };
+    ringRef.current = {
+      sessionId,
+      startedAt: Date.now(),
+      interval: window.setInterval(pulse, 2000),
+      cap: window.setTimeout(() => stopRinging(), 30000),
+      stopTimer: null,
+    };
+    pulse();
+  }, [ringBeep, stopRinging]);
+
+  // Unlock ringtone audio on any user interaction.
+  useEffect(() => {
+    const unlock = () => {
+      ringUnlockedRef.current = true;
+      try {
+        if (!ringAudioRef.current) ringAudioRef.current = new AudioContext();
+        if (ringAudioRef.current.state === 'suspended') {
+          void ringAudioRef.current.resume().catch(() => {});
+        }
+      } catch { /* ignore */ }
+      if (ringRef.current) ringBeep();
+    };
+    document.addEventListener('pointerdown', unlock, { passive: true });
+    document.addEventListener('keydown', unlock);
+    return () => {
+      document.removeEventListener('pointerdown', unlock);
+      document.removeEventListener('keydown', unlock);
+      stopRinging();
+    };
+  }, [ringBeep, stopRinging]);
+
   const stopLocalCall = useCallback(() => {
+    stopRinging();
     for (const participantId of [...peersRef.current.keys()]) closePeer(participantId);
     if (localStreamRef.current) {
       for (const track of localStreamRef.current.getTracks()) track.stop();
@@ -441,7 +636,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     setMuted(false);
     setJoining(false);
     joiningRef.current = false;
-  }, [closePeer]);
+  }, [closePeer, stopRinging]);
 
   const ensurePeer = useCallback((participantId: string): RTCPeerConnection => {
     const existing = peersRef.current.get(participantId);
@@ -538,7 +733,14 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       if (!sendSocket({ type: 'call_join', ...callJoinFields(key), muted: false })) {
         throw new Error('Live socket is not connected yet. Wait a moment and retry.');
       }
-      setInvite(null);
+      stopRinging(true);
+      const ringRemain = ringRef.current
+        ? 1200 - (Date.now() - ringRef.current.startedAt) : 0;
+      if (ringRemain > 0) {
+        window.setTimeout(() => setInvite(null), ringRemain);
+      } else {
+        setInvite(null);
+      }
       startSpeakingDetection(stream);
     } catch (err) {
       stopLocalCall();
@@ -550,7 +752,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       joiningRef.current = false;
       setJoining(false);
     }
-  }, [sendSocket, startSpeakingDetection, stopLocalCall]);
+  }, [sendSocket, startSpeakingDetection, stopLocalCall, stopRinging]);
 
   function leaveCall() {
     const key = callKeyRef.current;
@@ -559,6 +761,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       suppressedSessionsRef.current.add(callSessionRef.current);
     }
     if (key) sendSocket({ type: 'call_leave', ...callJoinFields(key) });
+    stopRinging();
     setInvite(null);
     stopLocalCall();
   }
@@ -582,9 +785,10 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     const key = callKeyOf(incoming.roomType, incoming.roomId, incoming.conversationId);
     if (!key) return;
     if (callKeyRef.current === key) return; // already in this call
+    startRinging(incoming.sessionId);
+    setInvite(incoming); // visual incoming banner always
     if (callKeyRef.current || joiningRef.current) {
-      setInvite(incoming); // busy in another call: show, don't switch
-      return;
+      return; // busy in another call: show/ring, don't switch
     }
     let permission = 'prompt';
     try {
@@ -595,17 +799,20 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       permission = 'prompt';
     }
     if (suppressedSessionsRef.current.has(incoming.sessionId)
-      || callKeyRef.current) return;
+      || callKeyRef.current) {
+      if (!callKeyRef.current) stopRinging();
+      return;
+    }
     if (permission === 'granted' && incoming.autoAccept) {
       setFeedback({
         type: 'ok',
         text: `Incoming call in ${incoming.name || 'chat'} — joining automatically.`,
       });
       await joinCall(key);
-    } else {
-      setInvite(incoming);
     }
-  }, [joinCall]);
+    // Not auto-accepted: invite banner + ringing stay until
+    // Join / Decline / call end.
+  }, [joinCall, startRinging, stopRinging]);
 
   // ---- Live socket ---------------------------------------------------------
 
@@ -656,7 +863,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
           const groupId = String(message.groupId || '');
           setGroups((prev) => prev.filter((g) => g.id !== groupId));
           if (callKeyRef.current === `group:${groupId}`) stopLocalCall();
-        } else if (type === 'chat_message_created' || type === 'voice_message_created') {
+        } else if (type === 'chat_message_created' || type === 'voice_message_created'
+          || type === 'attachment_message_created' || type === 'location_message_created') {
           const chat = message.message as ChatMessage;
           if (!chat) return;
           const key = convKeyOfMessage(chat);
@@ -668,7 +876,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             // Bump unread badges from the server truth.
             void loadAll();
           }
-        } else if (type === 'chat_message_deleted' || type === 'voice_message_deleted') {
+        } else if (type === 'chat_message_deleted' || type === 'voice_message_deleted'
+          || type === 'attachment_message_deleted' || type === 'location_message_deleted') {
           const messageId = String(message.messageId || '');
           setMessages((prev) => prev.filter((m) => m.id !== messageId));
         } else if (type === 'chat_messages_read') {
@@ -705,6 +914,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             if (call.sessionId) setCallSessionId(call.sessionId);
           }
           if (!call.active) {
+            if (ringRef.current?.sessionId === call.sessionId) stopRinging();
             setInvite((prev) => (prev && prev.sessionId === call.sessionId
               ? null : prev));
           }
@@ -807,6 +1017,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             (message.conversationId as string) || null,
           );
           if (key) noteCallState(key, { active: false, participants: [], sessionId: String(message.sessionId || '') || null });
+          if (ringRef.current?.sessionId === message.sessionId) stopRinging();
           setInvite((prev) => (prev && prev.sessionId === message.sessionId
             ? null : prev));
           if (key && callKeyRef.current === key) stopLocalCall();
@@ -838,9 +1049,15 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       try { socket?.close(); } catch { /* ignore */ }
     };
   }, [adminToken, closePeer, ensurePeer, handleInvite, loadAll, markConvRead,
-    noteCallState, onUnauthorized, sendSocket, stopLocalCall]);
+    noteCallState, onUnauthorized, sendSocket, stopLocalCall, stopRinging]);
 
   useEffect(() => () => {
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+    }
+    for (const url of Object.values(attachmentUrlsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
     stopLocalCall();
     if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
     if (recordStreamRef.current) {
@@ -935,6 +1152,12 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
 
   async function handleSendText(e: FormEvent) {
     e.preventDefault();
+    // With a file attached, the text box is its caption and Send
+    // sends the attachment instead of a plain text message.
+    if (pendingFile) {
+      await handleSendAttachment();
+      return;
+    }
     const key = currentConvKeyRef.current;
     const text = textDraft.trim();
     if (!key || !text || sendingText) return;
@@ -960,6 +1183,235 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       setSendingText(false);
     }
   }
+
+  function clearPendingFile() {
+    setPendingFile(null);
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+      setPendingPreviewUrl(null);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }
+
+  function handlePickFile(file: File | null) {
+    if (!file) return;
+    if (file.size === 0) {
+      setFeedback({ type: 'err', text: 'That file is empty.' });
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setFeedback({
+        type: 'err',
+        text: `File is too large (${formatBytes(file.size)}). `
+          + `Maximum is ${formatBytes(MAX_ATTACHMENT_BYTES)}.`,
+      });
+      return;
+    }
+    setFeedback(null);
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+    }
+    setPendingFile(file);
+    setPendingPreviewUrl(
+      file.type.startsWith('image/') ? URL.createObjectURL(file) : null);
+  }
+
+  async function handleSendAttachment() {
+    const key = currentConvKeyRef.current;
+    const file = pendingFile;
+    if (!key || !file || sendingAttachment) return;
+    setSendingAttachment(true);
+    try {
+      const dataBase64 = await blobToBase64(file);
+      const { ok, body } = await request(messagesPath(key), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'attachment',
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          size: file.size,
+          dataBase64,
+          caption: textDraft.trim() || null,
+          replyToId: replyTo?.id || null,
+        }),
+      });
+      if (ok) {
+        const message = body.message as ChatMessage;
+        if (currentConvKeyRef.current === key) {
+          setMessages((prev) => (prev.some((m) => m.id === message.id)
+            ? prev : [...prev, message]));
+        }
+        clearPendingFile();
+        setTextDraft('');
+        setReplyTo(null);
+        setFeedback({
+          type: 'ok',
+          text: file.type.startsWith('image/')
+            ? 'Photo sent.' : 'File sent.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while sending attachment.' });
+    } finally {
+      setSendingAttachment(false);
+    }
+  }
+
+  async function handleShareLocation() {
+    const key = currentConvKeyRef.current;
+    if (!key || sendingLocation) return;
+    if (!navigator.geolocation) {
+      setFeedback({
+        type: 'err',
+        text: 'Location is not available in this browser.',
+      });
+      return;
+    }
+    setSendingLocation(true);
+    setFeedback(null);
+    try {
+      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: true,
+          timeout: 15_000,
+          maximumAge: 0,
+        });
+      });
+      const { ok, body } = await request(messagesPath(key), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'location',
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+          accuracy: position.coords.accuracy,
+          capturedAt: new Date(position.timestamp).toISOString(),
+          replyToId: replyTo?.id || null,
+        }),
+      });
+      if (ok) {
+        const message = body.message as ChatMessage;
+        if (currentConvKeyRef.current === key) {
+          setMessages((prev) => (prev.some((m) => m.id === message.id)
+            ? prev : [...prev, message]));
+        }
+        setReplyTo(null);
+        setFeedback({ type: 'ok', text: 'Current location shared.' });
+      }
+    } catch (err) {
+      const code = (err as GeolocationPositionError)?.code;
+      setFeedback({
+        type: 'err',
+        text: code === 1
+          ? 'Location permission denied. Allow location for this site and retry.'
+          : code === 3
+            ? 'Location timed out. Retry in an open area.'
+            : 'Could not get your current location.',
+      });
+    } finally {
+      setSendingLocation(false);
+    }
+  }
+
+  // Authenticated attachment blob: GET <messages base>/:id/attachment
+  // with the Admin bearer header, shown/downloaded via object URL.
+  async function fetchAttachmentBlob(
+    message: ChatMessage,
+  ): Promise<Blob | null> {
+    const key = currentConvKeyRef.current;
+    if (!key) return null;
+    const res = await fetch(
+      `${messagesPath(key)}/${encodeURIComponent(message.id)}/attachment`,
+      { headers: headers() },
+    );
+    if (res.status === 401) {
+      onUnauthorized?.();
+      return null;
+    }
+    if (!res.ok) {
+      setFeedback({
+        type: 'err',
+        text: `Could not load attachment (HTTP ${res.status}).`,
+      });
+      return null;
+    }
+    return res.blob();
+  }
+
+  async function loadAttachmentImage(message: ChatMessage) {
+    if (attachmentUrlsRef.current[message.id]
+      || attachmentLoadingRef.current.has(message.id)) return;
+    const key = currentConvKeyRef.current;
+    attachmentLoadingRef.current.add(message.id);
+    setAttachmentState((prev) => ({ ...prev, [message.id]: 'loading' }));
+    try {
+      const blob = await fetchAttachmentBlob(message);
+      if (!blob) throw new Error('attachment load failed');
+      const url = URL.createObjectURL(blob);
+      if (currentConvKeyRef.current !== key) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      setAttachmentUrls((prev) => ({ ...prev, [message.id]: url }));
+      setAttachmentState((prev) => {
+        const next = { ...prev };
+        delete next[message.id];
+        return next;
+      });
+    } catch {
+      if (currentConvKeyRef.current === key) {
+        setAttachmentState((prev) => ({ ...prev, [message.id]: 'error' }));
+      }
+    } finally {
+      attachmentLoadingRef.current.delete(message.id);
+    }
+  }
+
+  async function downloadAttachment(message: ChatMessage) {
+    const meta = attachmentOf(message);
+    try {
+      let url = attachmentUrlsRef.current[message.id];
+      let revoke = false;
+      if (!url) {
+        const blob = await fetchAttachmentBlob(message);
+        if (!blob) return;
+        url = URL.createObjectURL(blob);
+        revoke = true;
+      }
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = meta.fileName || 'attachment';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      if (revoke) {
+        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while downloading attachment.' });
+    }
+  }
+
+  // Inline photo previews: load image attachments (authenticated
+  // blob) as they appear, one at a time so a long history does not
+  // fire a burst of downloads.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      for (const message of messages) {
+        if (cancelled) return;
+        if (message.kind === 'attachment' && isImageAttachment(message)
+          && !attachmentUrlsRef.current[message.id]
+          && !attachmentLoadingRef.current.has(message.id)) {
+          // eslint-disable-next-line no-await-in-loop
+          await loadAttachmentImage(message);
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages]);
 
   async function startRecording() {
     if (!currentConvKeyRef.current || recordingMs !== null || sendingVoice) return;
@@ -1224,6 +1676,137 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     );
   }
 
+  function renderAttachment(message: ChatMessage) {
+    const meta = attachmentOf(message);
+    const caption = meta.caption || message.text;
+    const url = attachmentUrls[message.id];
+    const state = attachmentState[message.id];
+    const sizeLabel = formatBytes(meta.size);
+    return (
+      <div className="mt-2">
+        {isImageAttachment(message) ? (
+          url ? (
+            <a
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`Open photo ${meta.fileName}`}
+              className="block max-w-sm overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700"
+            >
+              <img
+                src={url}
+                alt={caption || meta.fileName || 'Shared photo'}
+                className="max-h-80 w-full object-cover"
+                loading="lazy"
+              />
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void loadAttachmentImage(message)}
+              disabled={state === 'loading'}
+              className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+            >
+              <ImageIcon className="h-4 w-4" />
+              {state === 'loading'
+                ? 'Loading photo…'
+                : state === 'error' ? 'Retry photo' : 'View photo'}
+            </button>
+          )
+        ) : (
+          <div className="flex max-w-md flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
+            <FileText className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">
+                {meta.fileName}
+              </span>
+              <span className="block text-xs text-slate-400">
+                {[sizeLabel, meta.mimeType].filter(Boolean).join(' · ')}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void downloadAttachment(message)}
+              className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+            >
+              <Download className="h-4 w-4" />
+              Download
+            </button>
+          </div>
+        )}
+        <p className="mt-1.5 truncate text-xs text-slate-400">
+          {meta.fileName}{sizeLabel ? ` · ${sizeLabel}` : ''}
+        </p>
+        {caption && (
+          <p className="mt-1 text-sm whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
+            {caption}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  function renderLocation(message: ChatMessage) {
+    const location = locationOf(message);
+    if (!location) {
+      return (
+        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          Shared location (coordinates unavailable)
+        </p>
+      );
+    }
+    const coords = `${location.latitude},${location.longitude}`;
+    const embedUrl = `https://maps.google.com/maps?q=${coords}&z=17&output=embed`;
+    const mapsUrl = `https://www.google.com/maps?q=${coords}`;
+    const directionsUrl = 'https://www.google.com/maps/dir/?api=1'
+      + `&destination=${coords}&travelmode=driving`;
+    const walkUrl = 'https://www.google.com/maps/dir/?api=1'
+      + `&destination=${coords}&travelmode=walking`;
+    const accuracyLabel = typeof location.accuracy === 'number'
+      ? ` · ±${Math.round(location.accuracy)} m` : '';
+    const capturedLabel = location.capturedAt
+      ? ` · ${formatWhen(location.capturedAt)}` : '';
+    const linkBtn = `${btn} border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300`;
+    return (
+      <div className="mt-2 max-w-md overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
+        <div className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+          <MapPin className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
+          <span className="min-w-0 truncate tabular-nums">
+            Shared location · {location.latitude.toFixed(6)},{' '}
+            {location.longitude.toFixed(6)}{accuracyLabel}{capturedLabel}
+          </span>
+        </div>
+        <iframe
+          title={`Shared location from ${message.senderName}`}
+          src={embedUrl}
+          className="h-56 w-full border-0 sm:h-64"
+          loading="lazy"
+          referrerPolicy="no-referrer-when-downgrade"
+          allowFullScreen
+        />
+        <div className="flex flex-wrap gap-2 px-3 py-2.5">
+          <a
+            href={directionsUrl}
+            target="_blank"
+            rel="noreferrer"
+            className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
+          >
+            <Navigation className="h-4 w-4" />
+            Directions
+          </a>
+          <a href={walkUrl} target="_blank" rel="noreferrer" className={linkBtn}>
+            <Footprints className="h-4 w-4" />
+            Walk
+          </a>
+          <a href={mapsUrl} target="_blank" rel="noreferrer" className={linkBtn}>
+            <MapPin className="h-4 w-4" />
+            Open Maps
+          </a>
+        </div>
+      </div>
+    );
+  }
+
   function renderMessages() {
     return (
       <div>
@@ -1232,8 +1815,9 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         </h3>
         {messages.length === 0 ? (
           <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
-            No messages yet. Send text or a voice message below — offline
-            devices can read, play and reply later. Messages keep 30 days.
+            No messages yet. Send text, a voice message, a photo/file or
+            your location below — offline devices can read, play and reply
+            later. Messages keep 30 days.
           </p>
         ) : (
           <ul className="mb-3 space-y-2">
@@ -1275,7 +1859,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
                   {message.replyToId && (
                     <p className="mt-0.5 truncate text-xs text-slate-400">
                       Reply to {replyTarget
-                        ? `${replyTarget.senderName}${replyTarget.kind === 'text' && replyTarget.text ? `: ${replyTarget.text}` : ''}`
+                        ? `${replyTarget.senderName}: ${messagePreview(replyTarget)}`
                         : 'an earlier message'}
                     </p>
                   )}
@@ -1283,6 +1867,10 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
                     <p className="mt-1 text-sm whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
                       {message.text ?? '(message unavailable)'}
                     </p>
+                  ) : message.kind === 'attachment' ? (
+                    renderAttachment(message)
+                  ) : message.kind === 'location' ? (
+                    renderLocation(message)
                   ) : (
                     <div className="mt-2 flex flex-wrap items-center gap-2">
                       {audioUrls[message.id] ? (
@@ -1334,10 +1922,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
           <div className="mb-2 flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
             <Reply className="h-4 w-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate">
-              Replying to {replyTo.senderName}
-              {replyTo.kind === 'text' && replyTo.text
-                ? `: ${replyTo.text}`
-                : ` (${formatDuration(replyTo.durationMs || 0)})`}
+              Replying to {replyTo.senderName}: {messagePreview(replyTo)}
             </span>
             <button
               type="button"
@@ -1350,37 +1935,103 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
           </div>
         )}
 
+        {pendingFile && (
+          <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900/70 dark:bg-emerald-950/50">
+            {pendingPreviewUrl ? (
+              <img
+                src={pendingPreviewUrl}
+                alt=""
+                className="h-11 w-11 shrink-0 rounded-lg object-cover"
+              />
+            ) : (
+              <FileText className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+            )}
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-semibold text-emerald-900 dark:text-emerald-200">
+                {pendingFile.name}
+              </span>
+              <span className="block text-xs text-emerald-700 dark:text-emerald-400">
+                {formatBytes(pendingFile.size)} · type a caption below (optional),
+                then Send
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={clearPendingFile}
+              disabled={sendingAttachment}
+              aria-label="Remove attachment"
+              className="inline-flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-lg text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         <form onSubmit={handleSendText} className="mb-2 flex flex-col gap-2 sm:flex-row">
           <input
             value={textDraft}
             onChange={(e) => setTextDraft(e.target.value)}
-            placeholder="Type a message…"
+            placeholder={pendingFile ? 'Add a caption (optional)…' : 'Type a message…'}
             maxLength={MAX_TEXT_CHARS}
             className={input}
-            aria-label="Text message"
+            aria-label={pendingFile ? 'Attachment caption' : 'Text message'}
           />
           <button
             type="submit"
-            disabled={!textDraft.trim() || sendingText}
+            disabled={sendingText || sendingAttachment
+              || (!pendingFile && !textDraft.trim())}
             className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
           >
             <Send className="h-4 w-4" />
-            {sendingText ? 'Sending…' : 'Send'}
+            {sendingText || sendingAttachment
+              ? 'Sending…'
+              : pendingFile ? 'Send attachment' : 'Send'}
           </button>
         </form>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          aria-label="Attach photo or file"
+          onChange={(e) => {
+            handlePickFile(e.target.files?.[0] || null);
+            e.target.value = '';
+          }}
+        />
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={sendingAttachment || recordingMs !== null}
+            className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+          >
+            <Paperclip className="h-4 w-4" />
+            Attach photo/file
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleShareLocation()}
+            disabled={sendingLocation || recordingMs !== null}
+            className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+          >
+            <MapPin className="h-4 w-4" />
+            {sendingLocation ? 'Getting location…' : 'Share current location'}
+          </button>
+        </div>
 
         {recordingMs === null ? (
           <button
             type="button"
             onClick={() => void startRecording()}
             disabled={sendingVoice}
-            className={`${btn} w-full border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 sm:w-auto`}
+            className={`${btn} mt-2 w-full border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 sm:w-auto`}
           >
             <Mic className="h-4 w-4" />
             {sendingVoice ? 'Sending…' : replyTo ? 'Record reply' : 'Record voice message'}
           </button>
         ) : (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <span className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-700 dark:bg-red-950/60 dark:text-red-300">
               <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
               Recording {formatDuration(recordingMs)} / 2:00
@@ -1420,8 +2071,9 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
               Device Groups &amp; Voice
             </h2>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              Groups, Public room and personal DMs: text and voice messages
-              plus live voice calls. Messages keep 30 days, voice max 2 minutes.
+              Groups, Public room and personal DMs: text, voice, photo/file
+              and location messages plus live voice calls. Messages keep
+              30 days, voice max 2 minutes, attachments max 5 MB.
               Device-to-device DMs are private and are not shown to Admin.
             </p>
           </div>
@@ -1454,7 +2106,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-3 dark:border-red-900/70 dark:bg-red-950/60">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
           <p className="min-w-0 flex-1 text-sm font-semibold text-red-800 dark:text-red-200">
-            Incoming call from {invite.caller?.name || 'a device'} in {invite.name || 'chat'}.
+            Incoming call from {invite.caller?.name || 'a device'} in {invite.name || 'chat'} — ringing…
             Tap Join to enable microphone and join.
           </p>
           <button
@@ -1470,6 +2122,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             type="button"
             onClick={() => {
               suppressedSessionsRef.current.add(invite.sessionId);
+              stopRinging();
               setInvite(null);
             }}
             className={`${btn} border border-red-200 bg-white text-red-700 dark:border-red-900 dark:bg-transparent dark:text-red-300`}
@@ -1724,8 +2377,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
               Public room — all active devices ({publicRoom?.memberCount ?? 0})
             </h3>
             <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
-              Every active device and Admin can read, send text and voice
-              messages, and join the live call. Off or expired devices are
+              Every active device and Admin can read, send text, voice,
+              photo/file and location messages, and join the live call. Off or expired devices are
               excluded automatically; there is no add/remove.
             </p>
             {(publicRoom?.members || []).length > 0 && (
@@ -1764,9 +2417,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
                 const peerId = conv.peer.deviceId || '';
                 const isSelected = peerId === selectedDmPeer;
                 const preview = conv.lastMessage
-                  ? (conv.lastMessage.kind === 'text'
-                    ? conv.lastMessage.text || ''
-                    : `Voice message (${formatDuration(conv.lastMessage.durationMs || 0)})`)
+                  ? messagePreview(conv.lastMessage)
                   : 'No messages yet';
                 return (
                   <li key={conv.id}>
