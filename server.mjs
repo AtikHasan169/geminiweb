@@ -95,14 +95,53 @@ import {
   setDeviceLiveHooks,
 } from './src/devices.mjs';
 import { createDeviceSocketHub } from './src/device-socket.mjs';
+import {
+  GROUP_LIMITS,
+  deviceGroupAuthorizeCall,
+  deviceGroupGet,
+  deviceGroupsAdminAddMember,
+  deviceGroupsAdminCreate,
+  deviceGroupsAdminDelete,
+  deviceGroupsAdminList,
+  deviceGroupsAdminPatch,
+  deviceGroupsAdminRemoveMember,
+  deviceGroupsForDevice,
+  setDeviceGroupLiveHooks,
+  voiceMessageAudio,
+  voiceMessageCreate,
+  voiceMessageDelete,
+  voiceMessagesList,
+} from './src/device-groups.mjs';
 import { createAiSocketHub } from './src/ai-socket.mjs';
 
 // Live Admin Devices socket: panel presence + instant control, with
 // the 60 s HTTP heartbeat as fallback. Auth is the first socket
 // message (device token / admin session token), never the URL.
+// WebRTC ICE for group voice calls: public STUN by default; set
+// TURN_URL (+ TURN_USERNAME/TURN_CREDENTIAL) for a TURN relay when
+// panel devices sit behind strict NAT. Credentials are only handed
+// to Admin / authenticated group members (call_joined + group reads).
+function groupIceServers() {
+  const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+  const turnUrl = (process.env.TURN_URL || '').trim();
+  if (turnUrl) {
+    const turn = { urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean) };
+    if ((process.env.TURN_USERNAME || '').trim()) {
+      turn.username = process.env.TURN_USERNAME.trim();
+    }
+    if ((process.env.TURN_CREDENTIAL || '').trim()) {
+      turn.credential = process.env.TURN_CREDENTIAL.trim();
+    }
+    servers.push(turn);
+  }
+  return servers;
+}
+
 const deviceSocketHub = createDeviceSocketHub({
   validateDeviceToken: (token) => deviceValidateTokenForSocket(token),
   validateAdminToken: (token) => verifyAdminSessionToken(token),
+  authorizeGroupCall: (groupId, actor) => deviceGroupAuthorizeCall(groupId, actor),
+  iceServers: () => groupIceServers(),
   onDeviceLocation: (deviceId, location) => deviceUpdateLocation(deviceId, location),
   onPresence: async (deviceId) => {
     const view = await deviceTouchSeen(deviceId);
@@ -112,6 +151,10 @@ const deviceSocketHub = createDeviceSocketHub({
 setDeviceLiveHooks({
   onChange: (evt) => deviceSocketHub.handleDeviceChange(evt),
   isOnline: (id, lastSeenAt) => deviceSocketHub.isOnline(id, lastSeenAt),
+});
+setDeviceGroupLiveHooks({
+  onEvent: (evt) => deviceSocketHub.handleGroupEvent(evt),
+  isDeviceOnline: (id, lastSeenAt) => deviceSocketHub.isOnline(id, lastSeenAt),
 });
 
 // AI generation socket: an addition beside HTTP generate/protocol
@@ -406,6 +449,10 @@ const IDENTITY_LIMITS = {
 // e-Passport portal login from Admin: tight per-admin+IP limit, since
 // each attempt presents real portal credentials upstream.
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
+
+// Voice-message uploads are large-ish; listing/playback is cheap.
+const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
+const VOICE_READ_LIMIT = createRateLimiter({ limit: 240, windowMs: 60_000 });
 
 function identityLimitBucket(pathname) {
   if (pathname === '/api/nid/mobile') return 'mobile';
@@ -1016,6 +1063,204 @@ async function route(req, res) {
     }
     const { status, payload } = await devicesAdminPatch(id, body);
     sendJson(res, status, payload, cors);
+    return;
+  }
+
+
+  // -- Device groups + group voice messages --------------------------------
+  // Admin: existing admin auth (session / ADMIN_PASSWORD). Panel:
+  // active x-device-token and current group membership. Voice audio
+  // is encrypted at rest; only metadata rides list/socket payloads.
+  // Live group voice calls signal over /api/device/socket
+  // (call_join/call_signal/call_mute/call_speaking/call_leave).
+  const withCallState = (payload) => {
+    if (!payload || typeof payload !== 'object') return payload;
+    const decorate = (group) => (group && group.id
+      ? { ...group, call: deviceSocketHub.getCallState(group.id) }
+      : group);
+    return {
+      ...payload,
+      ...(Array.isArray(payload.groups)
+        ? { groups: payload.groups.map(decorate) } : {}),
+      ...(payload.group ? { group: decorate(payload.group) } : {}),
+      // ICE/TURN credentials only on success: a non-member device
+      // probing a group id must not collect them from the 404.
+      ...(payload.ok ? { iceServers: groupIceServers() } : {}),
+    };
+  };
+  const readGroupJson = async (maxBytes) => {
+    try {
+      return { body: await readJsonLimited(maxBytes) };
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      return {
+        errorStatus: status,
+        errorPayload: {
+          ok: false,
+          error: status === 413 ? 'Request body exceeds the size limit.' : 'Invalid JSON body.',
+          code: status === 413 ? 'payload_too_large' : 'bad_request',
+        },
+      };
+    }
+  };
+  const voiceRateLimited = (limiter, actorKey) => {
+    const verdict = limiter.hit(actorKey);
+    if (verdict.allowed) return false;
+    sendJson(res, 429, {
+      ok: false,
+      error: 'Too many voice message requests. Wait a moment and try again.',
+      code: 'rate_limited',
+      retry_after: verdict.retryAfter,
+    }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+    return true;
+  };
+  // Shared voice-message sub-routes for Admin and panel actors.
+  // Returns true when the request was handled.
+  const handleVoiceMessages = async (actor, actorKey, groupId, messageId) => {
+    if (!messageId && method === 'GET') {
+      if (voiceRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+      const { status, payload } = await voiceMessagesList(groupId, actor, query);
+      sendJson(res, status, payload, cors);
+      return true;
+    }
+    if (!messageId && method === 'POST') {
+      if (voiceRateLimited(VOICE_UPLOAD_LIMIT, actorKey)) return true;
+      const { body, errorStatus, errorPayload } = await readGroupJson(
+        GROUP_LIMITS.voiceMaxBodyBytes);
+      if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return true; }
+      const { status, payload } = await voiceMessageCreate(groupId, actor, body);
+      sendJson(res, status, payload, cors);
+      return true;
+    }
+    if (messageId && method === 'GET') {
+      if (voiceRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+      const audioResult = await voiceMessageAudio(groupId, messageId, actor);
+      if (audioResult.status !== 200) {
+        sendJson(res, audioResult.status, audioResult.payload, cors);
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': audioResult.mimeType,
+        'Content-Length': audioResult.audio.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...cors,
+      });
+      res.end(audioResult.audio);
+      return true;
+    }
+    if (messageId && method === 'DELETE') {
+      const { status, payload } = await voiceMessageDelete(groupId, messageId, actor);
+      sendJson(res, status, payload, cors);
+      return true;
+    }
+    return false;
+  };
+
+  if (pathname === '/api/admin/device-groups' && (method === 'GET' || method === 'POST')) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (method === 'GET') {
+      const { status, payload } = await deviceGroupsAdminList();
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    }
+    const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
+    if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return; }
+    const { status, payload } = await deviceGroupsAdminCreate(body);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  const adminGroupMatch = pathname.match(
+    /^\/api\/admin\/device-groups\/([^/]+)(?:\/(members)(?:\/([^/]+))?|\/(voice-messages)(?:\/([^/]+))?)?$/,
+  );
+  if (adminGroupMatch) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const groupId = decodeURIComponent(adminGroupMatch[1]);
+    const actor = { kind: 'admin' };
+    if (adminGroupMatch[4]) {
+      const handled = await handleVoiceMessages(
+        actor, `admin:${clientIp(req)}`, groupId,
+        adminGroupMatch[5] ? decodeURIComponent(adminGroupMatch[5]) : null);
+      if (handled) return;
+    } else if (adminGroupMatch[2] && method === 'POST' && !adminGroupMatch[3]) {
+      const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
+      if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return; }
+      const { status, payload } = await deviceGroupsAdminAddMember(groupId, body);
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    } else if (adminGroupMatch[2] && method === 'DELETE' && adminGroupMatch[3]) {
+      const { status, payload } = await deviceGroupsAdminRemoveMember(
+        groupId, decodeURIComponent(adminGroupMatch[3]));
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    } else if (!adminGroupMatch[2] && method === 'GET') {
+      const { status, payload } = await deviceGroupGet(groupId, actor);
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    } else if (!adminGroupMatch[2] && method === 'PATCH') {
+      const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
+      if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return; }
+      const { status, payload } = await deviceGroupsAdminPatch(groupId, body);
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    } else if (!adminGroupMatch[2] && method === 'DELETE') {
+      const { status, payload } = await deviceGroupsAdminDelete(groupId);
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
+  if (pathname === '/api/device/groups' && method === 'GET') {
+    if (!deviceToken) {
+      sendJson(res, 401, {
+        ok: false, error: 'An active bookmarklet device token is required.',
+        code: 'device_required',
+      }, cors);
+      return;
+    }
+    const check = await deviceValidateToken(deviceToken);
+    if (!check.ok) {
+      sendJson(res, check.payload.code === 'store_unavailable' ? 503 : 403,
+        check.payload, cors);
+      return;
+    }
+    const { status, payload } = await deviceGroupsForDevice(check.device);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  const deviceGroupMatch = pathname.match(
+    /^\/api\/device\/groups\/([^/]+)(?:\/(voice-messages)(?:\/([^/]+))?)?$/,
+  );
+  if (deviceGroupMatch) {
+    if (!deviceToken) {
+      sendJson(res, 401, {
+        ok: false, error: 'An active bookmarklet device token is required.',
+        code: 'device_required',
+      }, cors);
+      return;
+    }
+    const check = await deviceValidateToken(deviceToken);
+    if (!check.ok) {
+      sendJson(res, check.payload.code === 'store_unavailable' ? 503 : 403,
+        check.payload, cors);
+      return;
+    }
+    const groupId = decodeURIComponent(deviceGroupMatch[1]);
+    const actor = {
+      kind: 'device', deviceId: check.device.id, deviceName: check.device.name,
+    };
+    if (deviceGroupMatch[2]) {
+      const handled = await handleVoiceMessages(
+        actor, `device:${check.device.id}`, groupId,
+        deviceGroupMatch[3] ? decodeURIComponent(deviceGroupMatch[3]) : null);
+      if (handled) return;
+    } else if (method === 'GET') {
+      const { status, payload } = await deviceGroupGet(groupId, actor);
+      sendJson(res, status, withCallState(payload), cors);
+      return;
+    }
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
     return;
   }
 
@@ -1804,10 +2049,12 @@ async function route(req, res) {
       '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile', '/api/nid/benefit',
       '/api/device/activate', '/api/device/status', '/api/device/event',
       '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
-      '/api/admin/devices',
+      '/api/admin/devices', '/api/admin/device-groups', '/api/device/groups',
     ]);
     if (knownPaths.has(pathname)
       || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind))?$/.test(pathname)
+      || /^\/api\/admin\/device-groups\/[^/]+(?:\/(?:members(?:\/[^/]+)?|voice-messages(?:\/[^/]+)?))?$/.test(pathname)
+      || /^\/api\/device\/groups\/[^/]+(?:\/voice-messages(?:\/[^/]+)?)?$/.test(pathname)
       || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {

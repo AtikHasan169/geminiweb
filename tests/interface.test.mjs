@@ -510,3 +510,32 @@ test('Admin Devices expanded card embeds a live location map', () => {
   assert.doesNotMatch(devices, /maps\/dir\/\?api=1&origin=/);
 });
 
+test('Admin Device Groups card: groups, live call, voice messages, mobile targets', () => {
+  const app = read('ui', 'src', 'App.tsx');
+  assert.match(app, /DeviceGroupsAdminCard/);
+  const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
+  // Group management + call + voice surfaces.
+  for (const label of [
+    'Device Groups &amp; Voice', 'Create group', 'Delete group',
+    'Live voice call', 'Start call', 'Join call', 'Voice messages',
+    'Record voice message', 'Stop &amp; send', 'Speaking', 'Muted',
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  // WebRTC mesh + socket signaling contract.
+  assert.match(card, /new RTCPeerConnection/);
+  assert.match(card, /getUserMedia/);
+  assert.match(card, /MediaRecorder/);
+  for (const eventName of [
+    'call_join', 'call_leave', 'call_signal', 'call_mute', 'call_speaking',
+    'call_joined', 'call_participant_joined', 'call_participant_left',
+    'call_participant_state', 'voice_message_created',
+  ]) {
+    assert.ok(card.includes(eventName), eventName);
+  }
+  assert.match(card, /\/api\/admin\/device-groups/);
+  assert.match(card, /\/api\/device\/socket/);
+  // Mobile: 44px tap targets and the shared card shell.
+  assert.match(card, /min-h-\[44px\]/);
+  assert.match(card, /rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6/);
+});
