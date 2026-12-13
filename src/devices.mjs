@@ -314,10 +314,16 @@ export function createDeviceService(options = {}) {
 
 
   function locationSecrets() {
+    // Server-only secrets only: panel-held APP/GATEWAY passwords must
+    // never be able to decrypt device coordinates.
     const secrets = [];
-    if (options.secret) secrets.push(String(options.secret));
-    for (const value of storageSecretsFromEnv(env)) {
-      if (!secrets.includes(value)) secrets.push(value);
+    if (options.locationSecret) secrets.push(String(options.locationSecret));
+    for (const name of [
+      'DEVICE_LOCATION_SECRET', 'COOKIE_ENCRYPTION_SECRET',
+      'SESSION_SECRET', 'EPASSPORT_STATE_SECRET',
+    ]) {
+      const value = env && typeof env[name] === 'string' ? env[name].trim() : '';
+      if (value && !secrets.includes(value)) secrets.push(value);
     }
     return secrets;
   }
@@ -1022,6 +1028,11 @@ export function createDeviceService(options = {}) {
         return errorResult(403, 'device_expired', 'This device has expired.');
       }
       const nowIso = new Date(now()).toISOString();
+      if (doc.installationId && doc.installationId !== installationId) {
+        doc.lastLocationBlob = null;
+        doc.lastLocationStatus = null;
+        doc.lastLocationAt = null;
+      }
       doc.installationId = installationId;
       doc.panelVersion = typeof body.panelVersion === 'string'
         ? body.panelVersion.trim().slice(0, 64) : null;
@@ -1219,7 +1230,7 @@ export function createDeviceService(options = {}) {
   async function updateLocation(deviceId, rawLocation) {
     const r = await enqueue(() => withStore(async (col) => {
       const doc = await col.findOne({ _id: deviceId });
-      if (!doc || !doc.installationId) return false;
+      if (!doc || !doc.installationId || computedStatus(doc) !== 'active') return false;
       if (!recordLocation(doc, rawLocation)) return false;
       doc.lastSeenAt = new Date(now()).toISOString();
       await save(col, doc);

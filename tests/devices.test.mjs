@@ -1093,6 +1093,7 @@ test('heartbeat rejects invalid, off and expired devices', async () => {
 test('device last location is encrypted, Admin-only, throttled, denied kept', async () => {
   const events = [];
   const { service, collection, advance } = makeService({
+    env: { SESSION_SECRET: 'location-test-secret' },
     onDeviceChange: (evt) => events.push(evt),
   });
   const { token, device } = await createAndActivate(service);

@@ -48,7 +48,7 @@ async function makeWorld() {
   let hub;
   const service = createDeviceService({
     collection,
-    env: {},
+    env: { SESSION_SECRET: 'location-test-secret' },
     secret: 'test-secret',
     onDeviceChange: (evt) => { if (hub) hub.handleDeviceChange(evt); },
     isDeviceSocketOnline: (id, lastSeenAt) => (hub ? hub.isOnline(id, lastSeenAt) : null),
