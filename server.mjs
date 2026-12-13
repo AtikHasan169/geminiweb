@@ -1748,7 +1748,12 @@ async function route(req, res) {
       const result = await mobileNidCheck(body);
       sendJson(res, 200, { ok: true, ...result }, cors);
     } catch (err) {
-      sendJson(res, errorStatus(err), { ok: false, error: errorDetail(err), code: err.code || 'upstream_error' }, cors);
+      sendJson(res, errorStatus(err), {
+        ok: false, error: errorDetail(err), code: err.code || 'upstream_error',
+        ...(err.fallback ? { fallback: err.fallback } : {}),
+        ...(err.recaptcha_site_key ? { recaptcha_site_key: err.recaptcha_site_key } : {}),
+        ...(err.recaptcha_action ? { recaptcha_action: err.recaptcha_action } : {}),
+      }, cors);
     }
     return;
   }
