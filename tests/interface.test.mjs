@@ -461,3 +461,13 @@ test('Refresh Models button gives visible feedback and always fetches fresh', ()
   // Server marks the models payload uncacheable.
   assert.match(read('server.mjs'), /'Cache-Control': 'no-store'/);
 });
+
+
+test('Admin Devices shows last location with map link and denied state', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  assert.match(devices, /Last location/);
+  assert.match(devices, /Location denied/);
+  assert.match(devices, /Location unavailable/);
+  assert.match(devices, /google\.com\/maps\?q=/);
+  assert.match(devices, /Open map/);
+});

@@ -56,6 +56,7 @@ async function makeWorld() {
   hub = createDeviceSocketHub({
     validateDeviceToken: (token) => service.validateTokenForSocket(token),
     validateAdminToken: (token) => token === 'admin-session-token',
+    onDeviceLocation: (id, location) => service.updateLocation(id, location),
     onPresence: async (deviceId) => {
       const view = await service.touchDeviceSeen(deviceId);
       if (view) hub.broadcastAdmin({ type: 'device_updated', device: view });
@@ -238,6 +239,15 @@ test('presence: device connect online in Admin, multi-socket, last close offline
       (m) => m.type === 'device_updated' && m.device.id === device.id && m.device.online === true,
       'admin online update');
     assert.ok(onlineMsg.device.lastSeenAt);
+    panel1.send({ type: 'location', location: {
+      status: 'granted', latitude: 23.8103, longitude: 90.4125,
+      accuracy: 20, timestamp: Date.now(),
+    } });
+    const locationMsg = await admin.waitFor(
+      (m) => m.type === 'device_updated' && m.device.id === device.id
+        && m.device.lastLocation?.status === 'granted',
+      'admin location update');
+    assert.equal(locationMsg.device.lastLocation.latitude, 23.8103);
 
     const panel2 = await wsClient(world.port);
     panel2.send({ type: 'auth', role: 'device', token });

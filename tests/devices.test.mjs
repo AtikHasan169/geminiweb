@@ -1089,3 +1089,46 @@ test('heartbeat rejects invalid, off and expired devices', async () => {
   assert.equal(expired.status, 403);
   assert.equal(expired.payload.code, 'device_expired');
 });
+
+test('device last location is encrypted, Admin-only, throttled, denied kept', async () => {
+  const events = [];
+  const { service, collection, advance } = makeService({
+    onDeviceChange: (evt) => events.push(evt),
+  });
+  const { token, device } = await createAndActivate(service);
+  const location = {
+    status: 'granted', latitude: 23.8103, longitude: 90.4125,
+    accuracy: 18, timestamp: Date.parse('2026-12-03T00:00:00.000Z'),
+  };
+  const beat = await service.heartbeat(token, { location });
+  assert.equal(beat.status, 200);
+  assert.equal('lastLocation' in beat.payload.device, false,
+    'panel public device never receives location');
+  const stored = [...collection.docs.values()][0];
+  assert.equal(typeof stored.lastLocationBlob, 'string');
+  assert.equal(JSON.stringify(stored).includes('23.8103'), false,
+    'coordinates are not stored plaintext');
+  assert.equal(JSON.stringify(stored).includes('90.4125'), false);
+  let list = await service.adminList();
+  assert.deepEqual(list.payload.devices[0].lastLocation, {
+    status: 'granted', latitude: 23.8103, longitude: 90.4125,
+    accuracy: 18, timestamp: '2026-12-03T00:00:00.000Z',
+  });
+  const blob = stored.lastLocationBlob;
+  advance(60_000);
+  await service.heartbeat(token, { location: { ...location, timestamp: location.timestamp + 60_000 } });
+  assert.equal([...collection.docs.values()][0].lastLocationBlob, blob,
+    'near-identical location throttled for 5 minutes');
+  advance(5 * 60_000);
+  assert.equal(await service.updateLocation(device.id, {
+    status: 'denied', timestamp: Date.parse('2026-12-03T00:06:00.000Z'),
+  }), true);
+  list = await service.adminList();
+  assert.equal(list.payload.devices[0].lastLocation.status, 'denied');
+  assert.ok(events.some((evt) => evt.kind === 'location'
+    && evt.device.lastLocation.status === 'denied'),
+  'socket/Admin live update carries location state');
+  assert.equal(await service.updateLocation(device.id, {
+    status: 'granted', latitude: 999, longitude: 0,
+  }), false, 'invalid coordinates rejected');
+});

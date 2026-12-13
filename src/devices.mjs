@@ -17,7 +17,10 @@
 // counts, and a hashed family/application fingerprint for work counting
 // (only the hash is received/stored; raw citizen identifiers are ignored).
 import crypto from 'node:crypto';
-import { getMongoCollection, storageSecretFromEnv } from './mongo.mjs';
+import {
+  decryptJsonBlob, encryptJsonBlob, getMongoCollection,
+  storageSecretFromEnv, storageSecretsFromEnv,
+} from './mongo.mjs';
 
 export const DEVICE_COLLECTION = 'bookmarklet_devices';
 
@@ -245,6 +248,43 @@ function deltaCounts(latest, base) {
   return delta;
 }
 
+
+const LOCATION_STATUSES = new Set(['granted', 'denied', 'unavailable', 'timeout']);
+const LOCATION_WRITE_MS = 5 * 60_000;
+
+// Whitelist-only device location. Coordinates are validated here and
+// encrypted before storage; they are never logged or returned to the
+// panel (Admin view only).
+export function sanitizeDeviceLocation(raw, nowMs = Date.now()) {
+  if (!isPlainObject(raw)) return null;
+  const status = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
+  if (!LOCATION_STATUSES.has(status)) return null;
+  let timestamp = null;
+  const rawTs = raw.timestamp ?? raw.at ?? raw.capturedAt;
+  const tsMs = typeof rawTs === 'number' ? rawTs
+    : (typeof rawTs === 'string' ? Date.parse(rawTs) : NaN);
+  if (Number.isFinite(tsMs) && tsMs > 0 && tsMs <= nowMs + 5 * 60_000
+      && tsMs >= nowMs - 7 * 24 * 60 * 60_000) {
+    timestamp = new Date(tsMs).toISOString();
+  }
+  if (status !== 'granted') return { status, timestamp };
+  const latitude = Number(raw.latitude ?? raw.lat);
+  const longitude = Number(raw.longitude ?? raw.lng ?? raw.lon);
+  const accuracy = Number(raw.accuracy);
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90
+      || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    return null;
+  }
+  return {
+    status,
+    latitude,
+    longitude,
+    accuracy: Number.isFinite(accuracy) && accuracy >= 0
+      ? Math.min(accuracy, 100_000) : null,
+    timestamp,
+  };
+}
+
 export function createDeviceService(options = {}) {
   const env = options.env || process.env;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
@@ -270,6 +310,61 @@ export function createDeviceService(options = {}) {
     // signed with a per-process key: devices/keys still persist in
     // MongoDB, browsers just re-activate after a restart.
     return storageSecretFromEnv(env) || EPHEMERAL_SECRET;
+  }
+
+
+  function locationSecrets() {
+    const secrets = [];
+    if (options.secret) secrets.push(String(options.secret));
+    for (const value of storageSecretsFromEnv(env)) {
+      if (!secrets.includes(value)) secrets.push(value);
+    }
+    return secrets;
+  }
+
+  function decryptLastLocation(doc) {
+    if (!doc || typeof doc.lastLocationBlob !== 'string' || !doc.lastLocationBlob) {
+      return doc && doc.lastLocationStatus
+        ? { status: doc.lastLocationStatus, timestamp: doc.lastLocationAt || null }
+        : null;
+    }
+    for (const value of locationSecrets()) {
+      try {
+        const parsed = decryptJsonBlob(doc.lastLocationBlob, value);
+        const clean = sanitizeDeviceLocation(parsed, now() + 8 * 24 * 60 * 60_000);
+        if (clean) return { ...clean, timestamp: clean.timestamp || doc.lastLocationAt || null };
+      } catch { /* try next configured secret */ }
+    }
+    return doc.lastLocationStatus
+      ? { status: doc.lastLocationStatus, timestamp: doc.lastLocationAt || null }
+      : null;
+  }
+
+  // Returns true when doc changed. Throttled: identical/near-identical
+  // reports inside 5 minutes do not rewrite Mongo or notify Admin.
+  function recordLocation(doc, rawLocation) {
+    const location = sanitizeDeviceLocation(rawLocation, now());
+    if (!location) return false;
+    const secrets = locationSecrets();
+    if (!secrets.length) return false; // never store coordinates plaintext
+    const previous = decryptLastLocation(doc);
+    const receivedAt = new Date(now()).toISOString();
+    const capturedAt = location.timestamp || receivedAt;
+    if (previous && previous.status === location.status
+        && doc.lastLocationAt
+        && now() - Date.parse(doc.lastLocationAt) < LOCATION_WRITE_MS) {
+      if (location.status !== 'granted') return false;
+      if (Math.abs((previous.latitude ?? 999) - location.latitude) < 0.0001
+          && Math.abs((previous.longitude ?? 999) - location.longitude) < 0.0001) {
+        return false;
+      }
+    }
+    doc.lastLocationBlob = encryptJsonBlob(
+      { ...location, timestamp: capturedAt }, secrets[0]);
+    doc.lastLocationStatus = location.status;
+    doc.lastLocationAt = capturedAt;
+    doc.updatedAt = receivedAt;
+    return true;
   }
 
   function tokenKey() {
@@ -621,6 +716,7 @@ export function createDeviceService(options = {}) {
       boundAt: doc.boundAt || null,
       counts: countsOf(doc),
       lastWorkAt: doc.lastWorkAt || null,
+      lastLocation: decryptLastLocation(doc),
       lastBhataUser: doc.lastBhataUser || null,
       bhataAccountHistory: history,
       fingerprintCount: Array.isArray(doc.fingerprints) ? doc.fingerprints.length : 0,
@@ -695,10 +791,10 @@ export function createDeviceService(options = {}) {
   // Records the bhata account + sidebar counts carried by a panel call.
   // Returns true when the document changed enough to need a save (account
   // switch, new account, changed counts, or the last-seen throttle).
-  function recordPresence(doc, rawBhataUser, rawSidebarCounts) {
+  function recordPresence(doc, rawBhataUser, rawSidebarCounts, rawLocation) {
     const nowMs = now();
     const nowIso = new Date(nowMs).toISOString();
-    let changed = false;
+    let changed = recordLocation(doc, rawLocation);
     const user = sanitizeBhataUser(rawBhataUser);
     if (user) {
       const key = bhataUserKey(user);
@@ -933,7 +1029,7 @@ export function createDeviceService(options = {}) {
       doc.lastSeenAt = nowIso;
       doc.updatedAt = nowIso;
       doc.sessionVersion = (Number(doc.sessionVersion) || 0) + 1;
-      recordPresence(doc, body.bhataUser, body.sidebarCounts);
+      recordPresence(doc, body.bhataUser, body.sidebarCounts, body.location);
       await save(col, doc);
       notifyChange(doc, 'activate');
       return result(200, { ok: true, token: issueToken(doc), device: publicDevice(doc) });
@@ -947,7 +1043,7 @@ export function createDeviceService(options = {}) {
     return enqueue(() => withStore(async (col) => {
       const { doc, error } = await validateTokenInStore(col, token);
       if (error) return error;
-      if (recordPresence(doc, opts.bhataUser, opts.sidebarCounts)) {
+      if (recordPresence(doc, opts.bhataUser, opts.sidebarCounts, opts.location)) {
         doc.lastSeenAt = new Date(now()).toISOString();
         doc.updatedAt = doc.lastSeenAt;
         await save(col, doc);
@@ -970,7 +1066,7 @@ export function createDeviceService(options = {}) {
     return enqueue(() => withStore(async (col) => {
       const { doc, error } = await validateTokenInStore(col, token);
       if (error) return error;
-      if (recordPresence(doc, safeBody.bhataUser, safeBody.sidebarCounts)) {
+      if (recordPresence(doc, safeBody.bhataUser, safeBody.sidebarCounts, safeBody.location)) {
         doc.lastSeenAt = new Date(now()).toISOString();
         doc.updatedAt = doc.lastSeenAt;
         await save(col, doc);
@@ -1008,7 +1104,7 @@ export function createDeviceService(options = {}) {
       if (error) return error;
       const eventIds = Array.isArray(doc.eventIds) ? doc.eventIds : [];
       if (eventIds.includes(eventId)) {
-        if (recordPresence(doc, body.bhataUser, body.sidebarCounts)) {
+        if (recordPresence(doc, body.bhataUser, body.sidebarCounts, body.location)) {
           doc.lastSeenAt = new Date(now()).toISOString();
           doc.updatedAt = doc.lastSeenAt;
           await save(col, doc);
@@ -1019,7 +1115,7 @@ export function createDeviceService(options = {}) {
         return result(200, { ok: true, counts: countsOf(doc) });
       }
       const nowIso = new Date(now()).toISOString();
-      recordPresence(doc, body.bhataUser, body.sidebarCounts);
+      recordPresence(doc, body.bhataUser, body.sidebarCounts, body.location);
       const counts = countsOf(doc);
       let counted = true;
       if (fingerprint) {
@@ -1115,6 +1211,23 @@ export function createDeviceService(options = {}) {
       return { ok: false, code: 'store_unavailable' };
     }
     return r;
+  }
+
+
+  // Authenticated device-socket location report. The hub only calls
+  // this for a socket already bound to this device id.
+  async function updateLocation(deviceId, rawLocation) {
+    const r = await enqueue(() => withStore(async (col) => {
+      const doc = await col.findOne({ _id: deviceId });
+      if (!doc || !doc.installationId) return false;
+      if (!recordLocation(doc, rawLocation)) return false;
+      doc.lastSeenAt = new Date(now()).toISOString();
+      await save(col, doc);
+      notifyChange(doc, 'location');
+      return true;
+    }));
+    if (r && r.payload && r.payload.code === 'store_unavailable') return false;
+    return Boolean(r);
   }
 
   // Socket presence connect/disconnect: persist last_seen and return
@@ -1347,6 +1460,9 @@ export function createDeviceService(options = {}) {
         // Old key and old browser token die immediately.
         doc.sessionVersion = (Number(doc.sessionVersion) || 0) + 1;
         doc.installationId = null;
+        doc.lastLocationBlob = null;
+        doc.lastLocationStatus = null;
+        doc.lastLocationAt = null;
         doc.boundAt = null;
         doc.panelVersion = null;
         doc.updatedAt = new Date(now()).toISOString();
@@ -1364,6 +1480,9 @@ export function createDeviceService(options = {}) {
       if (!doc) return errorResult(404, 'not_found', 'Device not found.');
       doc.sessionVersion = (Number(doc.sessionVersion) || 0) + 1;
       doc.installationId = null;
+      doc.lastLocationBlob = null;
+      doc.lastLocationStatus = null;
+      doc.lastLocationAt = null;
       doc.boundAt = null;
       doc.panelVersion = null;
       doc.updatedAt = new Date(now()).toISOString();
@@ -1388,6 +1507,7 @@ export function createDeviceService(options = {}) {
     activate,
     status,
     heartbeat,
+    updateLocation,
     event,
     validateToken,
     validateTokenForSocket,
@@ -1406,6 +1526,7 @@ const defaultService = createDeviceService();
 export const deviceActivate = (body, opts) => defaultService.activate(body, opts);
 export const deviceStatus = (token, opts) => defaultService.status(token, opts);
 export const deviceHeartbeat = (token, body) => defaultService.heartbeat(token, body);
+export const deviceUpdateLocation = (id, location) => defaultService.updateLocation(id, location);
 export const deviceEvent = (token, body) => defaultService.event(token, body);
 export const deviceValidateToken = (token) => defaultService.validateToken(token);
 export const deviceValidateTokenForSocket = (token) => defaultService.validateTokenForSocket(token);

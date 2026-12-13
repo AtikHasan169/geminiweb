@@ -83,6 +83,7 @@ import {
   deviceHeartbeat,
   deviceStatus,
   deviceTouchSeen,
+  deviceUpdateLocation,
   deviceValidateToken,
   deviceValidateTokenForSocket,
   devicesAdminCreate,
@@ -102,6 +103,7 @@ import { createAiSocketHub } from './src/ai-socket.mjs';
 const deviceSocketHub = createDeviceSocketHub({
   validateDeviceToken: (token) => deviceValidateTokenForSocket(token),
   validateAdminToken: (token) => verifyAdminSessionToken(token),
+  onDeviceLocation: (deviceId, location) => deviceUpdateLocation(deviceId, location),
   onPresence: async (deviceId) => {
     const view = await deviceTouchSeen(deviceId);
     if (view) deviceSocketHub.broadcastAdmin({ type: 'device_updated', device: view });
@@ -431,6 +433,7 @@ async function route(req, res) {
   }
 
   const readJson = async () => parseJsonBody(await readBody(req));
+  const readJsonLimited = async (maxBytes) => parseJsonBody(await readBody(req, maxBytes));
   const query = Object.fromEntries(url.searchParams);
 
   // Device-token guard: when the bookmarklet panel sends x-device-token

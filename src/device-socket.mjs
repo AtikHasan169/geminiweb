@@ -195,6 +195,8 @@ export function createDeviceSocketHub(options = {}) {
   const validateDeviceToken = options.validateDeviceToken;
   const validateAdminToken = options.validateAdminToken;
   const onPresence = typeof options.onPresence === 'function' ? options.onPresence : null;
+  const onDeviceLocation = typeof options.onDeviceLocation === 'function'
+    ? options.onDeviceLocation : null;
   const authTimeoutMs = options.authTimeoutMs ?? AUTH_TIMEOUT_MS;
   const pingIntervalMs = options.pingIntervalMs ?? PING_INTERVAL_MS;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
@@ -448,6 +450,12 @@ export function createDeviceSocketHub(options = {}) {
         return;
       }
       if (message.type === 'ping') conn.send({ type: 'pong' });
+      if (message.type === 'location' && conn.role === 'device' && conn.deviceId
+          && onDeviceLocation) {
+        // Authenticated device only; coordinates go to the encrypted
+        // device store and Admin feed, never to logs or other panels.
+        Promise.resolve(onDeviceLocation(conn.deviceId, message.location)).catch(() => {});
+      }
       // Other client messages are ignored: control flows server->panel,
       // work/account data keeps riding the HTTP endpoints.
     }

@@ -69,6 +69,14 @@ interface DeviceProgress {
   rateTable: RateRow[];
 }
 
+interface DeviceLocation {
+  status: 'granted' | 'denied' | 'unavailable' | 'timeout';
+  latitude?: number;
+  longitude?: number;
+  accuracy?: number | null;
+  timestamp?: string | null;
+}
+
 interface DeviceAdmin {
   id: string;
   name: string;
@@ -84,6 +92,7 @@ interface DeviceAdmin {
   boundAt: string | null;
   counts: { work: number; extract: number; identityCheck: number };
   lastWorkAt: string | null;
+  lastLocation: DeviceLocation | null;
   lastBhataUser: BhataUser | null;
   bhataAccountHistory: (BhataUser & {
     firstSeenAt: string;
@@ -174,6 +183,19 @@ function countsLine(counts: SidebarCounts | null): string {
 function signedCountsLine(counts: SidebarCounts | null): string {
   if (!counts) return '—';
   return SIDEBAR_LABELS.map(({ key }) => fmtSigned(counts[key])).join(' / ');
+}
+
+
+function locationLabel(location: DeviceLocation | null): string {
+  if (!location) return 'Location not reported';
+  if (location.status === 'denied') return 'Location denied';
+  if (location.status === 'timeout') return 'Location timed out';
+  if (location.status !== 'granted'
+      || typeof location.latitude !== 'number'
+      || typeof location.longitude !== 'number') return 'Location unavailable';
+  const accuracy = typeof location.accuracy === 'number'
+    ? ` (±${Math.round(location.accuracy)} m)` : '';
+  return `Location ${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}${accuracy}`;
 }
 
 function agoLabel(seconds: number | null): string {
@@ -805,6 +827,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       Today {device.todayWork} · Total {device.counts.work}
                       {' · '}Expires {device.expiresAt ? formatDate(device.expiresAt) : 'never'}
                       {' · '}Last seen {agoLabel(device.lastSeenAgoSeconds)}
+                      {' · '}{locationLabel(device.lastLocation)}
                     </span>
                   </span>
                   <ChevronDown className={`mt-1 h-4 w-4 shrink-0 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
@@ -894,6 +917,29 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       </div>
                     ))}
                   </dl>
+                  <div className="mt-3 min-w-0">
+                    <div className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">Last location</div>
+                    <div className="mt-0.5 font-medium break-words text-slate-700 tabular-nums dark:text-slate-200">
+                      {locationLabel(device.lastLocation)}
+                      {device.lastLocation?.timestamp
+                        ? ` · ${formatDate(device.lastLocation.timestamp)}` : ''}
+                      {device.lastLocation?.status === 'granted'
+                        && typeof device.lastLocation.latitude === 'number'
+                        && typeof device.lastLocation.longitude === 'number' ? (
+                        <>
+                          {' · '}
+                          <a
+                            className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
+                            href={`https://www.google.com/maps?q=${device.lastLocation.latitude},${device.lastLocation.longitude}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open map
+                          </a>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
                     </div>
                   </details>
 
