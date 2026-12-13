@@ -48,6 +48,14 @@ async function postJson(
   return data;
 }
 
+// Bangla digits (০-৯) → English, then the existing space/hyphen
+// separator stripping. The API normalizes again server-side.
+function cleanIdentityNumber(value: string): string {
+  return value
+    .replace(/[০-৯]/g, (ch) => String('০১২৩৪৫৬৭৮৯'.indexOf(ch)))
+    .replace(/[\s-]/g, '');
+}
+
 function parseDob(dob: string): { day: number; month: number; year: number } | null {
   const m = dob.trim().match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
   if (!m) return null;
@@ -157,7 +165,7 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
     if (running) return;
     setError(null);
     setData(null);
-    const cleanNid = nid.replace(/[\s-]/g, '');
+    const cleanNid = cleanIdentityNumber(nid);
     if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) {
       setError({ message: 'NID number must be 10, 13 or 17 digits.' });
       return;
@@ -285,7 +293,7 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
     if (running) return;
     setError(null);
     setData(null);
-    const cleanNumber = number.replace(/[\s-]/g, '');
+    const cleanNumber = cleanIdentityNumber(number);
     if (!/^\d+$/.test(cleanNumber)) {
       setError({ message: `${numberLabel} must be digits only.` });
       return;
@@ -449,7 +457,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
   async function handleCheck() {
     if (running) return;
     setError(null); setData(null);
-    const cleanNid = nid.replace(/[\s-]/g, '');
+    const cleanNid = cleanIdentityNumber(nid);
     if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) { setError({ message: 'NID number must be 10, 13 or 17 digits.' }); return; }
     if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
     if (!/^01[3-9]\d{8}$/.test(mobile.replace(/[\s-]/g, ''))) { setError({ message: 'Mobile number must be 11 digits starting 01.' }); return; }
@@ -489,7 +497,7 @@ function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
   async function handleCheck() {
     if (running) return;
     setError(null); setData(null);
-    const cleanId = id.replace(/[\s-]/g, '');
+    const cleanId = cleanIdentityNumber(id);
     if (kind === 'brn' ? !/^\d{17}$/.test(cleanId) : !/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanId)) {
       setError({ message: kind === 'brn' ? 'BRN number must be 17 digits.' : 'NID number must be 10, 13 or 17 digits.' }); return;
     }

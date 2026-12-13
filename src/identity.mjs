@@ -19,6 +19,7 @@ import {
   NID_BASE_URL,
   TIN_BASE_URL,
 } from './config.mjs';
+import { normalizeBanglaDigits } from './digits.mjs';
 import { binaryChat } from './generate.mjs';
 import { binaryModelFor, selectModel } from './models.mjs';
 import { estimateTokens, usage } from './usage.mjs';
@@ -299,7 +300,7 @@ export async function nidValidate(body) {
   }
   const payload = verifySessionBlob(body.session_id, 'nid');
   const form = new URLSearchParams({
-    nid: String(body.nid),
+    nid: normalizeBanglaDigits(body.nid),
     day: String(body.day),
     month: String(body.month),
     year: String(body.year),
@@ -638,7 +639,7 @@ export async function brnValidate(body) {
   const birthDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   const form = new FormData();
   form.append('__RequestVerificationToken', payload.token || '');
-  form.append('UBRN', String(body.brn));
+  form.append('UBRN', normalizeBanglaDigits(body.brn));
   form.append('BirthDate', birthDate);
   form.append('CaptchaDeText', payload.captcha_de || '');
   form.append('CaptchaInputText', String(body.captcha));
@@ -682,7 +683,7 @@ export function normalizeTinMobile(raw) {
 }
 
 export async function mobileNidCheck(body, fetchImpl = fetch) {
-  const nid = String((body && body.nid) || '').replace(/\D+/g, '');
+  const nid = normalizeBanglaDigits((body && body.nid) || '').replace(/\D+/g, '');
   const dob = String((body && body.dob) || '').trim();
   const mobileNumber = normalizeTinMobile(body && (body.mobile ?? body.mobileNumber));
   if (!/^(?:\d{10}|\d{13}|\d{17})$/.test(nid)
@@ -793,7 +794,7 @@ export function classifyBenefitPayload(status, payload) {
 export async function benefitCheck(body, fetchImpl = fetch) {
   const typeRaw = String((body && (body.type ?? body.verification_type)) ?? 'nid').toLowerCase();
   const isBrn = typeRaw === 'brn' || typeRaw === '2';
-  const id = String((body && (body.id ?? body.nid ?? body.brn ?? body.verification_number)) || '')
+  const id = normalizeBanglaDigits((body && (body.id ?? body.nid ?? body.brn ?? body.verification_number)) || '')
     .replace(/\D+/g, '');
   const dob = String((body && body.dob) || '').trim();
   const idOk = isBrn ? /^\d{17}$/.test(id) : /^(?:\d{10}|\d{13}|\d{17})$/.test(id);

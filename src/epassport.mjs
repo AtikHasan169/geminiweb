@@ -55,6 +55,7 @@
 // rotation from there.
 // Nothing here logs NIDs, DOBs, passwords, tokens or the phone number.
 import crypto from 'node:crypto';
+import { normalizeBanglaDigits } from './digits.mjs';
 import {
   decryptJsonBlob,
   encryptJsonBlob,
@@ -165,7 +166,7 @@ export function parseEpassportInput(body) {
     throw codedError(400, 'bad_request', 'Request body must be a JSON object with nid and dob.');
   }
   const rawNid = (typeof body.nid === 'string' || typeof body.nid === 'number')
-    ? String(body.nid).replace(/\s+/g, '')
+    ? normalizeBanglaDigits(body.nid).replace(/\s+/g, '')
     : '';
   if (!/^\d+$/.test(rawNid) || ![10, 13, 17].includes(rawNid.length)) {
     throw codedError(400, 'bad_request', 'NID must be 10, 13 or 17 digits.');

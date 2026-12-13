@@ -20,6 +20,8 @@ const PLACEHOLDER_GIF_BYTES = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buf
 let brnCaptchaMode = 'real'; // 'real' | 'placeholder-then-real' | 'placeholder'
 let brnImageHits = 0;
 const brnRequests = [];
+let nidValidateBody = null;
+let brnValidateBody = null;
 
 // --- Mock upstream fetch (NID + BDRIS) ------------------------------------
 const realFetch = globalThis.fetch;
@@ -31,6 +33,7 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response(body, { status: 200, headers: h });
   };
   if (u.includes('/nid-pub/claim-account/validate')) {
+    nidValidateBody = init.body;
     return new Response(JSON.stringify({
       status: 'SUCCESS',
       success: { template: 'https://services.nidw.gov.bd/nid-pub/partial/1' },
@@ -50,6 +53,7 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response('<html><head><meta name="_csrf" content="CSRF-ABC-123"></head></html>', { status: 200, headers });
   }
   if (u.includes('/UBRNVerification/Search')) {
+    brnValidateBody = init.body;
     return ok(BRN_RESULT_HTML);
   }
   if (u.includes('/captcha.gif')) {
@@ -435,6 +439,72 @@ test('benefit check: beneficiary on 422 gender gate, application-only, none, unv
   await assert.rejects(
     () => identity.benefitCheck({ type: 'brn', id: '123', dob: '1990-01-15' }, mk(200, {})),
     (err) => err.code === 'bad_request');
+});
+
+test('Bangla/mixed digits normalize to English before every upstream NID/BRN payload', async () => {
+  // /api/nid/validate — separators preserved exactly as before.
+  const nidStartRes = await identity.nidStart();
+  await identity.nidValidate({
+    session_id: nidStartRes.session_id, nid: '১2৩৪ ৫৬৭৮-৯০',
+    day: 15, month: 1, year: 1990, captcha: 'AB12',
+  });
+  assert.equal(new URLSearchParams(nidValidateBody).get('nid'), '1234 5678-90');
+
+  // /api/brn/validate — separators preserved exactly as before.
+  const brnStartRes = await identity.brnStart();
+  await identity.brnValidate({
+    session_id: brnStartRes.session_id, brn: '২000 ১২৩৪৫৬৭৮৯০১২৩',
+    day: 15, month: 1, year: 1990, captcha: '55',
+  });
+  assert.equal(brnValidateBody.get('UBRN'), '2000 1234567890123');
+
+  // /api/nid/mobile — existing separator stripping still applies.
+  let mobileForm = null;
+  await identity.mobileNidCheck(
+    { nid: '১২৩৪-৫৬৭৮ ৯০', dob: '1990-01-15', mobile: '01712345678' },
+    async (url, init) => {
+      if (String(url).endsWith('/TinApplication/VerifyMobileAgainstNid')) {
+        mobileForm = new URLSearchParams(init.body);
+      }
+      return new Response(JSON.stringify({ success: true, name: 'SYNTHETIC PERSON' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+  assert.equal(mobileForm.get('NID'), '1234567890');
+
+  // /api/nid/benefit — NID and BRN, incl. the verification_number alias.
+  const benefitBodies = [];
+  const benefitFetch = async (url, init) => {
+    benefitBodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({
+      beneficiary_id: null, application_id: null, current_program: null,
+      errors: [{ code: 'application_missing' }],
+    }), { status: 422, headers: { 'Content-Type': 'application/json' } });
+  };
+  await identity.benefitCheck(
+    { type: 'nid', id: '১২৩৪-৫৬৭৮ ৯০', dob: '1990-01-15' }, benefitFetch);
+  await identity.benefitCheck(
+    { type: 'brn', verification_number: '২000-১২৩৪৫৬৭৮৯০১২৩', dob: '1990-01-15' }, benefitFetch);
+  assert.equal(benefitBodies[0].verification_number, '1234567890');
+  assert.equal(benefitBodies[0].verification_type, 1);
+  assert.equal(benefitBodies[1].verification_number, '20001234567890123');
+  assert.equal(benefitBodies[1].verification_type, 2);
+
+  // Invalid Bangla-digit input is still rejected, never sent upstream.
+  let upstreamHits = 0;
+  const countingFetch = async () => { upstreamHits += 1; throw new Error('must not be called'); };
+  await assert.rejects(
+    () => identity.mobileNidCheck(
+      { nid: '১২৩', dob: '1990-01-15', mobile: '01712345678' }, countingFetch),
+    (err) => err.code === 'bad_request' && err.status === 400);
+  await assert.rejects(
+    () => identity.benefitCheck(
+      { type: 'brn', id: '১২৩৪৫৬৭৮৯০১২৩৪৫৬', dob: '1990-01-15' }, countingFetch),
+    (err) => err.code === 'bad_request' && err.status === 400);
+  await assert.rejects(
+    () => identity.benefitCheck(
+      { type: 'nid', id: '১২৩৪৫৬৭৮৯X', dob: '1990-01-15' }, countingFetch),
+    (err) => err.code === 'bad_request' && err.status === 400);
+  assert.equal(upstreamHits, 0);
 });
 
 after(() => { globalThis.fetch = realFetch; });

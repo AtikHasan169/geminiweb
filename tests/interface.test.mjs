@@ -200,6 +200,11 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /FC Bhata Benefit/);
   assert.match(card, /\/api\/nid\/mobile/);
   assert.match(card, /\/api\/nid\/benefit/);
+  // Bangla digits normalize to English in every NID/BRN input before
+  // length validation (e-Passport, captcha, mobile, benefit).
+  assert.match(card, /function cleanIdentityNumber/);
+  assert.match(card, /\[০-৯\]/);
+  assert.equal(card.match(/cleanIdentityNumber\((nid|number|id)\)/g).length, 4);
   // e-Passport NID: no captcha, {nid, dob} to the epassport route.
   assert.match(card, /\/api\/nid\/epassport/);
   assert.match(card, /fatherFullName/);

@@ -604,6 +604,25 @@ test('validation: bad NID and impossible DOB are 400 bad_request with no upstrea
   assert.equal(h.calls.length, 0);
 });
 
+test('Bangla/mixed-digit NID normalizes to English before the portal check', async () => {
+  const h = makeHarness({ doc: validAccessDoc() });
+  const { status, payload } = await epassportNidCheck(
+    { nid: '১2৩৪ ৫৬৭৮৯০', dob: FAKE_DOB }, h.options,
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.ok, true);
+  const check = h.portalCalls().find((c) => c.path.endsWith('/nid'));
+  assert.equal(check.search, `?NID=${FAKE_NID}`);
+  // Invalid Bangla-digit input is still rejected with no upstream calls.
+  const h2 = makeHarness({ doc: validAccessDoc() });
+  for (const nid of ['১২৩৪৫', '১২৩৪৫৬৭৮৯a']) {
+    const bad = await epassportNidCheck({ nid, dob: FAKE_DOB }, h2.options);
+    assert.equal(bad.status, 400);
+    assert.equal(bad.payload.code, 'bad_request');
+  }
+  assert.equal(h2.calls.length, 0);
+});
+
 test('not configured: missing Mongo URI / phone, and no seed with empty store', async () => {
   const h1 = makeHarness({ doc: validAccessDoc() });
   const r1 = await epassportNidCheck(
