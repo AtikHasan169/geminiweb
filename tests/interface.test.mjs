@@ -557,7 +557,7 @@ test('Admin Device Groups card: photo/file attachments and shared location', () 
     'Attach photo/file', 'Send attachment', 'Add a caption (optional)',
     'Remove attachment', 'Share current location', 'Getting location',
     'Shared location', 'Directions', 'Walk', 'Open Maps', 'Download',
-    'Open full photo', 'Full view', 'Loading photo',
+    'View photo', 'Retry photo', 'Loading photo…',
   ]) {
     assert.ok(card.includes(label), label);
   }
@@ -570,7 +570,7 @@ test('Admin Device Groups card: photo/file attachments and shared location', () 
   assert.match(card, /dataBase64,/);
   assert.match(card, /caption: textDraft\.trim\(\) \|\| null/);
   assert.match(card, /request\(messagesPath\(key\)/);
-  // Inline photo preview + file download go through the authenticated
+  // Photo file card (View photo full view + Download) goes through the authenticated
   // attachment endpoint (Admin bearer header) as a blob object URL,
   // never a bare unauthenticated src.
   assert.match(card, /\$\{messagesPath\(key\)\}\/\$\{encodeURIComponent\(message\.id\)\}\/attachment/);
@@ -622,14 +622,14 @@ test('Admin Device Groups card: incoming call ringtone/vibration/banner', () => 
     'navigator.vibrate?.([400, 200, 400])', 'navigator.vibrate?.(0)',
     'Incoming call from', 'ringing…', 'ringUnlockedRef',
     "document.addEventListener('pointerdown', unlock",
-    'stopRinging(true)', '30000',
+    'stopRinging(true)', '60000',
   ]) {
     assert.ok(card.includes(label), label);
   }
   // Ring/show incoming before auto-accept join; stop on
   // decline / leave / call end.
   assert.match(card, /startRinging\(incoming\.sessionId\);\s+setInvite\(\(prev\) => \(prev\?\.sessionId === incoming\.sessionId/);
-  assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);[\s\S]{0,160}stopRinging\(\);/);
+  assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);[\s\S]{0,320}type: 'call_decline'[\s\S]{0,320}stopRinging\(\);/);
 });
 
 test('Admin Device Groups card: everyone leaves ends call, clears invite/ringing, Start re-enabled', () => {

@@ -202,8 +202,11 @@ test('Public toggle off: public_disabled everywhere, groups/DMs continue, on res
   assert.equal((await service.authorizeCallRoom(groupRef, as('dev-a'))).ok, true);
   const adminGroups = await service.adminListGroups();
   assert.equal(adminGroups.payload.publicEnabled, false);
+  assert.equal(adminGroups.payload.public, null);
   const deviceGroups = await service.deviceListGroups({ id: 'dev-a' });
   assert.equal(deviceGroups.payload.publicEnabled, false);
+  assert.equal(deviceGroups.payload.public, null);
+  assert.equal(await service.getPublicEnabled(), false);
 
   // DMs continue while Public is off.
   const dm = await service.createMessage({ type: 'dm', peer: 'dev-b' },
@@ -229,6 +232,16 @@ test('Public toggle off: public_disabled everywhere, groups/DMs continue, on res
   const room1 = await service.getPublic(as('dev-b'));
   assert.equal(room1.payload.publicEnabled, true);
   assert.equal(room1.payload.public.memberCount, 2);
+  // Directory/list payloads carry the room + flag, so clients
+  // need no extra Public status request.
+  const adminGroupsOn = await service.adminListGroups();
+  assert.equal(adminGroupsOn.payload.publicEnabled, true);
+  assert.equal(adminGroupsOn.payload.public.type, 'public');
+  assert.equal(adminGroupsOn.payload.public.memberCount, 2);
+  const deviceGroupsOn = await service.deviceListGroups({ id: 'dev-a' });
+  assert.equal(deviceGroupsOn.payload.publicEnabled, true);
+  assert.equal(deviceGroupsOn.payload.public.type, 'public');
+  assert.equal(await service.getPublicEnabled(), true);
   const list1 = await service.listMessages(PUBLIC, as('dev-b'));
   assert.equal(list1.payload.messages.length, 3);
   assert.equal(list1.payload.publicEnabled, true);
@@ -361,6 +374,7 @@ test('socket: public_room_updated broadcast, Public call ended + join blocked wh
     validateDeviceToken: (token) => devices.validateTokenForSocket(token),
     validateAdminToken: (token) => token === 'admin-session-token',
     authorizeCallRoom: (ref, actor) => chat.authorizeCallRoom(ref, actor),
+    getPublicEnabled: () => chat.getPublicEnabled(),
     iceServers: () => [{ urls: 'stun:stun.example.test:19302' }],
     authTimeoutMs: 2000,
     pingIntervalMs: 60_000,
@@ -379,11 +393,16 @@ test('socket: public_room_updated broadcast, Public call ended + join blocked wh
       const client = await wsClient(port);
       clients.push(client);
       client.send({ type: 'auth', ...auth });
-      await client.waitFor((m) => m.type === 'auth_ok', 'auth_ok');
+      client.authOk = await client.waitFor(
+        (m) => m.type === 'auth_ok', 'auth_ok');
       return client;
     }
     const clientA = await connect({ role: 'device', token: activated.payload.token });
     const clientAdmin = await connect({ role: 'admin', token: 'admin-session-token' });
+    // auth_ok carries publicEnabled for device + Admin: no extra
+    // status request to hide/show Public.
+    assert.equal(clientA.authOk.publicEnabled, true);
+    assert.equal(clientAdmin.authOk.publicEnabled, true);
 
     // Live Public call: Admin + device in it.
     clientAdmin.send({ type: 'call_join', conversationType: 'public' });
@@ -406,6 +425,17 @@ test('socket: public_room_updated broadcast, Public call ended + join blocked wh
           && m.roomType === 'public', 'public call ended');
     }
     assert.equal(hub.getCallStateForRoom({ type: 'public' }).active, false);
+
+    // Reconnecting while off: auth_ok says publicEnabled false
+    // for both roles, so Public hides from the first payload.
+    const clientAOff = await connect(
+      { role: 'device', token: activated.payload.token });
+    const clientAdminOff = await connect(
+      { role: 'admin', token: 'admin-session-token' });
+    assert.equal(clientAOff.authOk.publicEnabled, false);
+    assert.equal(clientAdminOff.authOk.publicEnabled, false);
+    clientAOff.close();
+    clientAdminOff.close();
 
     // Joining Public while off is refused with public_disabled.
     clientA.messages.length = 0;
@@ -454,6 +484,21 @@ test('Admin settings endpoint + UI switch are wired (source contract)', () => {
   assert.match(card, /public_room_updated/);
   assert.match(card, /\{publicEnabled && \(/);
   assert.match(card, /tab === 'public' && publicEnabled/);
+  // No extra Public status request on load: only the toggle
+  // PATCH hits settings, and /api/admin/public is never called
+  // (directory payloads + auth_ok carry publicEnabled/room).
+  assert.equal((card.match(/\/api\/admin\/chat\/settings/g) || []).length, 1);
+  assert.match(card, /\/api\/admin\/chat\/settings', \{\s+method: 'PATCH'/);
+  assert.ok(!card.includes("request('/api/admin/public'"));
+  assert.match(card, /groupsRes\.body\.publicEnabled/);
+  assert.match(card, /groupsRes\.body\.public as PublicRoom/);
+  assert.match(card, /message\.publicEnabled/);
+  assert.match(card, /applyPublicEnabled\(message\.publicEnabled\)/);
+  // Hidden until known on: no Public flash when turned off.
+  assert.match(card, /useState\(false\);\s+const \[publicEnabledKnown/);
+  // Server: auth_ok provider + devices directory decoration.
+  assert.match(server, /getPublicEnabled: \(\) => chatPublicEnabled\(\)/);
+  assert.match(server, /publicEnabled, enabled: publicEnabled/);
   // Comfortable Admin composer: auto-growing textarea, not a
   // single-line input squeezed beside the Send button.
   assert.match(card, /<textarea/);

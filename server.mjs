@@ -110,6 +110,7 @@ import {
   chatPublicGet,
   chatPublicSetEnabled,
   chatSettingsGet,
+  chatPublicEnabled,
   chatUnreadSummary,
   chatWarmCache,
   chatFlushPersistence,
@@ -159,6 +160,7 @@ const deviceSocketHub = createDeviceSocketHub({
   validateAdminToken: (token) => verifyAdminSessionToken(token),
   authorizeGroupCall: (groupId, actor) => deviceGroupAuthorizeCall(groupId, actor),
   authorizeCallRoom: (ref, actor) => chatAuthorizeCallRoom(ref, actor),
+  getPublicEnabled: () => chatPublicEnabled(),
   iceServers: () => groupIceServers(),
   onDeviceLocation: (deviceId, location) => deviceUpdateLocation(deviceId, location),
   onPresence: async (deviceId) => {
@@ -1082,7 +1084,11 @@ async function route(req, res) {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     if (method === 'GET') {
       const { status, payload } = await devicesAdminList();
-      sendJson(res, status, payload, cors);
+      // Directory payload carries Public on/off: no extra
+      // status request for Admin to hide/show Public.
+      const publicEnabled = await chatPublicEnabled();
+      sendJson(res, status,
+        { ...payload, publicEnabled, enabled: publicEnabled }, cors);
       return;
     }
     let body;

@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { FormEvent } from 'react';
 import {
   Bell, BellOff, Check, CheckCheck, Download, FileText, Footprints, Globe,
-  Image as ImageIcon, MapPin, Maximize2, MessageCircle, Mic, MicOff, Navigation,
+  Image as ImageIcon, MapPin, MessageCircle, Mic, MicOff, Navigation,
   Paperclip, PhoneCall, PhoneOff, Play, Plus, RefreshCw, Reply, Send,
   Trash2, Users, X,
 } from 'lucide-react';
@@ -46,6 +46,16 @@ interface CallState {
   roomType?: string;
   roomId?: string | null;
   conversationId?: string | null;
+  // Ringing state from the socket hub: invitees still being rung
+  // ('device:<id>' / 'admin'), explicit declines, ring expiry.
+  ringing?: boolean;
+  callerId?: string | null;
+  caller?: CallParticipant | null;
+  startedBy?: CallParticipant | null;
+  invitees?: string[];
+  declined?: string[];
+  ringExpiresAt?: string | null;
+  name?: string;
 }
 
 interface DeviceGroup {
@@ -150,6 +160,10 @@ interface CallInvite {
   sessionId: string;
   caller: CallParticipant;
   autoAccept: boolean;
+  ringing?: boolean;
+  invitees?: string[];
+  declined?: string[];
+  ringExpiresAt?: string | null;
 }
 
 type Tab = 'groups' | 'public' | 'dms';
@@ -374,104 +388,16 @@ function writeStoredDraft(convKey: ConvKey, text: string) {
   } catch { /* storage unavailable: draft still lives in state */ }
 }
 
-// Inline photo thumbnail: bytes auto-load lazily when the bubble
-// nears the viewport (IntersectionObserver), in a reserved
-// aspect-ratio box so the bubble never jumps when the image
-// arrives. Tap opens the full view; error tap retries.
-function PhotoPreview({
-  fileName, caption, url, state, onVisible, onOpen, onRetry, onImageError,
-}: {
-  fileName: string;
-  caption: string | null;
-  url: string | null;
-  state: 'loading' | 'error' | undefined;
-  onVisible: () => void;
-  onOpen: () => void;
-  onRetry: () => void;
-  onImageError: () => void;
-}) {
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  const onVisibleRef = useRef(onVisible);
-  onVisibleRef.current = onVisible;
-  useEffect(() => {
-    if (url || state === 'error') return;
-    const el = boxRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') {
-      onVisibleRef.current();
-      return;
-    }
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        observer.disconnect();
-        onVisibleRef.current();
-      }
-    }, { rootMargin: '400px 0px' });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [url, state]);
-
-  return (
-    <div
-      ref={boxRef}
-      className="relative aspect-[4/3] w-full max-w-sm overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-[#090D16]"
-    >
-      {url ? (
-        <button
-          type="button"
-          onClick={onOpen}
-          aria-label={`Open full photo ${fileName}`}
-          title="Tap to view full photo"
-          className="block h-full w-full cursor-zoom-in"
-        >
-          <img
-            src={url}
-            alt={caption || fileName || 'Shared photo'}
-            loading="lazy"
-            decoding="async"
-            onError={onImageError}
-            className="h-full w-full object-contain"
-          />
-          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-lg bg-slate-900/70 px-2 py-1 text-[11px] font-semibold text-white">
-            <Maximize2 className="h-3.5 w-3.5" />
-            Full view
-          </span>
-        </button>
-      ) : state === 'error' ? (
-        <button
-          type="button"
-          onClick={onRetry}
-          aria-label={`Retry loading photo ${fileName}`}
-          className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-3 text-center text-sm font-semibold text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800"
-        >
-          <ImageIcon className="h-6 w-6 text-slate-400" />
-          Photo could not load
-          <span className="text-xs font-medium text-slate-400">
-            Tap to retry
-          </span>
-        </button>
-      ) : (
-        <div
-          role="status"
-          aria-label={`Loading photo ${fileName}`}
-          className="flex h-full w-full animate-pulse flex-col items-center justify-center gap-1.5 px-3 text-center text-sm font-medium text-slate-500 dark:text-slate-400"
-        >
-          <ImageIcon className="h-6 w-6 text-slate-400" />
-          Loading photo…
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const [initialUi] = useState<StoredChatUi>(() => readStoredChatUi());
   const [tab, setTab] = useState<Tab>(initialUi.tab);
   const [groups, setGroups] = useState<DeviceGroup[]>([]);
   const [devices, setDevices] = useState<DeviceLite[]>([]);
   const [publicRoom, setPublicRoom] = useState<PublicRoom | null>(null);
-  const [publicEnabled, setPublicEnabled] = useState(true);
+  const [publicEnabled, setPublicEnabled] = useState(false);
+  const [publicEnabledKnown, setPublicEnabledKnown] = useState(false);
   const [publicToggleBusy, setPublicToggleBusy] = useState(false);
-  const publicEnabledRef = useRef(true);
+  const publicEnabledRef = useRef(false);
   const [dmConversations, setDmConversations] = useState<DmConversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(
     initialUi.selectedId);
@@ -583,9 +509,6 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const attachmentUrlsRef = useRef<Record<string, string>>({});
   attachmentUrlsRef.current = attachmentUrls;
   const attachmentLoadingRef = useRef<Set<string>>(new Set());
-  const attachmentQueuedIdsRef = useRef<Set<string>>(new Set());
-  const attachmentQueueRef = useRef<ChatMessage[]>([]);
-  const attachmentActiveRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -632,7 +555,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   }>>(new Map());
   // Incoming-call ringing: oscillator after user interaction
   // (autoplay-safe), vibration where available, visual banner
-  // always. Stops on join / leave / decline / call end, 30s cap.
+  // always. Stops on join / leave / decline / call end; 60s cap
+  // matches the server ring timeout.
   const ringRef = useRef<{
     sessionId: string; startedAt: number;
     interval: number; cap: number; stopTimer: number | null;
@@ -870,28 +794,31 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       let unreadTotal = 0;
       let failures = 0;
       try {
-        const [groupsRes, devicesRes, publicRes, dmRes, settingsRes] =
+        // No extra Public status request: publicEnabled + the
+        // Public room ride the directory/list payloads (and the
+        // socket auth_ok / public_room_updated event).
+        const [groupsRes, devicesRes, dmRes] =
           await Promise.all([
             request('/api/admin/device-groups', {}, { silent: true }),
             request('/api/admin/devices', {}, { silent: true }),
-            request('/api/admin/public', {}, { silent: true }),
             request('/api/admin/dm', {}, { silent: true }),
-            request('/api/admin/chat/settings', {}, { silent: true }),
           ]);
-        failures = [groupsRes, devicesRes, publicRes, dmRes, settingsRes]
+        failures = [groupsRes, devicesRes, dmRes]
           .filter((res) => !res.ok).length;
         const snap = hasLoadedOnceRef.current
           ? captureUiPosition() : null;
-        const nextPublicEnabled = typeof settingsRes.body.publicEnabled === 'boolean'
-          ? settingsRes.body.publicEnabled
-          : typeof publicRes.body.publicEnabled === 'boolean'
-            ? publicRes.body.publicEnabled : null;
+        const nextPublicEnabled = typeof groupsRes.body.publicEnabled === 'boolean'
+          ? groupsRes.body.publicEnabled
+          : typeof dmRes.body.publicEnabled === 'boolean'
+            ? dmRes.body.publicEnabled
+            : typeof devicesRes.body.publicEnabled === 'boolean'
+              ? devicesRes.body.publicEnabled : null;
         if (nextPublicEnabled !== null) {
-          const wasEnabled = publicEnabledRef.current;
           publicEnabledRef.current = nextPublicEnabled;
+          setPublicEnabledKnown(true);
           setPublicEnabled((prev) => (prev === nextPublicEnabled
             ? prev : nextPublicEnabled));
-          if (!nextPublicEnabled && wasEnabled) {
+          if (!nextPublicEnabled) {
             setPublicRoom(null);
             setTab((prev) => (prev === 'public' ? 'groups' : prev));
             setInvite((prev) => (prev && prev.roomType === 'public'
@@ -932,8 +859,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             }));
           setDevices((prev) => stableListById(prev, nextDevices, (d) => d.id));
         }
-        if (publicRes.ok) {
-          const room = (publicRes.body.public as PublicRoom | null) || null;
+        if (groupsRes.ok) {
+          const room = (groupsRes.body.public as PublicRoom | null) || null;
           if (room && publicEnabledRef.current) {
             unreadTotal += room.unreadCount || 0;
             setPublicRoom((prev) => (prev
@@ -1152,7 +1079,7 @@ const ringBeep = useCallback(() => {
       sessionId,
       startedAt: Date.now(),
       interval: window.setInterval(pulse, 2000),
-      cap: window.setTimeout(() => stopRinging(), 30000),
+      cap: window.setTimeout(() => stopRinging(), 60000),
       stopTimer: null,
     };
     pulse();
@@ -1711,6 +1638,7 @@ const ringBeep = useCallback(() => {
   const applyPublicEnabled = useCallback((enabled: boolean) => {
     publicEnabledRef.current = enabled;
     setPublicEnabled(enabled);
+    setPublicEnabledKnown(true);
     if (enabled) return;
     setPublicRoom(null);
     setTab((prev) => (prev === 'public' ? 'groups' : prev));
@@ -1849,6 +1777,9 @@ const ringBeep = useCallback(() => {
         }
         const type = String(message.type || '');
         if (type === 'auth_ok') {
+          if (typeof message.publicEnabled === 'boolean') {
+            applyPublicEnabled(message.publicEnabled);
+          }
           backoffMs = 1000;
           if (authTimer !== null) window.clearTimeout(authTimer);
           setSocketReady(true);
@@ -1949,6 +1880,14 @@ const ringBeep = useCallback(() => {
             active: Boolean(message.active),
             participants: (message.participants as CallParticipant[]) || [],
             sessionId: (message.sessionId as string) || null,
+            ringing: Boolean(message.ringing),
+            callerId: (message.callerId as string) || null,
+            caller: (message.caller as CallParticipant) || null,
+            startedBy: (message.startedBy as CallParticipant) || null,
+            invitees: (message.invitees as string[]) || [],
+            declined: (message.declined as string[]) || [],
+            ringExpiresAt: (message.ringExpiresAt as string) || null,
+            name: (message.name as string) || undefined,
           };
           if (call.active && call.sessionId
             && endedSessionsRef.current.has(call.sessionId)) {
@@ -1964,7 +1903,40 @@ const ringBeep = useCallback(() => {
               stopLocalCall();
             }
           } else {
+            // Active state never clears the invite/ringing, even
+            // when the caller is alone (1 participant) and still
+            // ringing the group: only inactive/call_ended does.
             noteCallState(key, call);
+            if (key && call.ringing && call.sessionId
+              && (call.declined || []).includes('admin')
+              && inviteRef.current?.sessionId === call.sessionId) {
+              // Admin declined in another tab: stop ringing here.
+              suppressedSessionsRef.current.add(call.sessionId);
+              clearCallInviteFor(key, call.sessionId);
+            } else if (key && call.ringing && call.sessionId
+              && (call.invitees || []).includes('admin')
+              && callKeyRef.current !== key
+              && inviteRef.current?.sessionId !== call.sessionId
+              && !suppressedSessionsRef.current.has(call.sessionId)) {
+              // Still ringing Admin (reconnect, or everyone else
+              // left the caller alone): restore the invite.
+              void handleInvite({
+                roomType: (String(message.roomType
+                  || message.conversationType || 'group') as CallInvite['roomType']),
+                roomId: (message.roomId as string) || null,
+                conversationId: (message.conversationId as string) || null,
+                groupId: (message.groupId as string) || null,
+                name: call.name || 'chat',
+                sessionId: call.sessionId,
+                caller: call.caller || call.startedBy
+                  || call.participants[0],
+                autoAccept: true,
+                ringing: true,
+                invitees: call.invitees,
+                declined: call.declined,
+                ringExpiresAt: call.ringExpiresAt,
+              });
+            }
             if (key && callKeyRef.current === key
               && (!callSessionRef.current || !call.sessionId
                 || callSessionRef.current === call.sessionId
@@ -2012,6 +1984,21 @@ const ringBeep = useCallback(() => {
           setInvite(null);
           const roster = (message.participants as CallParticipant[]) || [];
           setParticipants(roster);
+          if (callKeyRef.current) {
+            noteCallState(callKeyRef.current, {
+              active: true,
+              participants: roster,
+              sessionId: String(message.sessionId || '') || null,
+              ringing: Boolean(message.ringing),
+              callerId: (message.callerId as string) || null,
+              caller: (message.caller as CallParticipant) || null,
+              startedBy: (message.startedBy as CallParticipant) || null,
+              invitees: (message.invitees as string[]) || [],
+              declined: (message.declined as string[]) || [],
+              ringExpiresAt: (message.ringExpiresAt as string) || null,
+              name: (message.name as string) || undefined,
+            });
+          }
           const key = callKeyRef.current;
           // Joiner offers to everyone already in the call (no glare).
           for (const participant of roster) {
@@ -2524,11 +2511,20 @@ const ringBeep = useCallback(() => {
     return res.blob();
   }
 
-  // Photo thumbnails auto-load when visible, at most 3 at a
-  // time, deduped by message id. Failures stay in the bubble
-  // (tap to retry) instead of stacking feedback banners.
-  async function loadAttachmentImageNow(message: ChatMessage) {
+  // Photo file card: nothing loads until View photo is tapped;
+  // then the authenticated blob opens in the full view and is
+  // cached for Download / reopening. Failures stay on the card
+  // (Retry photo) instead of stacking feedback banners.
+  async function viewPhoto(message: ChatMessage) {
+    const cached = attachmentUrlsRef.current[message.id];
+    if (cached) {
+      setFullPhoto({ message, url: cached });
+      return;
+    }
+    if (attachmentLoadingRef.current.has(message.id)) return;
     attachmentLoadingRef.current.add(message.id);
+    setAttachmentState((prev) => (prev[message.id] === 'loading'
+      ? prev : { ...prev, [message.id]: 'loading' }));
     try {
       const blob = await fetchAttachmentBlob(message, { silent: true });
       if (!blob) throw new Error('attachment load failed');
@@ -2537,19 +2533,15 @@ const ringBeep = useCallback(() => {
         URL.revokeObjectURL(url);
         return;
       }
-      setAttachmentUrls((prev) => {
-        if (prev[message.id]) {
-          URL.revokeObjectURL(url);
-          return prev;
-        }
-        return { ...prev, [message.id]: url };
-      });
+      setAttachmentUrls((prev) => (prev[message.id]
+        ? prev : { ...prev, [message.id]: url }));
       setAttachmentState((prev) => {
         if (!(message.id in prev)) return prev;
         const next = { ...prev };
         delete next[message.id];
         return next;
       });
+      setFullPhoto({ message, url: attachmentUrlsRef.current[message.id] || url });
     } catch {
       if (mountedRef.current) {
         setAttachmentState((prev) => (prev[message.id] === 'error'
@@ -2558,31 +2550,6 @@ const ringBeep = useCallback(() => {
     } finally {
       attachmentLoadingRef.current.delete(message.id);
     }
-  }
-
-  function pumpAttachmentQueue() {
-    while (attachmentActiveRef.current < 3
-      && attachmentQueueRef.current.length > 0) {
-      const next = attachmentQueueRef.current.shift();
-      if (!next) break;
-      attachmentQueuedIdsRef.current.delete(next.id);
-      attachmentActiveRef.current += 1;
-      void loadAttachmentImageNow(next).finally(() => {
-        attachmentActiveRef.current -= 1;
-        pumpAttachmentQueue();
-      });
-    }
-  }
-
-  function loadAttachmentImage(message: ChatMessage) {
-    if (attachmentUrlsRef.current[message.id]
-      || attachmentLoadingRef.current.has(message.id)
-      || attachmentQueuedIdsRef.current.has(message.id)) return;
-    attachmentQueuedIdsRef.current.add(message.id);
-    attachmentQueueRef.current.push(message);
-    setAttachmentState((prev) => (prev[message.id] === 'loading'
-      ? prev : { ...prev, [message.id]: 'loading' }));
-    pumpAttachmentQueue();
   }
 
   function handlePhotoImageError(message: ChatMessage) {
@@ -2787,6 +2754,11 @@ const ringBeep = useCallback(() => {
     const state = callStates[key];
     const callActive = Boolean(state?.active);
     const visible = inCall ? participants : (state?.participants || []);
+    // Ringing: invitees are still being rung, even when the
+    // caller is alone in the call waiting for them.
+    const ringing = Boolean(callActive && state?.ringing);
+    const pendingCount = state?.invitees?.length || 0;
+    const aloneRinging = inCall && ringing && visible.length <= 1;
     return (
       <div className="rounded-2xl border border-slate-200 p-3.5 dark:border-slate-700">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2795,7 +2767,8 @@ const ringBeep = useCallback(() => {
             {(inCall || callActive) && (
               <span className="ml-2 inline-flex items-center gap-1 text-xs font-bold text-red-600 dark:text-red-400">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
-                {visible.length} in call
+                {ringing && visible.length <= 1
+                  ? 'Ringing…' : `${visible.length} in call`}
               </span>
             )}
           </h3>
@@ -2831,14 +2804,23 @@ const ringBeep = useCallback(() => {
                 className={`${btn} bg-red-600 text-white hover:bg-red-700`}
               >
                 <PhoneOff className="h-4 w-4" />
-                Leave
+                {aloneRinging ? 'End call' : 'Leave'}
               </button>
             </div>
           )}
         </div>
         {inCall && (
           <p className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-            You are in the {title} call{muted ? ' (muted)' : ''}.
+            {aloneRinging
+              ? `Ringing — calling ${title}, waiting for `
+                + `${pendingCount} member${pendingCount === 1 ? '' : 's'} to join…`
+              : `You are in the ${title} call${muted ? ' (muted)' : ''}.`}
+          </p>
+        )}
+        {!inCall && ringing && (
+          <p className="mt-2 text-xs font-semibold text-red-600 dark:text-red-400">
+            Ringing — calling {title}, waiting for {pendingCount}{' '}
+            member{pendingCount === 1 ? '' : 's'} to join…
           </p>
         )}
         {callKey && !inCall && (
@@ -2890,44 +2872,43 @@ const ringBeep = useCallback(() => {
   function renderAttachment(message: ChatMessage) {
     const meta = attachmentOf(message);
     const caption = meta.caption || message.text;
-    const url = attachmentUrls[message.id] || null;
     const state = attachmentState[message.id];
     const sizeLabel = formatBytes(meta.size);
     const fileLine = `${meta.fileName}${sizeLabel ? ` · ${sizeLabel}` : ''}`;
     return (
       <div className="mt-2">
         {isImageAttachment(message) ? (
-          <>
-            <PhotoPreview
-              fileName={meta.fileName || 'photo'}
-              caption={caption}
-              url={url}
-              state={state}
-              onVisible={() => loadAttachmentImage(message)}
-              onOpen={() => {
-                if (url) setFullPhoto({ message, url });
-              }}
-              onRetry={() => loadAttachmentImage(message)}
-              onImageError={() => handlePhotoImageError(message)}
-            />
-            <div className="mt-1.5 flex max-w-sm items-center gap-2">
-              <p
-                className="min-w-0 flex-1 truncate text-xs text-slate-400"
-                title={fileLine}
-              >
-                {fileLine}
-              </p>
-              <button
-                type="button"
-                onClick={() => void downloadAttachment(message)}
-                aria-label={`Download photo ${meta.fileName}`}
-                className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800"
-              >
-                <Download className="h-4 w-4" />
-                Download
-              </button>
-            </div>
-          </>
+          <div className="flex max-w-md flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
+            <ImageIcon className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100" title={fileLine}>
+                {meta.fileName}
+              </span>
+              <span className="block text-xs text-slate-400">
+                {[sizeLabel, meta.mimeType].filter(Boolean).join(' · ')}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void viewPhoto(message)}
+              disabled={state === 'loading'}
+              aria-label={`View photo ${meta.fileName}`}
+              className={`${btn} shrink-0 border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:cursor-wait dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300`}
+            >
+              <ImageIcon className="h-4 w-4" />
+              {state === 'loading' ? 'Loading photo…'
+                : state === 'error' ? 'Retry photo' : 'View photo'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void downloadAttachment(message)}
+              aria-label={`Download photo ${meta.fileName}`}
+              className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+            >
+              <Download className="h-4 w-4" />
+              Download
+            </button>
+          </div>
         ) : (
           <>
             <div className="flex max-w-md flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
@@ -3477,6 +3458,7 @@ const ringBeep = useCallback(() => {
           >
             <img
               src={fullPhoto.url}
+              onError={() => handlePhotoImageError(fullPhoto.message)}
               alt={attachmentOf(fullPhoto.message).caption
                 || attachmentOf(fullPhoto.message).fileName
                 || 'Shared photo'}
@@ -3528,6 +3510,11 @@ const ringBeep = useCallback(() => {
             type="button"
             onClick={() => {
               suppressedSessionsRef.current.add(invite.sessionId);
+              sendSocket({
+                type: 'call_decline',
+                ...callJoinFields(inviteKey),
+                sessionId: invite.sessionId,
+              });
               closeSystemNotifications(
                 (id) => id === `call-${invite.sessionId}`);
               stopRinging();
@@ -3545,8 +3532,12 @@ const ringBeep = useCallback(() => {
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 dark:border-emerald-900/70 dark:bg-emerald-950/60">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-emerald-500" />
           <p className="min-w-0 flex-1 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
-            In call — {participants.length} participant{participants.length === 1 ? '' : 's'}
-            {muted ? ' · you are muted' : ''}
+            {callStates[callKey]?.ringing && participants.length <= 1
+              ? `Ringing — calling the group, waiting for `
+                + `${callStates[callKey]?.invitees?.length || 0} to join…`
+              : `In call — ${participants.length} participant`
+                + `${participants.length === 1 ? '' : 's'}`
+                + `${muted ? ' · you are muted' : ''}`}
           </p>
           <button
             type="button"
@@ -3563,7 +3554,8 @@ const ringBeep = useCallback(() => {
             className={`${btn} bg-red-600 text-white hover:bg-red-700`}
           >
             <PhoneOff className="h-4 w-4" />
-            Leave
+            {callStates[callKey]?.ringing && participants.length <= 1
+              ? 'End call' : 'Leave'}
           </button>
         </div>
       )}
@@ -3612,7 +3604,7 @@ const ringBeep = useCallback(() => {
             role="switch"
             aria-checked={publicEnabled}
             aria-label={`Public room ${publicEnabled ? 'On' : 'Off'}`}
-            disabled={publicToggleBusy}
+            disabled={publicToggleBusy || !publicEnabledKnown}
             onClick={() => void togglePublicRoom(!publicEnabled)}
             className={`${btn} border ${publicEnabled
               ? 'border-emerald-600 bg-emerald-700 text-white hover:bg-emerald-800'
@@ -3628,7 +3620,7 @@ const ringBeep = useCallback(() => {
                   ? 'left-[18px]' : 'left-0.5'}`}
               />
             </span>
-            {publicToggleBusy ? 'Saving…' : publicEnabled ? 'On' : 'Off'}
+            {publicToggleBusy ? 'Saving…' : !publicEnabledKnown ? '…' : publicEnabled ? 'On' : 'Off'}
           </button>
         </div>
       </div>

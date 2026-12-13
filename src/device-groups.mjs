@@ -684,6 +684,14 @@ export function createDeviceGroupService(options = {}) {
     });
   }
 
+  // Boolean getter for socket auth_ok / directory decoration:
+  // clients learn Public on/off from payloads they already get,
+  // never from an extra status request.
+  async function getPublicEnabled() {
+    const r = await withStore(async (store) => readPublicEnabled(store));
+    return typeof r === 'boolean' ? r : true;
+  }
+
   async function getChatSettings() {
     return withStore(async (store) => {
       const enabled = await readPublicEnabled(store);
@@ -1133,6 +1141,20 @@ export function createDeviceGroupService(options = {}) {
 
   // ---- Admin group CRUD -------------------------------------------------
 
+  // Public room view for directory/list payloads: the room when
+  // enabled, null when off (clients hide Public everywhere).
+  function publicRoomView(directory, messages, actor, enabled) {
+    if (!enabled) return null;
+    if (actor.kind === 'device'
+      && directory.get(actor.deviceId)?.status !== 'active') return null;
+    const memberDeviceIds = [...directory.values()]
+      .filter((d) => d.status === 'active').map((d) => d.id);
+    return conversationView({
+      type: 'public', id: PUBLIC_ROOM_ID, name: PUBLIC_ROOM_NAME,
+      peer: null, memberDeviceIds, notifyAdmin: true,
+    }, directory, actor, messages);
+  }
+
   async function adminListGroups() {
     return withStore(async (store) => {
       const [docs, directory, messages] = await Promise.all([
@@ -1150,6 +1172,7 @@ export function createDeviceGroupService(options = {}) {
       const enabled = await readPublicEnabled(store);
       return result(200, {
         ok: true, groups, limits: GROUP_LIMITS,
+        public: publicRoomView(directory, messages, actor, enabled),
         ...publicEnabledFields(enabled),
       });
     });
@@ -1322,6 +1345,7 @@ export function createDeviceGroupService(options = {}) {
       const enabled = await readPublicEnabled(store);
       return result(200, {
         ok: true, groups, limits: GROUP_LIMITS,
+        public: publicRoomView(directory, messages, actor, enabled),
         ...publicEnabledFields(enabled),
       });
     });
@@ -1908,6 +1932,7 @@ export function createDeviceGroupService(options = {}) {
     invalidateCache,
     cacheStats,
     getChatSettings,
+    getPublicEnabled,
     adminSetPublicEnabled,
     adminListGroups,
     adminCreateGroup,
@@ -1973,6 +1998,7 @@ export const deviceGroupAuthorizeCall = (id, actor) => defaultService.authorizeC
 export const chatAuthorizeCallRoom = (ref, actor) => defaultService.authorizeCallRoom(ref, actor);
 export const chatPublicGet = (actor) => defaultService.getPublic(actor);
 export const chatSettingsGet = () => defaultService.getChatSettings();
+export const chatPublicEnabled = () => defaultService.getPublicEnabled();
 export const chatPublicSetEnabled = (body) => (
   defaultService.adminSetPublicEnabled(body));
 export const chatAdminSetPublicEnabled = chatPublicSetEnabled;

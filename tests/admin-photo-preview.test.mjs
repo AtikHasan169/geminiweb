@@ -1,6 +1,7 @@
-// Admin photo messages: inline thumbnail in the bubble,
-// lazy-but-visible auto-load, tap full view, filename/size
-// below, download remains. No View-photo-only file card.
+// Admin photo messages: plain file card (Atik correction — the
+// inline thumbnail auto-load/lightbox-in-bubble was cancelled).
+// Nothing loads until View photo is tapped; View photo opens the
+// full view, Download remains on the card and in the full view.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,56 +12,44 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const card = fs.readFileSync(
   path.join(root, 'ui/src/components/DeviceGroupsAdminCard.tsx'), 'utf8');
 
-test('photo bubble: inline thumbnail auto-loads when visible', () => {
+test('photo bubble: View photo/Download file card, no inline thumbnail', () => {
   for (const label of [
-    'function PhotoPreview',
-    'IntersectionObserver',
-    "rootMargin: '400px 0px'",
-    'aspect-[4/3]',
+    'View photo',
+    'Retry photo',
     'Loading photo…',
-    'Photo could not load',
-    'Tap to retry',
-    'object-contain',
-    'loading="lazy"',
-    'decoding="async"',
-    'onVisible={() => loadAttachmentImage(message)}',
-    'attachmentQueueRef',
-    'attachmentActiveRef.current < 3',
-    'attachmentQueuedIdsRef',
-    '{ silent: true }',
+    'Download photo',
+    'void viewPhoto(message)',
+    'void downloadAttachment(message)',
+    'async function viewPhoto(message: ChatMessage)',
+    'title={fileLine}',
   ]) assert.ok(card.includes(label), label);
-  // No tap-to-load-only photo button remains.
-  assert.ok(!card.includes('View photo'));
-  assert.ok(!card.includes('Retry photo'));
+  // No inline thumbnail / auto-load machinery remains.
+  for (const gone of [
+    'function PhotoPreview',
+    '<PhotoPreview',
+    'IntersectionObserver',
+    'attachmentQueueRef',
+    'attachmentQueuedIdsRef',
+    'onVisible={() => loadAttachmentImage(message)}',
+    'Open full photo',
+    'aspect-[4/3]',
+  ]) assert.ok(!card.includes(gone), gone);
+  // Photo-message <img> is only the full view dialog; the other
+  // <img> is the composer pending-file preview chip.
+  assert.equal((card.match(/<img/g) || []).length, 2);
+  assert.ok(card.includes('src={pendingPreviewUrl}'));
+  assert.ok(card.includes('src={fullPhoto.url}'));
 });
 
-test('photo bubble: tap full view, filename/size + download below', () => {
+test('photo card: View photo loads on tap, full view + download remain', () => {
   for (const label of [
-    'Open full photo',
-    'Full view',
-    'setFullPhoto({ message, url })',
+    'setFullPhoto({ message, url:',
     'role="dialog"',
     'aria-modal="true"',
     'Close full photo',
     "event.key === 'Escape'",
-    'Download photo',
-    'void downloadAttachment(message)',
     'void downloadAttachment(fullPhoto.message)',
-    'const fileLine =',
-    'title={fileLine}',
+    'onError={() => handlePhotoImageError(fullPhoto.message)}',
+    'convKeyOfMessage(message) || currentConvKeyRef.current',
   ]) assert.ok(card.includes(label), label);
-  // Filename/size line renders under the thumbnail, before caption.
-  const thumb = card.indexOf('<PhotoPreview');
-  const fileLine = card.indexOf('title={fileLine}');
-  assert.ok(thumb > 0 && fileLine > thumb);
-});
-
-test('photo load: own-conversation path, cache survives switch', () => {
-  assert.match(
-    card,
-    /convKeyOfMessage\(message\) \|\| currentConvKeyRef\.current/);
-  // Loaded URL is cached, not revoked when conversation changes.
-  assert.ok(!card.includes(
-    'if (currentConvKeyRef.current !== key) {\n        URL.revokeObjectURL(url);'));
-  assert.match(card, /handlePhotoImageError/);
 });

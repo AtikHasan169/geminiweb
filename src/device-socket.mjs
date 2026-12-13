@@ -30,11 +30,23 @@
 // permission is already granted, else show a one-tap join prompt;
 // a manual leave suppresses rejoin for that sessionId client-side.
 // Audio itself is peer-to-peer (DTLS-SRTP) and never passes through
-// this server. When the last participant leaves, disconnects or
-// is removed, the room is deleted and the whole audience (+ Admin,
-// except device-device DMs) gets call_ended plus an inactive
-// call_state, so every client clears call/invite/ringing and the
-// next join starts a fresh session with a new invite. A
+// this server. A new session RINGS its invitees (group/Public/DM
+// audience except the caller) for callRingTimeoutMs (default 60 s):
+// the session persists while the caller is present and invitees are
+// pending, even when every other participant leaves and the caller
+// is alone — a leave/disconnect is not a decline, so that peer goes
+// back to pending. Ringing ends only when the caller leaves/ends/
+// disconnects while alone, every pending invitee explicitly
+// declines (call_decline), or the ring timeout expires; the last
+// two end a lone-caller session, but only stop ringing (the call
+// continues) when other participants are present. call_state /
+// call_invite / call_joined carry additive ringing, callerId,
+// invitees, declined and ringExpiresAt fields (older panels ignore
+// them). When a session ends, the room is deleted and the whole
+// audience (+ Admin, except device-device DMs) gets call_ended
+// plus an inactive call_state, so every client clears
+// call/invite/ringing and the next join starts a fresh session
+// with a new invite. A
 // same-device tab replace is not everyone leaving: the session
 // continues with no call_ended in between. Chat change events
 // from device-groups.mjs are fanned
@@ -50,6 +62,7 @@ const AUTH_TIMEOUT_MS = 5_000;
 const PING_INTERVAL_MS = 30_000;
 const MAX_DEVICE_SOCKETS = 10;
 const MAX_ADMIN_SOCKETS = 20;
+const CALL_RING_TIMEOUT_MS = 60_000;
 export const CALL_LIMITS = {
   maxParticipants: 12, // WebRTC mesh: each peer connects to every other
   maxSdpChars: 32_768,
@@ -229,11 +242,29 @@ export function createDeviceSocketHub(options = {}) {
     ? options.authorizeGroupCall : null;
   const authorizeCallRoom = typeof options.authorizeCallRoom === 'function'
     ? options.authorizeCallRoom : null;
+  // Public room on/off, carried in auth_ok so Admin/panel hide
+  // Public without an extra status request. Updated live by
+  // public_room_updated events; provider is the persisted truth.
+  const getPublicEnabled = typeof options.getPublicEnabled === 'function'
+    ? options.getPublicEnabled : null;
+  let publicEnabled = options.publicEnabled !== false;
+  async function currentPublicEnabled() {
+    if (getPublicEnabled) {
+      try {
+        const value = await getPublicEnabled();
+        if (typeof value === 'boolean') publicEnabled = value;
+      } catch { /* keep last known */ }
+    }
+    return publicEnabled;
+  }
   const iceServers = typeof options.iceServers === 'function'
     ? options.iceServers
     : () => (Array.isArray(options.iceServers) ? options.iceServers : []);
   const authTimeoutMs = options.authTimeoutMs ?? AUTH_TIMEOUT_MS;
   const pingIntervalMs = options.pingIntervalMs ?? PING_INTERVAL_MS;
+  const callRingTimeoutMs = Number.isFinite(options.callRingTimeoutMs)
+    && options.callRingTimeoutMs > 0
+    ? options.callRingTimeoutMs : CALL_RING_TIMEOUT_MS;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
 
   const adminSockets = new Set();
@@ -242,7 +273,10 @@ export function createDeviceSocketHub(options = {}) {
   const allConns = new Set();
   // Live calls: roomKey -> {roomType, roomId, conversationId, name,
   // groupName, memberDeviceIds, notifyAdmin, sessionId, startedBy,
-  // startedAt, participants: Map<participantId, {...}>}. Room keys:
+  // startedAt, callerId, inviteeIds: Set<inviteeId>, declinedIds:
+  // Set<inviteeId>, ringTimer, ringExpiresAt,
+  // participants: Map<participantId, {...}>}. Invitee ids are
+  // 'device:<id>' or 'admin'. Room keys:
   // 'group:<id>', 'public', 'dm:...'. In-memory only: a redeploy
   // ends live calls (clients rejoin), messages persist in MongoDB.
   const callRooms = new Map();
@@ -310,6 +344,14 @@ export function createDeviceSocketHub(options = {}) {
     return `group:${roomId}`;
   }
 
+  function inviteeIdForConn(conn) {
+    return conn.role === 'admin' ? 'admin' : `device:${conn.deviceId}`;
+  }
+
+  function ringingOf(room) {
+    return Boolean(room && room.inviteeIds && room.inviteeIds.size > 0);
+  }
+
   function roomFields(room) {
     return {
       roomType: room.roomType,
@@ -324,6 +366,18 @@ export function createDeviceSocketHub(options = {}) {
       startedBy: room.startedBy,
       startedAt: room.startedAt,
       autoAccept: true,
+      // Additive ringing state; older panels ignore these fields.
+      ringing: ringingOf(room),
+      callerId: room.callerId || null,
+      caller: (room.callerId
+        && room.participants.get(room.callerId)
+        ? participantView(room.participants.get(room.callerId))
+        : room.startedBy) || null,
+      invitees: room.inviteeIds ? [...room.inviteeIds] : [],
+      declined: room.declinedIds ? [...room.declinedIds] : [],
+      ringExpiresAt: room.ringExpiresAt
+        ? new Date(room.ringExpiresAt).toISOString() : null,
+      ringTimeoutMs: callRingTimeoutMs,
     };
   }
 
@@ -341,6 +395,13 @@ export function createDeviceSocketHub(options = {}) {
         autoAccept: true,
         active: false,
         participants: [],
+        ringing: false,
+        callerId: fallback.callerId || null,
+        caller: fallback.caller || null,
+        invitees: [],
+        declined: fallback.declined || [],
+        ringExpiresAt: null,
+        ringTimeoutMs: callRingTimeoutMs,
       };
     }
     return {
@@ -411,6 +472,93 @@ export function createDeviceSocketHub(options = {}) {
     sendToRoomAudience(room, { type: 'call_state', ...callStateByKey(roomKey) });
   }
 
+  function clearRingTimer(room) {
+    if (room.ringTimer) clearTimeout(room.ringTimer);
+    room.ringTimer = null;
+    room.ringExpiresAt = null;
+  }
+
+  // Ring timer runs while invitees are pending. It is armed when
+  // ringing starts (session start, or a peer leaving an established
+  // call back to a lone caller) and never extended by joins/leaves
+  // while already running. On expiry a lone caller ends; with other
+  // participants present only the ringing stops.
+  function ensureRingTimer(roomKey, { force = false } = {}) {
+    const room = callRooms.get(roomKey);
+    if (!room || (!ringingOf(room) && !force) || room.ringTimer) return;
+    room.ringExpiresAt = now() + callRingTimeoutMs;
+    const sessionId = room.sessionId;
+    room.ringTimer = setTimeout(() => {
+      const current = callRooms.get(roomKey);
+      if (!current || current.sessionId !== sessionId) return;
+      current.ringTimer = null;
+      current.ringExpiresAt = null;
+      if (current.participants.size <= 1) {
+        endSession(roomKey, 'ring_timeout');
+      } else {
+        current.inviteeIds.clear();
+        broadcastCallState(roomKey);
+      }
+    }, callRingTimeoutMs);
+    room.ringTimer.unref?.();
+  }
+
+  // End a session for the whole audience: detach any remaining
+  // participants server-side (their clients clear on call_ended),
+  // delete the room, broadcast call_ended + inactive call_state.
+  function endSession(roomKey, reason) {
+    const room = callRooms.get(roomKey);
+    if (!room) return;
+    clearRingTimer(room);
+    const fields = {
+      ...roomFields(room), ringing: false, invitees: [],
+      ringExpiresAt: null,
+    };
+    for (const participant of room.participants.values()) {
+      if (participant.conn.callRoomKey === roomKey) {
+        participant.conn.callRoomKey = null;
+        participant.conn.callGroupId = null;
+        participant.conn.participantId = null;
+      }
+    }
+    room.participants.clear();
+    callRooms.delete(roomKey);
+    sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
+    sendToRoomAudience(room, {
+      type: 'call_state',
+      ...callStateByKey(roomKey, {
+        roomType: fields.roomType, roomId: fields.roomId,
+        conversationId: fields.conversationId,
+        sessionId: fields.sessionId, callerId: fields.callerId,
+        caller: fields.caller, declined: fields.declined,
+      }),
+    });
+  }
+
+  // After invitees resolve (decline / removal / device gone): if
+  // nobody is left to ring, an established call just stops ringing,
+  // while a lone caller ends instead of ringing nobody. A session
+  // that never had invitees (caller alone in the room audience)
+  // is untouched: it stays open until the caller leaves.
+  function settleRinging(roomKey, reason = 'all_declined') {
+    const room = callRooms.get(roomKey);
+    if (!room || ringingOf(room)) return;
+    if (room.participants.size > 1) {
+      clearRingTimer(room);
+      return;
+    }
+    if (room.participants.size === 1 && room.hadInvitees
+      && room.startedBy
+      && [...room.participants.keys()][0] === room.startedBy.id) {
+      // The original caller is alone and nobody is left to ring.
+      endSession(roomKey, reason);
+    } else if (room.participants.size === 1) {
+      // Lone remaining peer after the caller left an established
+      // call: ringing stops, the open call stays until they leave.
+      clearRingTimer(room);
+    }
+  }
+
   // keepRoomIfEmpty is only for a same-device tab replace: the
   // replacement join is already in flight, so the session must
   // survive the momentary empty room without broadcasting
@@ -427,7 +575,8 @@ export function createDeviceSocketHub(options = {}) {
     const room = callRooms.get(roomKey);
     if (!room) return;
     const current = room.participants.get(participantId);
-    if (current && current.conn === conn) {
+    const wasParticipant = Boolean(current && current.conn === conn);
+    if (wasParticipant) {
       room.participants.delete(participantId);
       for (const other of room.participants.values()) {
         other.conn.send({
@@ -438,19 +587,58 @@ export function createDeviceSocketHub(options = {}) {
     }
     if (room.participants.size === 0) {
       if (keepRoomIfEmpty) return;
-      const fields = roomFields(room);
-      callRooms.delete(roomKey);
-      sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
-      sendToRoomAudience(room, {
-        type: 'call_state',
-        ...callStateByKey(roomKey, {
-          roomType: fields.roomType, roomId: fields.roomId,
-          conversationId: fields.conversationId, sessionId: fields.sessionId,
-        }),
-      });
-    } else {
-      broadcastCallState(roomKey);
+      // Caller (or last participant) left/disconnected: ends even
+      // while invitees are still pending.
+      endSession(roomKey, reason);
+      return;
     }
+    const wasCaller = wasParticipant && participantId === room.callerId;
+    if (wasParticipant) {
+      const inviteeId = inviteeIdForConn(conn);
+      if (wasCaller) {
+        // Caller left an established call: the earliest remaining
+        // participant becomes caller and ringing continues to the
+        // pending invitees; the old caller is not re-rung.
+        room.callerId = room.participants.keys().next().value;
+        room.inviteeIds.delete(inviteeId);
+      } else if (reason === 'left' || reason === 'disconnected') {
+        // Everyone else leaving does not end a ringing call: the
+        // leaver goes back to pending (a leave is not a decline;
+        // clients suppress auto-rejoin for this session) and the
+        // caller keeps ringing until end/timeout/all decline.
+        if (!room.declinedIds.has(inviteeId)) {
+          room.inviteeIds.add(inviteeId);
+          room.hadInvitees = true;
+        }
+      } else {
+        // Removed/deleted/switched away: no longer ringable.
+        room.inviteeIds.delete(inviteeId);
+      }
+    }
+    if (ringingOf(room)) {
+      ensureRingTimer(roomKey);
+    } else if (wasCaller) {
+      // Caller left and nobody is pending: no ringing to bound;
+      // remaining participants keep the established call.
+      clearRingTimer(room);
+    } else if (wasParticipant
+      && room.participants.size === 1
+      && [...room.participants.keys()][0] === room.callerId
+      && reason !== 'left' && reason !== 'disconnected'
+      && !room.inviteeIds.size) {
+      // Last ringable invitee was removed: nobody left to ring.
+      settleRinging(roomKey, 'no_invitees');
+    } else if (wasParticipant
+      && (reason === 'left' || reason === 'disconnected')
+      && room.participants.size === 1 && room.hadInvitees) {
+      // Lone caller waiting after everyone left (leaver had
+      // declined before joining, so not re-pended): the ring
+      // timeout still bounds the wait.
+      ensureRingTimer(roomKey, { force: true });
+    } else if (!ringingOf(room) && room.participants.size > 1) {
+      clearRingTimer(room);
+    }
+    if (callRooms.get(roomKey) === room) broadcastCallState(roomKey);
   }
 
   function evictDeviceFromCalls(deviceId, reason = 'removed') {
@@ -472,6 +660,13 @@ export function createDeviceSocketHub(options = {}) {
       const participant = room.participants.get(`device:${deviceId}`);
       if (participant) leaveCall(participant.conn, reason);
     }
+    // A removed/gone device is no longer a ringable invitee.
+    for (const [roomKey, room] of [...callRooms]) {
+      if (room.inviteeIds.delete(`device:${deviceId}`)) {
+        settleRinging(roomKey, 'no_invitees');
+        if (callRooms.get(roomKey) === room) broadcastCallState(roomKey);
+      }
+    }
   }
 
   function endCall(roomKey, reason = 'group_deleted') {
@@ -480,16 +675,7 @@ export function createDeviceSocketHub(options = {}) {
     if (room.participants.size === 0) {
       // Defensive: an empty room must never linger as a zombie
       // session; end it for the audience like a last leave does.
-      const fields = roomFields(room);
-      callRooms.delete(roomKey);
-      sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
-      sendToRoomAudience(room, {
-        type: 'call_state',
-        ...callStateByKey(roomKey, {
-          roomType: fields.roomType, roomId: fields.roomId,
-          conversationId: fields.conversationId, sessionId: fields.sessionId,
-        }),
-      });
+      endSession(roomKey, reason);
       return;
     }
     for (const participant of [...room.participants.values()]) {
@@ -497,8 +683,8 @@ export function createDeviceSocketHub(options = {}) {
         type: 'call_error', ...roomFields(room), code: reason,
         error: 'This call has ended.',
       });
-      leaveCall(participant.conn, reason);
     }
+    endSession(roomKey, reason);
   }
 
   // Client call_join shapes:
@@ -586,6 +772,12 @@ export function createDeviceSocketHub(options = {}) {
         sessionId: crypto.randomUUID(),
         startedBy: null,
         startedAt: new Date(now()).toISOString(),
+        callerId: null,
+        inviteeIds: new Set(),
+        declinedIds: new Set(),
+        hadInvitees: false,
+        ringTimer: null,
+        ringExpiresAt: null,
         participants: new Map(),
       };
       callRooms.set(roomKey, room);
@@ -599,9 +791,14 @@ export function createDeviceSocketHub(options = {}) {
         room.notifyAdmin = verdict.notifyAdmin;
       }
       if (isNewSession) {
+        clearRingTimer(room);
         room.sessionId = crypto.randomUUID();
         room.startedAt = new Date(now()).toISOString();
         room.startedBy = null;
+        room.callerId = null;
+        room.inviteeIds = new Set();
+        room.declinedIds = new Set();
+        room.hadInvitees = false;
       }
     }
     const participantId = conn.role === 'admin'
@@ -620,7 +817,10 @@ export function createDeviceSocketHub(options = {}) {
       && room.participants.size >= CALL_LIMITS.maxParticipants) {
       fail('call_full',
         `This call already has ${CALL_LIMITS.maxParticipants} participants.`);
-      if (room.participants.size === 0) callRooms.delete(roomKey);
+      if (room.participants.size === 0) {
+        clearRingTimer(room);
+        callRooms.delete(roomKey);
+      }
       return;
     }
     const participant = {
@@ -636,6 +836,43 @@ export function createDeviceSocketHub(options = {}) {
     const alreadyIn = room.participants.has(participantId);
     room.participants.set(participantId, participant);
     if (!room.startedBy) room.startedBy = participantView(participant);
+    if (isNewSession) {
+      // Ring the whole audience except the caller: group/DM
+      // members (online or not — they ring on reconnect within
+      // the timeout), Public devices online now, plus Admin when
+      // Admin is in the audience.
+      room.callerId = participantId;
+      room.inviteeIds = new Set();
+      if (roomType === 'public') {
+        for (const [deviceId, set] of deviceSockets) {
+          if ([...set].some((c) => !c.blockedCode)) {
+            room.inviteeIds.add(`device:${deviceId}`);
+          }
+        }
+      } else {
+        for (const deviceId of room.memberDeviceIds || []) {
+          room.inviteeIds.add(`device:${deviceId}`);
+        }
+      }
+      if (room.notifyAdmin) room.inviteeIds.add('admin');
+      room.inviteeIds.delete(inviteeIdForConn(conn));
+      room.declinedIds = new Set();
+      room.hadInvitees = room.inviteeIds.size > 0;
+    } else {
+      // Joining answers the ring for this invitee.
+      room.inviteeIds.delete(inviteeIdForConn(conn));
+      room.declinedIds.delete(inviteeIdForConn(conn));
+      if (roomType === 'group' && Array.isArray(room.memberDeviceIds)) {
+        for (const inviteeId of [...room.inviteeIds]) {
+          if (inviteeId.startsWith('device:')
+            && !room.memberDeviceIds.includes(inviteeId.slice(7))) {
+            room.inviteeIds.delete(inviteeId);
+          }
+        }
+      }
+    }
+    if (ringingOf(room)) ensureRingTimer(roomKey);
+    else if (room.participants.size > 1) clearRingTimer(room);
     conn.callRoomKey = roomKey;
     conn.callGroupId = roomType === 'group' ? roomId : null;
     conn.participantId = participantId;
@@ -674,6 +911,81 @@ export function createDeviceSocketHub(options = {}) {
       });
     }
     broadcastCallState(roomKey);
+  }
+
+  // Explicit decline of a ringing invite. Older panels decline
+  // locally only (no message): their invite stays pending until
+  // the ring timeout, which is the compatible fallback. Admin and
+  // newer clients send call_decline so all-decline can end a
+  // lone-caller session at once.
+  async function handleCallDecline(conn, message) {
+    const ref = callRefFromMessage(message);
+    if (!ref) return;
+    if (conn.role === 'device' && conn.blockedCode) return;
+    const actor = conn.role === 'admin'
+      ? { kind: 'admin' }
+      : { kind: 'device', deviceId: conn.deviceId, deviceName: conn.deviceName };
+    let verdict = null;
+    try {
+      if (authorizeCallRoom) verdict = await authorizeCallRoom(ref, actor);
+      else if (authorizeGroupCall && ref.type === 'group') {
+        verdict = await authorizeGroupCall(ref.id, actor);
+        if (verdict && verdict.ok) {
+          verdict = { ...verdict, roomType: 'group', roomId: ref.id };
+        }
+      }
+    } catch { verdict = null; }
+    if (conn.closed || !verdict || !verdict.ok) return;
+    const roomType = verdict.roomType || ref.type;
+    const roomId = verdict.roomId || verdict.conversationId || ref.id || 'public';
+    const roomKey = roomKeyFor(roomType, roomId);
+    const room = callRooms.get(roomKey);
+    if (!room || room.participants.size === 0) return;
+    if (typeof message.sessionId === 'string' && message.sessionId
+      && message.sessionId !== room.sessionId) return;
+    const inviteeId = inviteeIdForConn(conn);
+    // A participant leaves instead of declining; the caller ends
+    // by leaving. Neither is a decline.
+    if ([...room.participants.values()].some(
+      (participant) => inviteeIdForConn(participant.conn) === inviteeId)) return;
+    const wasPending = room.inviteeIds.delete(inviteeId);
+    room.declinedIds.add(inviteeId);
+    if (wasPending && !ringingOf(room)) {
+      settleRinging(roomKey, 'all_declined');
+    }
+    if (callRooms.get(roomKey) === room) broadcastCallState(roomKey);
+  }
+
+  // Caller ending the call for everyone (Admin End call / newer
+  // clients). A non-caller call_end is just a leave.
+  function handleCallEnd(conn) {
+    const roomKey = conn.callRoomKey;
+    if (!roomKey) return;
+    const room = callRooms.get(roomKey);
+    if (room && conn.participantId === room.callerId) {
+      endSession(roomKey, 'ended_by_caller');
+    } else {
+      leaveCall(conn, 'left');
+    }
+  }
+
+  // Ringing invites for a socket that (re)connects while a call is
+  // still ringing it: offline invitees ring when they come online
+  // within the timeout instead of missing the call entirely.
+  function sendPendingCallInvites(conn) {
+    if (conn.role === 'device' && conn.blockedCode) return;
+    const inviteeId = inviteeIdForConn(conn);
+    for (const room of callRooms.values()) {
+      if (!ringingOf(room) || !room.inviteeIds.has(inviteeId)) continue;
+      if (conn.role === 'admin' && !room.notifyAdmin) continue;
+      conn.send({
+        type: 'call_invite',
+        ...roomFields(room),
+        participants: [...room.participants.values()].map(participantView),
+      });
+      conn.send({ type: 'call_state', ...callStateByKey(
+        roomKeyFor(room.roomType, room.roomId)) });
+    }
   }
 
   function validSignal(signal) {
@@ -775,6 +1087,7 @@ export function createDeviceSocketHub(options = {}) {
     if (evt.kind === 'public_room_updated') {
       const enabled = typeof evt.publicEnabled === 'boolean'
         ? evt.publicEnabled : evt.enabled !== false;
+      publicEnabled = enabled;
       // Turning Public off ends any live Public call at once;
       // group/DM calls are untouched.
       if (!enabled) endCall('public', 'public_disabled');
@@ -790,10 +1103,36 @@ export function createDeviceSocketHub(options = {}) {
     if (evt.kind === 'group_created' || evt.kind === 'group_updated') {
       const group = evt.group;
       if (!group) return;
-      const room = callRooms.get(roomKeyFor('group', group.id));
+      const roomKey = roomKeyFor('group', group.id);
+      const room = callRooms.get(roomKey);
       if (room) {
         room.groupName = group.name;
+        const previousMembers = room.memberDeviceIds || [];
         room.memberDeviceIds = group.memberDeviceIds || [];
+        if (room.participants.size > 0 && room.hadInvitees) {
+          for (const deviceId of room.memberDeviceIds) {
+            const inviteeId = `device:${deviceId}`;
+            if (!previousMembers.includes(deviceId)
+              && !room.declinedIds.has(inviteeId)
+              && ![...room.participants.values()].some(
+                (participant) => participant.deviceId === deviceId)) {
+              room.inviteeIds.add(inviteeId);
+              const set = deviceSockets.get(deviceId);
+              if (set) {
+                for (const memberConn of [...set]) {
+                  if (!memberConn.blockedCode) {
+                    memberConn.send({
+                      type: 'call_invite', ...roomFields(room),
+                      participants: [...room.participants.values()]
+                        .map(participantView),
+                    });
+                  }
+                }
+              }
+            }
+          }
+          ensureRingTimer(roomKey);
+        }
       }
       for (const deviceId of evt.removedDeviceIds || []) {
         evictDeviceFromCalls(deviceId, 'removed_from_group');
@@ -1014,7 +1353,12 @@ export function createDeviceSocketHub(options = {}) {
         conn.role = 'admin';
         conn.authed = true;
         adminSockets.add(conn);
-        conn.send({ type: 'auth_ok', role: 'admin' });
+        conn.send({
+          type: 'auth_ok', role: 'admin',
+          publicEnabled: await currentPublicEnabled(),
+          enabled: publicEnabled,
+        });
+        sendPendingCallInvites(conn);
         return;
       }
       if (role === 'device') {
@@ -1044,7 +1388,11 @@ export function createDeviceSocketHub(options = {}) {
         conn.blockedCode = verdict.code || '';
         conn.authed = true;
         deviceSocketSet(deviceId).add(conn);
-        conn.send({ type: 'auth_ok', role: 'device', device: verdict.device });
+        conn.send({
+          type: 'auth_ok', role: 'device', device: verdict.device,
+          publicEnabled: await currentPublicEnabled(),
+          enabled: publicEnabled,
+        });
         // Off/expired devices stay connected blocked so the admin
         // turn-on/extend push reaches them instantly.
         conn.send({
@@ -1056,6 +1404,7 @@ export function createDeviceSocketHub(options = {}) {
         if (onPresence) {
           Promise.resolve(onPresence(deviceId, true)).catch(() => {});
         }
+        sendPendingCallInvites(conn);
         return;
       }
       conn.send({ type: 'auth_error', code: 'unauthorized' });
@@ -1083,6 +1432,8 @@ export function createDeviceSocketHub(options = {}) {
       }
       if (message.type === 'ping') conn.send({ type: 'pong' });
       if (message.type === 'call_join') { void handleCallJoin(conn, message); return; }
+      if (message.type === 'call_decline') { void handleCallDecline(conn, message); return; }
+      if (message.type === 'call_end') { handleCallEnd(conn); return; }
       if (message.type === 'call_leave') { leaveCall(conn, 'left'); return; }
       if (message.type === 'call_signal') { handleCallSignal(conn, message); return; }
       if (message.type === 'call_mute' || message.type === 'call_speaking') {
@@ -1128,6 +1479,7 @@ export function createDeviceSocketHub(options = {}) {
   }
 
   function closeAll() {
+    for (const room of callRooms.values()) clearRingTimer(room);
     for (const conn of [...allConns]) conn.destroy();
   }
 
