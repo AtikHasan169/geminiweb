@@ -510,15 +510,17 @@ test('Admin Devices expanded card embeds a live location map', () => {
   assert.doesNotMatch(devices, /maps\/dir\/\?api=1&origin=/);
 });
 
-test('Admin Device Groups card: groups, live call, voice messages, mobile targets', () => {
+test('Admin Device Groups card: groups, Public, DMs, text/voice, auto-accept call, mobile targets', () => {
   const app = read('ui', 'src', 'App.tsx');
   assert.match(app, /DeviceGroupsAdminCard/);
   const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
   // Group management + call + voice surfaces.
   for (const label of [
     'Device Groups &amp; Voice', 'Create group', 'Delete group',
-    'Live voice call', 'Start call', 'Join call', 'Voice messages',
+    'Live voice call', 'Start call', 'Join call', 'Messages',
     'Record voice message', 'Stop &amp; send', 'Speaking', 'Muted',
+    'Public room', 'DMs', 'Type a message', 'Incoming call from',
+    'Device-to-device DMs are private',
   ]) {
     assert.ok(card.includes(label), label);
   }
@@ -530,10 +532,16 @@ test('Admin Device Groups card: groups, live call, voice messages, mobile target
     'call_join', 'call_leave', 'call_signal', 'call_mute', 'call_speaking',
     'call_joined', 'call_participant_joined', 'call_participant_left',
     'call_participant_state', 'voice_message_created',
+    'chat_message_created', 'chat_message_deleted', 'chat_messages_read',
+    'call_invite', 'autoAccept', 'suppressedSessionsRef',
   ]) {
     assert.ok(card.includes(eventName), eventName);
   }
   assert.match(card, /\/api\/admin\/device-groups/);
+  assert.match(card, /\/api\/admin\/public\/messages/);
+  assert.match(card, /\/api\/admin\/dm\//);
+  assert.match(card, /navigator\.permissions/);
+  assert.match(card, /microphone/);
   assert.match(card, /\/api\/device\/socket/);
   // Mobile: 44px tap targets and the shared card shell.
   assert.match(card, /min-h-\[44px\]/);

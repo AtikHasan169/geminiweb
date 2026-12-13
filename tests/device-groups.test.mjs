@@ -554,6 +554,23 @@ test('HTTP routes: group endpoints require Admin or device auth', async () => {
     assert.equal(await call('GET', '/api/device/groups/abc'), 401);
     assert.equal(await call('POST', '/api/device/groups/abc/voice-messages', { body: {} }), 401);
     assert.equal(await call('GET', '/api/device/groups/abc/voice-messages/msg-1'), 401);
+    // Chat routes: Public / DM / unread need Admin or device auth too.
+    for (const pathname of [
+      '/api/admin/public', '/api/admin/public/messages', '/api/admin/dm',
+      '/api/admin/dm/dev-1/messages', '/api/admin/chat/unread',
+      '/api/admin/device-groups/abc/messages',
+    ]) {
+      assert.equal(await call('GET', pathname), 401, pathname);
+    }
+    for (const pathname of [
+      '/api/device/public', '/api/device/public/messages', '/api/device/dm',
+      '/api/device/dm/admin/messages', '/api/device/dm/dev-1/messages',
+      '/api/device/chat/unread', '/api/device/groups/abc/messages',
+    ]) {
+      assert.equal(await call('GET', pathname), 401, pathname);
+    }
+    assert.equal(await call('POST', '/api/device/public/messages', { body: {} }), 401);
+    assert.equal(await call('POST', '/api/device/dm/admin/messages/read', { body: {} }), 401);
     // Admin login reaches the service (503: no MongoDB in this test).
     const login = await fetch(`${base}/api/login`, {
       method: 'POST',
@@ -567,6 +584,9 @@ test('HTTP routes: group endpoints require Admin or device auth', async () => {
     }), 503);
     // Known path, wrong method -> 405.
     assert.equal(await call('PUT', '/api/admin/device-groups', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }), 405);
+    assert.equal(await call('PUT', '/api/admin/public/messages', {
       headers: { Authorization: `Bearer ${adminToken}` },
     }), 405);
   } finally {

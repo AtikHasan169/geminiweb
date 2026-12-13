@@ -20,14 +20,20 @@
 // view — no tokens, keys, or citizen data beyond what Admin already
 // shows (sensitive account fields stay masked in the UI).
 //
-// Group voice calls ride the same socket: the hub owns live call
-// rooms (one per device group) and relays WebRTC mesh signaling
-// between authenticated participants. Membership is checked through
-// the injected authorizeGroupCall on every join; Admin sockets may
-// join any group. Audio itself is peer-to-peer (DTLS-SRTP) and never
-// passes through this server. Group/voice-message change events from
-// device-groups.mjs are fanned out to member devices + Admin via
-// handleGroupEvent (metadata only, never audio bytes).
+// Live voice calls ride the same socket: the hub owns call rooms
+// (one per group, one Public room, one per DM pair) and relays
+// WebRTC mesh signaling between authenticated participants.
+// Membership/party status is checked through the injected
+// authorizeCallRoom (legacy authorizeGroupCall for groups) on every
+// join. When a call session starts, online audience members get a
+// call_invite with autoAccept:true — clients auto-join when mic
+// permission is already granted, else show a one-tap join prompt;
+// a manual leave suppresses rejoin for that sessionId client-side.
+// Audio itself is peer-to-peer (DTLS-SRTP) and never passes through
+// this server. Chat change events from device-groups.mjs are fanned
+// out via handleGroupEvent only to the conversation audience:
+// group members + Admin, Public active devices + Admin, or the two
+// DM parties (Admin only when Admin is a party).
 import crypto from 'node:crypto';
 import { isAllowedCorsOrigin } from './http.mjs';
 
@@ -214,6 +220,8 @@ export function createDeviceSocketHub(options = {}) {
     ? options.onDeviceLocation : null;
   const authorizeGroupCall = typeof options.authorizeGroupCall === 'function'
     ? options.authorizeGroupCall : null;
+  const authorizeCallRoom = typeof options.authorizeCallRoom === 'function'
+    ? options.authorizeCallRoom : null;
   const iceServers = typeof options.iceServers === 'function'
     ? options.iceServers
     : () => (Array.isArray(options.iceServers) ? options.iceServers : []);
@@ -225,10 +233,11 @@ export function createDeviceSocketHub(options = {}) {
   const deviceSockets = new Map(); // deviceId -> Set<conn>
   const lastCloseAt = new Map(); // deviceId -> ms of last socket close
   const allConns = new Set();
-  // Live group calls: groupId -> {groupName, memberDeviceIds,
-  // participants: Map<participantId, {conn, id, kind, deviceId, name,
-  // muted, speaking, joinedAt}>}. In-memory only: a redeploy ends
-  // live calls (clients rejoin), voice messages persist in MongoDB.
+  // Live calls: roomKey -> {roomType, roomId, conversationId, name,
+  // groupName, memberDeviceIds, notifyAdmin, sessionId, startedBy,
+  // startedAt, participants: Map<participantId, {...}>}. Room keys:
+  // 'group:<id>', 'public', 'dm:...'. In-memory only: a redeploy
+  // ends live calls (clients rejoin), messages persist in MongoDB.
   const callRooms = new Map();
 
   function deviceSocketSet(deviceId) {
@@ -288,59 +297,145 @@ export function createDeviceSocketHub(options = {}) {
     };
   }
 
-  function callState(groupId) {
-    const room = callRooms.get(groupId);
+  function roomKeyFor(roomType, roomId) {
+    if (roomType === 'public') return 'public';
+    if (roomType === 'dm') return roomId; // already 'dm:...'
+    return `group:${roomId}`;
+  }
+
+  function roomFields(room) {
+    return {
+      roomType: room.roomType,
+      roomId: room.roomId,
+      conversationType: room.roomType,
+      conversationId: room.conversationId,
+      groupId: room.roomType === 'group' ? room.roomId : null,
+      name: room.name,
+      groupName: room.name,
+      peer: room.peer || null,
+      sessionId: room.sessionId,
+      startedBy: room.startedBy,
+      startedAt: room.startedAt,
+      autoAccept: true,
+    };
+  }
+
+  function callStateByKey(roomKey, fallback = {}) {
+    const room = callRooms.get(roomKey);
     if (!room || room.participants.size === 0) {
-      return { groupId, active: false, participants: [] };
+      return {
+        roomType: fallback.roomType || 'group',
+        roomId: fallback.roomId || null,
+        conversationType: fallback.roomType || 'group',
+        conversationId: fallback.conversationId || fallback.roomId || null,
+        groupId: (fallback.roomType || 'group') === 'group'
+          ? (fallback.roomId || null) : null,
+        sessionId: fallback.sessionId || null,
+        autoAccept: true,
+        active: false,
+        participants: [],
+      };
     }
     return {
-      groupId,
-      groupName: room.groupName,
+      ...roomFields(room),
       active: true,
       participants: [...room.participants.values()].map(participantView),
     };
   }
 
-  // Everyone who may see that a call is live: current group members
-  // (so offline-ish/online panels can show Join) + Admin sockets.
-  function broadcastCallState(groupId) {
-    const room = callRooms.get(groupId);
-    const message = { type: 'call_state', ...callState(groupId) };
-    if (room) sendToDevices(room.memberDeviceIds, message);
-    broadcastAdmin(message);
+  // Legacy: group call state by group id.
+  function callState(groupId) {
+    return callStateByKey(roomKeyFor('group', groupId),
+      { roomType: 'group', roomId: groupId, conversationId: groupId });
+  }
+
+  function getCallStateForRoom(ref) {
+    if (!ref || ref.type === 'group') return callState(ref ? ref.id : null);
+    if (ref.type === 'public') {
+      return callStateByKey('public',
+        { roomType: 'public', roomId: 'public', conversationId: 'public' });
+    }
+    const id = ref.conversationId || ref.id || null;
+    return callStateByKey(id, { roomType: 'dm', roomId: id, conversationId: id });
+  }
+
+  function sendToAllActiveDevices(message) {
+    for (const [deviceId, set] of deviceSockets) {
+      for (const conn of [...set]) {
+        if (!conn.blockedCode) conn.send(message);
+      }
+      void deviceId;
+    }
+  }
+
+  // Everyone who may see that a call is live / be invited: the room
+  // audience (group members, DM parties, Public active devices) and
+  // Admin sockets when Admin is in the audience. Device-device DM
+  // calls never reach Admin.
+  function sendToRoomAudience(room, message, { exceptConn = null, exceptDeviceId = null, exceptAdmin = false } = {}) {
+    if (room.roomType === 'public') {
+      for (const set of deviceSockets.values()) {
+        for (const conn of [...set]) {
+          if (!conn.blockedCode && conn !== exceptConn
+            && conn.deviceId !== exceptDeviceId) conn.send(message);
+        }
+      }
+    } else {
+      for (const deviceId of room.memberDeviceIds || []) {
+        const set = deviceSockets.get(deviceId);
+        if (!set) continue;
+        for (const conn of [...set]) {
+          if (conn !== exceptConn && conn.deviceId !== exceptDeviceId) {
+            conn.send(message);
+          }
+        }
+      }
+    }
+    if (room.notifyAdmin && !exceptAdmin) {
+      for (const conn of [...adminSockets]) {
+        if (conn !== exceptConn) conn.send(message);
+      }
+    }
+  }
+
+  function broadcastCallState(roomKey) {
+    const room = callRooms.get(roomKey);
+    if (!room) return;
+    sendToRoomAudience(room, { type: 'call_state', ...callStateByKey(roomKey) });
   }
 
   function leaveCall(conn, reason = 'left') {
-    const groupId = conn.callGroupId;
-    if (!groupId) return;
+    const roomKey = conn.callRoomKey;
+    if (!roomKey) return;
+    conn.callRoomKey = null;
     conn.callGroupId = null;
     const participantId = conn.participantId;
     conn.participantId = null;
-    const room = callRooms.get(groupId);
+    const room = callRooms.get(roomKey);
     if (!room) return;
     const current = room.participants.get(participantId);
     if (current && current.conn === conn) {
       room.participants.delete(participantId);
       for (const other of room.participants.values()) {
         other.conn.send({
-          type: 'call_participant_left', groupId, participantId, reason,
+          type: 'call_participant_left', ...roomFields(room),
+          participantId, reason,
         });
       }
     }
     if (room.participants.size === 0) {
-      const memberDeviceIds = room.memberDeviceIds;
-      callRooms.delete(groupId);
-      const ended = { type: 'call_ended', groupId, reason };
-      sendToDevices(memberDeviceIds, ended);
-      broadcastAdmin(ended);
-      broadcastAdmin({
-        type: 'call_state', groupId, active: false, participants: [],
-      });
-      sendToDevices(memberDeviceIds, {
-        type: 'call_state', groupId, active: false, participants: [],
+      const fields = roomFields(room);
+      callRooms.delete(roomKey);
+      sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
+      sendToRoomAudience(room, {
+        type: 'call_state',
+        ...callStateByKey(roomKey, {
+          roomType: fields.roomType, roomId: fields.roomId,
+          conversationId: fields.conversationId, sessionId: fields.sessionId,
+        }),
       });
     } else {
-      broadcastCallState(groupId);
+      broadcastCallState(roomKey);
     }
   }
 
@@ -348,93 +443,155 @@ export function createDeviceSocketHub(options = {}) {
     const set = deviceSockets.get(deviceId);
     if (set) {
       for (const conn of [...set]) {
-        if (conn.callGroupId) {
+        if (conn.callRoomKey) {
+          const room = callRooms.get(conn.callRoomKey);
           conn.send({
-            type: 'call_error', groupId: conn.callGroupId,
+            type: 'call_error',
+            ...(room ? roomFields(room) : { groupId: conn.callGroupId }),
             code: reason, error: 'You were removed from this call.',
           });
           leaveCall(conn, reason);
         }
       }
     }
-    // Participant may exist even if its socket set was already pruned.
-    for (const room of callRooms.values()) {
+    for (const room of [...callRooms.values()]) {
       const participant = room.participants.get(`device:${deviceId}`);
       if (participant) leaveCall(participant.conn, reason);
     }
   }
 
-  function endCall(groupId, reason = 'group_deleted') {
-    const room = callRooms.get(groupId);
+  function endCall(roomKey, reason = 'group_deleted') {
+    const room = callRooms.get(roomKey);
     if (!room) return;
     for (const participant of [...room.participants.values()]) {
       participant.conn.send({
-        type: 'call_error', groupId, code: reason,
-        error: 'This group call has ended.',
+        type: 'call_error', ...roomFields(room), code: reason,
+        error: 'This call has ended.',
       });
       leaveCall(participant.conn, reason);
     }
   }
 
+  // Client call_join shapes:
+  //   {groupId}                                  legacy group
+  //   {conversationType:'group', conversationId}
+  //   {conversationType:'public'}
+  //   {conversationType:'dm', conversationId:'dm:...'} or {peer}
+  // roomType/roomId are accepted as aliases.
+  function callRefFromMessage(message) {
+    const type = message.conversationType || message.roomType || null;
+    const clean = (v) => (typeof v === 'string' ? v.trim().slice(0, 256) : '');
+    if (type === 'public') return { type: 'public' };
+    if (type === 'dm') {
+      const conversationId = clean(message.conversationId || message.roomId);
+      if (conversationId) return { type: 'dm', conversationId };
+      const peer = clean(message.peer);
+      if (peer) return { type: 'dm', peer };
+      return null;
+    }
+    if (type === 'group' || !type) {
+      const id = clean(message.conversationId || message.roomId || message.groupId);
+      if (id) return { type: 'group', id };
+      return null;
+    }
+    return null;
+  }
+
   async function handleCallJoin(conn, message) {
-    const groupId = typeof message.groupId === 'string'
-      ? message.groupId.trim().slice(0, 128) : '';
+    const ref = callRefFromMessage(message);
     const fail = (code, error) => conn.send({
-      type: 'call_error', groupId: groupId || null, code, error,
+      type: 'call_error',
+      roomType: ref ? ref.type : null,
+      roomId: ref ? (ref.id || ref.conversationId || 'public') : null,
+      conversationType: ref ? ref.type : null,
+      conversationId: ref ? (ref.conversationId || ref.id || 'public') : null,
+      groupId: ref && ref.type === 'group' ? ref.id : null,
+      code, error,
     });
-    if (!groupId) { fail('bad_request', 'groupId is required.'); return; }
+    if (!ref) { fail('bad_request', 'groupId or conversation is required.'); return; }
     if (conn.role === 'device' && conn.blockedCode) {
       fail(conn.blockedCode, 'This device cannot join calls right now.');
-      return;
-    }
-    if (!authorizeGroupCall) {
-      fail('store_unavailable', 'Group calls are unavailable.');
       return;
     }
     const actor = conn.role === 'admin'
       ? { kind: 'admin' }
       : { kind: 'device', deviceId: conn.deviceId, deviceName: conn.deviceName };
     let verdict = null;
-    try { verdict = await authorizeGroupCall(groupId, actor); } catch { verdict = null; }
+    try {
+      if (authorizeCallRoom) verdict = await authorizeCallRoom(ref, actor);
+      else if (authorizeGroupCall && ref.type === 'group') {
+        verdict = await authorizeGroupCall(ref.id, actor);
+        if (verdict && verdict.ok) {
+          verdict = {
+            ...verdict, roomType: 'group', roomId: ref.id,
+            conversationId: ref.id, name: verdict.groupName,
+            notifyAdmin: true,
+          };
+        }
+      }
+    } catch { verdict = null; }
     if (conn.closed) return;
     if (!verdict || !verdict.ok) {
-      fail((verdict && verdict.code) || 'not_member',
-        'You are not a member of this group.');
+      fail((verdict && verdict.code && verdict.code !== 'not_found'
+        ? verdict.code : 'not_member'),
+        'You are not a member of this conversation.');
       return;
     }
-    if (conn.callGroupId && conn.callGroupId !== groupId) {
-      leaveCall(conn, 'switched_group');
+    const roomType = verdict.roomType || ref.type;
+    const roomId = verdict.roomId || verdict.conversationId || ref.id || 'public';
+    const roomKey = roomKeyFor(roomType, roomId);
+    if (conn.callRoomKey && conn.callRoomKey !== roomKey) {
+      leaveCall(conn, 'switched_room');
     }
-    let room = callRooms.get(groupId);
+    let room = callRooms.get(roomKey);
+    const isNewSession = !room || room.participants.size === 0;
     if (!room) {
       room = {
-        groupName: verdict.groupName || '',
+        roomType,
+        roomId,
+        conversationId: verdict.conversationId || roomId,
+        name: verdict.name || verdict.groupName || '',
+        peer: verdict.peer || null,
         memberDeviceIds: verdict.memberDeviceIds || [],
+        notifyAdmin: verdict.notifyAdmin !== false,
+        sessionId: crypto.randomUUID(),
+        startedBy: null,
+        startedAt: new Date(now()).toISOString(),
         participants: new Map(),
       };
-      callRooms.set(groupId, room);
+      callRooms.set(roomKey, room);
     } else {
-      room.groupName = verdict.groupName || room.groupName;
+      room.name = verdict.name || verdict.groupName || room.name;
+      if (verdict.peer) room.peer = verdict.peer;
       if (Array.isArray(verdict.memberDeviceIds)) {
         room.memberDeviceIds = verdict.memberDeviceIds;
+      }
+      if (typeof verdict.notifyAdmin === 'boolean') {
+        room.notifyAdmin = verdict.notifyAdmin;
+      }
+      if (isNewSession) {
+        room.sessionId = crypto.randomUUID();
+        room.startedAt = new Date(now()).toISOString();
+        room.startedBy = null;
       }
     }
     const participantId = conn.role === 'admin'
       ? `admin:${conn.id}` : `device:${conn.deviceId}`;
     const existing = room.participants.get(participantId);
     if (existing && existing.conn !== conn) {
-      // Same device joined from another tab/socket: newest wins.
       existing.conn.send({
-        type: 'call_error', groupId, code: 'replaced',
+        type: 'call_error', ...roomFields(room), code: 'replaced',
         error: 'This device joined the call from another tab.',
       });
       leaveCall(existing.conn, 'replaced');
+      // leaveCall may have deleted the room if it emptied; re-add.
+      if (!callRooms.has(roomKey)) callRooms.set(roomKey, room);
     }
     if (!room.participants.has(participantId)
       && room.participants.size >= CALL_LIMITS.maxParticipants) {
       fail('call_full',
         `This call already has ${CALL_LIMITS.maxParticipants} participants.`);
-      if (room.participants.size === 0) callRooms.delete(groupId);
+      if (room.participants.size === 0) callRooms.delete(roomKey);
       return;
     }
     const participant = {
@@ -449,12 +606,13 @@ export function createDeviceSocketHub(options = {}) {
     };
     const alreadyIn = room.participants.has(participantId);
     room.participants.set(participantId, participant);
-    conn.callGroupId = groupId;
+    if (!room.startedBy) room.startedBy = participantView(participant);
+    conn.callRoomKey = roomKey;
+    conn.callGroupId = roomType === 'group' ? roomId : null;
     conn.participantId = participantId;
     conn.send({
       type: 'call_joined',
-      groupId,
-      groupName: room.groupName,
+      ...roomFields(room),
       selfId: participantId,
       participants: [...room.participants.values()].map(participantView),
       iceServers: iceServers(),
@@ -465,13 +623,28 @@ export function createDeviceSocketHub(options = {}) {
         if (other.conn !== conn) {
           other.conn.send({
             type: 'call_participant_joined',
-            groupId,
+            ...roomFields(room),
             participant: participantView(participant),
           });
         }
       }
     }
-    broadcastCallState(groupId);
+    // Auto-accept invite: only when this join STARTS a session, so
+    // online audience members auto-join (mic already granted) or get
+    // a one-tap prompt. Later joins just update call_state.
+    if (isNewSession && !alreadyIn) {
+      sendToRoomAudience(room, {
+        type: 'call_invite',
+        ...roomFields(room),
+        caller: participantView(participant),
+        participants: [...room.participants.values()].map(participantView),
+      }, {
+        exceptConn: conn,
+        exceptDeviceId: conn.role === 'device' ? conn.deviceId : null,
+        exceptAdmin: conn.role === 'admin',
+      });
+    }
+    broadcastCallState(roomKey);
   }
 
   function validSignal(signal) {
@@ -493,10 +666,21 @@ export function createDeviceSocketHub(options = {}) {
     return null;
   }
 
+  function messageMatchesRoom(conn, message) {
+    if (!conn.callRoomKey) return false;
+    const ref = callRefFromMessage(message);
+    if (!ref) return true; // room implied by the joined connection
+    if (ref.type === 'public') return conn.callRoomKey === 'public';
+    if (ref.type === 'dm') {
+      return !ref.conversationId || conn.callRoomKey === ref.conversationId;
+    }
+    return conn.callRoomKey === roomKeyFor('group', ref.id);
+  }
+
   function handleCallSignal(conn, message) {
-    const groupId = typeof message.groupId === 'string' ? message.groupId : '';
-    if (!groupId || conn.callGroupId !== groupId || !conn.participantId) return;
-    const room = callRooms.get(groupId);
+    if (!conn.callRoomKey || !conn.participantId) return;
+    if (!messageMatchesRoom(conn, message)) return;
+    const room = callRooms.get(conn.callRoomKey);
     if (!room) return;
     const target = typeof message.to === 'string'
       ? room.participants.get(message.to) : null;
@@ -504,7 +688,7 @@ export function createDeviceSocketHub(options = {}) {
     const signal = validSignal(message.signal);
     if (!signal) {
       conn.send({
-        type: 'call_error', groupId, code: 'bad_signal',
+        type: 'call_error', ...roomFields(room), code: 'bad_signal',
         error: 'Signal must be {kind:"offer"|"answer",sdp} or {kind:"ice",candidate}.',
       });
       return;
@@ -517,14 +701,15 @@ export function createDeviceSocketHub(options = {}) {
     conn.signalCount += 1;
     if (conn.signalCount > CALL_LIMITS.maxSignalsPerMinute) return;
     target.conn.send({
-      type: 'call_signal', groupId, from: conn.participantId, signal,
+      type: 'call_signal', ...roomFields(room),
+      from: conn.participantId, signal,
     });
   }
 
   function handleCallStateUpdate(conn, message) {
-    const groupId = typeof message.groupId === 'string' ? message.groupId : '';
-    if (!groupId || conn.callGroupId !== groupId || !conn.participantId) return;
-    const room = callRooms.get(groupId);
+    if (!conn.callRoomKey || !conn.participantId) return;
+    if (!messageMatchesRoom(conn, message)) return;
+    const room = callRooms.get(conn.callRoomKey);
     const participant = room && room.participants.get(conn.participantId);
     if (!participant || participant.conn !== conn) return;
     let changed = false;
@@ -546,13 +731,13 @@ export function createDeviceSocketHub(options = {}) {
     if (!changed) return;
     const update = {
       type: 'call_participant_state',
-      groupId,
+      ...roomFields(room),
       participantId: participant.id,
       muted: participant.muted,
       speaking: participant.speaking,
     };
     for (const other of room.participants.values()) other.conn.send(update);
-    broadcastCallState(groupId);
+    broadcastCallState(conn.callRoomKey);
   }
 
   // device-groups.mjs change events -> member panels + Admin.
@@ -561,7 +746,7 @@ export function createDeviceSocketHub(options = {}) {
     if (evt.kind === 'group_created' || evt.kind === 'group_updated') {
       const group = evt.group;
       if (!group) return;
-      const room = callRooms.get(group.id);
+      const room = callRooms.get(roomKeyFor('group', group.id));
       if (room) {
         room.groupName = group.name;
         room.memberDeviceIds = group.memberDeviceIds || [];
@@ -575,7 +760,7 @@ export function createDeviceSocketHub(options = {}) {
       return;
     }
     if (evt.kind === 'group_deleted') {
-      endCall(evt.groupId, 'group_deleted');
+      endCall(roomKeyFor('group', evt.groupId), 'group_deleted');
       sendToDevices(evt.memberDeviceIds, {
         type: 'group_deleted', groupId: evt.groupId,
       });
@@ -601,6 +786,29 @@ export function createDeviceSocketHub(options = {}) {
       };
       sendToDevices(evt.memberDeviceIds, message);
       broadcastAdmin(message);
+      return;
+    }
+    if (evt.kind === 'chat_message_created'
+      || evt.kind === 'chat_message_deleted'
+      || evt.kind === 'chat_messages_read') {
+      const conv = evt.conversation || {};
+      const message = {
+        type: evt.kind,
+        conversation: conv,
+        conversationType: conv.type || null,
+        conversationId: conv.id || null,
+        groupId: evt.groupId || null,
+        ...(evt.message ? { message: evt.message } : {}),
+        ...(evt.messageId ? { messageId: evt.messageId } : {}),
+        ...(evt.reader ? { reader: evt.reader } : {}),
+        ...(evt.messageIds ? { messageIds: evt.messageIds } : {}),
+        ...(evt.playedMessageId ? { playedMessageId: evt.playedMessageId } : {}),
+        ...(evt.readAt ? { readAt: evt.readAt } : {}),
+      };
+      if (conv.type === 'public') sendToAllActiveDevices(message);
+      else sendToDevices(evt.recipientDeviceIds || evt.memberDeviceIds, message);
+      // Admin only when in the audience: never for device-device DMs.
+      if (evt.notifyAdmin) broadcastAdmin(message);
     }
   }
 
@@ -684,6 +892,7 @@ export function createDeviceSocketHub(options = {}) {
       deviceName: '',
       blockedCode: '',
       callGroupId: null,
+      callRoomKey: null,
       participantId: null,
       signalWindowAt: 0,
       signalCount: 0,
@@ -890,6 +1099,7 @@ export function createDeviceSocketHub(options = {}) {
     handleDeviceChange,
     handleGroupEvent,
     getCallState: callState,
+    getCallStateForRoom,
     sendToDevices,
     isOnline,
     closeAll,

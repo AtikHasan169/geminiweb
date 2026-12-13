@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  Mic, MicOff, PhoneCall, PhoneOff, Plus, RefreshCw, Reply, Trash2, Users, X,
+  Check, CheckCheck, Globe, MessageCircle, Mic, MicOff, PhoneCall,
+  PhoneOff, Play, Plus, RefreshCw, Reply, Send, Trash2, Users, X,
 } from 'lucide-react';
 
-// Admin device groups: create/delete groups, add/remove devices, join
-// the group's live WebRTC voice call (mesh, signaling over the same
-// /api/device/socket as Admin Devices), and record/play/reply to
-// encrypted voice messages. Mobile-first: full-width tap targets,
-// single column, no horizontal tables.
+// Admin device chat: groups, Public room (all active devices), and
+// personal DMs (Admin's own only — device-device DMs are private
+// and never shown here). Text + voice messages in every
+// conversation, unread badges, read/played state, and live WebRTC
+// voice calls (mesh, signaling over /api/device/socket).
+//
+// Auto-accept: a call_invite for a new session auto-joins when mic
+// permission is already granted (navigator.permissions); otherwise
+// a one-tap Join banner shows. Leaving manually suppresses rejoin
+// for that call session. Mobile-first: 44px tap targets, one column.
 
 interface GroupMember {
   id: string;
@@ -27,29 +33,70 @@ interface CallParticipant {
   joinedAt: string;
 }
 
+interface CallState {
+  active: boolean;
+  participants: CallParticipant[];
+  sessionId?: string | null;
+  roomType?: string;
+  roomId?: string | null;
+  conversationId?: string | null;
+}
+
 interface DeviceGroup {
   id: string;
   name: string;
   memberDeviceIds: string[];
   members: GroupMember[];
   memberCount: number;
+  unreadCount?: number;
   createdAt: string;
   updatedAt: string;
-  call?: { active: boolean; participants: CallParticipant[] };
+  call?: CallState;
 }
 
-interface VoiceMessage {
+interface ChatMessage {
   id: string;
-  groupId: string;
+  kind: 'text' | 'voice';
+  conversationType: 'group' | 'public' | 'dm';
+  conversationId: string;
+  groupId: string | null;
   senderKind: 'admin' | 'device';
   senderDeviceId: string | null;
   senderName: string;
   replyToId: string | null;
-  mimeType: string;
-  durationMs: number;
-  sizeBytes: number;
+  text: string | null;
+  mimeType: string | null;
+  durationMs: number | null;
+  sizeBytes: number | null;
+  readBy: string[];
+  playedBy: string[];
+  readCount: number;
+  mine?: boolean;
+  read?: boolean;
+  played?: boolean;
   createdAt: string;
   expiresAt: string;
+}
+
+interface DmConversation {
+  type: 'dm';
+  id: string;
+  name: string;
+  peer: { kind: string; deviceId: string | null; name: string; status: string; online: boolean | null };
+  unreadCount: number;
+  lastMessageAt: string | null;
+  lastMessage: ChatMessage | null;
+  call?: CallState;
+}
+
+interface PublicRoom {
+  type: 'public';
+  id: string;
+  name: string;
+  members: GroupMember[];
+  memberCount: number;
+  unreadCount?: number;
+  call?: CallState;
 }
 
 interface DeviceLite {
@@ -59,12 +106,28 @@ interface DeviceLite {
   online: boolean;
 }
 
+interface CallInvite {
+  roomType: 'group' | 'public' | 'dm';
+  roomId: string | null;
+  conversationId: string | null;
+  groupId: string | null;
+  name: string;
+  sessionId: string;
+  caller: CallParticipant;
+  autoAccept: boolean;
+}
+
+type Tab = 'groups' | 'public' | 'dms';
+// Conversation key: 'group:<id>' | 'public' | 'dm:<deviceId>' (Admin peer)
+type ConvKey = string;
+
 interface Props {
   adminToken?: string | null;
   onUnauthorized?: () => void;
 }
 
 const MAX_RECORD_MS = 120_000;
+const MAX_TEXT_CHARS = 2000;
 
 function formatDuration(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));
@@ -104,24 +167,63 @@ async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(binary);
 }
 
+function messagesPath(convKey: ConvKey): string {
+  if (convKey === 'public') return '/api/admin/public/messages';
+  if (convKey.startsWith('dm:')) {
+    return `/api/admin/dm/${encodeURIComponent(convKey.slice(3))}/messages`;
+  }
+  return `/api/admin/device-groups/${encodeURIComponent(convKey.slice(6))}/messages`;
+}
+
+function convKeyOfMessage(message: ChatMessage): ConvKey | null {
+  if (message.conversationType === 'public') return 'public';
+  if (message.conversationType === 'group') return `group:${message.conversationId}`;
+  if (message.conversationType === 'dm') {
+    // Admin is a party: peer is the device sender/recipient. The
+    // conversationId is dm:admin|device:<id>.
+    const match = message.conversationId.match(/device:([^|]+)/);
+    return match ? `dm:${match[1]}` : null;
+  }
+  return null;
+}
+
+function callKeyOf(roomType: string, roomId: string | null, conversationId: string | null): ConvKey | null {
+  if (roomType === 'public') return 'public';
+  if (roomType === 'group' && roomId) return `group:${roomId}`;
+  if (roomType === 'dm' && conversationId) {
+    const match = conversationId.match(/device:([^|]+)/);
+    return match ? `dm:${match[1]}` : null;
+  }
+  return null;
+}
+
 export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
+  const [tab, setTab] = useState<Tab>('groups');
   const [groups, setGroups] = useState<DeviceGroup[]>([]);
   const [devices, setDevices] = useState<DeviceLite[]>([]);
+  const [publicRoom, setPublicRoom] = useState<PublicRoom | null>(null);
+  const [dmConversations, setDmConversations] = useState<DmConversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<VoiceMessage[]>([]);
+  const [selectedDmPeer, setSelectedDmPeer] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [newName, setNewName] = useState('');
   const [createMemberIds, setCreateMemberIds] = useState<Set<string>>(new Set());
   const [addDeviceId, setAddDeviceId] = useState('');
   const [rename, setRename] = useState('');
-  const [replyTo, setReplyTo] = useState<VoiceMessage | null>(null);
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [textDraft, setTextDraft] = useState('');
+  const [sendingText, setSendingText] = useState(false);
   const [recordingMs, setRecordingMs] = useState<number | null>(null);
   const [sendingVoice, setSendingVoice] = useState(false);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
+  const [invite, setInvite] = useState<CallInvite | null>(null);
+  const [callStates, setCallStates] = useState<Record<string, CallState>>({});
 
   // Live call state.
-  const [callGroupId, setCallGroupId] = useState<string | null>(null);
+  const [callKey, setCallKey] = useState<ConvKey | null>(null);
+  const [callSessionId, setCallSessionId] = useState<string | null>(null);
   const [selfId, setSelfId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<CallParticipant[]>([]);
   const [muted, setMuted] = useState(false);
@@ -134,8 +236,10 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const remoteAudioRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>([{ urls: 'stun:stun.l.google.com:19302' }]);
-  const callGroupIdRef = useRef<string | null>(null);
-  callGroupIdRef.current = callGroupId;
+  const callKeyRef = useRef<ConvKey | null>(null);
+  callKeyRef.current = callKey;
+  const callSessionRef = useRef<string | null>(null);
+  callSessionRef.current = callSessionId;
   const mutedRef = useRef(false);
   mutedRef.current = muted;
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -145,10 +249,18 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const recordStreamRef = useRef<MediaStream | null>(null);
   const speakingTimerRef = useRef<number | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const selectedIdRef = useRef<string | null>(null);
-  selectedIdRef.current = selectedId;
+  // Sessions Admin manually left / declined: never auto-rejoin.
+  const suppressedSessionsRef = useRef<Set<string>>(new Set());
+  const joiningRef = useRef(false);
 
   const selected = groups.find((g) => g.id === selectedId) || null;
+  const selectedDm = dmConversations.find(
+    (c) => c.peer.deviceId === selectedDmPeer) || null;
+  const currentConvKey: ConvKey | null = tab === 'public' ? 'public'
+    : tab === 'dms' ? (selectedDmPeer ? `dm:${selectedDmPeer}` : null)
+      : (selectedId ? `group:${selectedId}` : null);
+  const currentConvKeyRef = useRef<ConvKey | null>(null);
+  currentConvKeyRef.current = currentConvKey;
 
   const headers = useCallback(
     (extra: Record<string, string> = {}): Record<string, string> => ({
@@ -181,25 +293,56 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     return { ok: true, body };
   }, [headers, onUnauthorized]);
 
-  const loadMessages = useCallback(async (groupId: string) => {
-    const { ok, body } = await request(
-      `/api/admin/device-groups/${encodeURIComponent(groupId)}/voice-messages?limit=100`,
-    );
-    if (ok && selectedIdRef.current === groupId) {
-      setMessages((body.messages as VoiceMessage[]) || []);
+  const noteCallState = useCallback((key: ConvKey | null, call?: CallState | null) => {
+    if (!key || !call) return;
+    setCallStates((prev) => ({ ...prev, [key]: call }));
+  }, []);
+
+  const markConvRead = useCallback(async (convKey: ConvKey) => {
+    await request(`${messagesPath(convKey)}/read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }).catch(() => null);
+    if (convKey === 'public') {
+      setPublicRoom((prev) => (prev ? { ...prev, unreadCount: 0 } : prev));
+    } else if (convKey.startsWith('dm:')) {
+      const peer = convKey.slice(3);
+      setDmConversations((prev) => prev.map(
+        (c) => (c.peer.deviceId === peer ? { ...c, unreadCount: 0 } : c)));
+    } else {
+      const id = convKey.slice(6);
+      setGroups((prev) => prev.map(
+        (g) => (g.id === id ? { ...g, unreadCount: 0 } : g)));
     }
   }, [request]);
+
+  const loadMessages = useCallback(async (convKey: ConvKey) => {
+    const { ok, body } = await request(`${messagesPath(convKey)}?limit=100`);
+    if (ok && currentConvKeyRef.current === convKey) {
+      setMessages((body.messages as ChatMessage[]) || []);
+      const conv = body.conversation as { call?: CallState } | undefined;
+      if (conv?.call) noteCallState(convKey, conv.call);
+      if (Array.isArray(body.iceServers)) {
+        iceServersRef.current = body.iceServers as RTCIceServer[];
+      }
+      void markConvRead(convKey);
+    }
+  }, [request, markConvRead, noteCallState]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [groupsRes, devicesRes] = await Promise.all([
+      const [groupsRes, devicesRes, publicRes, dmRes] = await Promise.all([
         request('/api/admin/device-groups'),
         request('/api/admin/devices'),
+        request('/api/admin/public'),
+        request('/api/admin/dm'),
       ]);
       if (groupsRes.ok) {
         const next = (groupsRes.body.groups as DeviceGroup[]) || [];
         setGroups(next);
+        for (const g of next) noteCallState(`group:${g.id}`, g.call);
         if (Array.isArray(groupsRes.body.iceServers)) {
           iceServersRef.current = groupsRes.body.iceServers as RTCIceServer[];
         }
@@ -210,26 +353,46 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         setDevices(((devicesRes.body.devices as DeviceLite[]) || [])
           .map((d) => ({ id: d.id, name: d.name, status: d.status, online: d.online })));
       }
+      if (publicRes.ok) {
+        const room = publicRes.body.public as PublicRoom;
+        setPublicRoom(room);
+        noteCallState('public', room?.call);
+      }
+      if (dmRes.ok) {
+        const convs = (dmRes.body.conversations as DmConversation[]) || [];
+        setDmConversations(convs);
+        for (const c of convs) {
+          if (c.peer.deviceId) noteCallState(`dm:${c.peer.deviceId}`, c.call);
+        }
+        setSelectedDmPeer((prev) => (
+          prev && convs.some((c) => c.peer.deviceId === prev)
+            ? prev : (convs[0]?.peer.deviceId ?? null)));
+      }
     } catch {
-      setFeedback({ type: 'err', text: 'Network error while loading groups.' });
+      setFeedback({ type: 'err', text: 'Network error while loading chat.' });
     } finally {
       setLoading(false);
     }
-  }, [request]);
+  }, [request, noteCallState]);
 
   useEffect(() => { void loadAll(); }, [loadAll]);
 
   useEffect(() => {
     setRename(selected?.name || '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  useEffect(() => {
     setReplyTo(null);
+    setTextDraft('');
     setMessages([]);
     setAudioUrls((prev) => {
       for (const url of Object.values(prev)) URL.revokeObjectURL(url);
       return {};
     });
-    if (selectedId) void loadMessages(selectedId);
+    if (currentConvKey) void loadMessages(currentConvKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId]);
+  }, [currentConvKey]);
 
   // ---- WebRTC mesh -------------------------------------------------------
 
@@ -271,11 +434,13 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       void audioContextRef.current.close().catch(() => {});
       audioContextRef.current = null;
     }
-    setCallGroupId(null);
+    setCallKey(null);
+    setCallSessionId(null);
     setSelfId(null);
     setParticipants([]);
     setMuted(false);
     setJoining(false);
+    joiningRef.current = false;
   }, [closePeer]);
 
   const ensurePeer = useCallback((participantId: string): RTCPeerConnection => {
@@ -288,11 +453,11 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       for (const track of stream.getTracks()) pc.addTrack(track, stream);
     }
     pc.onicecandidate = (event) => {
-      const groupId = callGroupIdRef.current;
-      if (groupId) {
+      const key = callKeyRef.current;
+      if (key) {
         sendSocket({
           type: 'call_signal',
-          groupId,
+          ...callJoinFields(key),
           to: participantId,
           signal: { kind: 'ice', candidate: event.candidate ? event.candidate.toJSON() : null },
         });
@@ -339,15 +504,24 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         const next = rms > 0.04 && !mutedRef.current;
         if (next !== speaking) {
           speaking = next;
-          const groupId = callGroupIdRef.current;
-          if (groupId) sendSocket({ type: 'call_speaking', groupId, speaking: next });
+          const key = callKeyRef.current;
+          if (key) sendSocket({ type: 'call_speaking', ...callJoinFields(key), speaking: next });
         }
       }, 200);
     } catch { /* speaking indicator is best-effort */ }
   }, [sendSocket]);
 
-  async function joinCall(group: DeviceGroup) {
-    if (joining || callGroupId === group.id) return;
+  function callJoinFields(key: ConvKey): Record<string, unknown> {
+    if (key === 'public') return { conversationType: 'public' };
+    if (key.startsWith('dm:')) {
+      return { conversationType: 'dm', peer: key.slice(3) };
+    }
+    return { conversationType: 'group', conversationId: key.slice(6), groupId: key.slice(6) };
+  }
+
+  const joinCall = useCallback(async (key: ConvKey) => {
+    if (joiningRef.current || callKeyRef.current === key) return;
+    joiningRef.current = true;
     setJoining(true);
     setFeedback(null);
     try {
@@ -358,12 +532,13 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       localStreamRef.current = stream;
-      setCallGroupId(group.id);
-      callGroupIdRef.current = group.id;
+      setCallKey(key);
+      callKeyRef.current = key;
       setMuted(false);
-      if (!sendSocket({ type: 'call_join', groupId: group.id, muted: false })) {
+      if (!sendSocket({ type: 'call_join', ...callJoinFields(key), muted: false })) {
         throw new Error('Live socket is not connected yet. Wait a moment and retry.');
       }
+      setInvite(null);
       startSpeakingDetection(stream);
     } catch (err) {
       stopLocalCall();
@@ -372,13 +547,19 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         text: err instanceof Error ? err.message : 'Could not join the call.',
       });
     } finally {
+      joiningRef.current = false;
       setJoining(false);
     }
-  }
+  }, [sendSocket, startSpeakingDetection, stopLocalCall]);
 
   function leaveCall() {
-    const groupId = callGroupIdRef.current;
-    if (groupId) sendSocket({ type: 'call_leave', groupId });
+    const key = callKeyRef.current;
+    // Manual leave: never auto-rejoin this call session.
+    if (callSessionRef.current) {
+      suppressedSessionsRef.current.add(callSessionRef.current);
+    }
+    if (key) sendSocket({ type: 'call_leave', ...callJoinFields(key) });
+    setInvite(null);
     stopLocalCall();
   }
 
@@ -389,9 +570,42 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     if (stream) {
       for (const track of stream.getAudioTracks()) track.enabled = !next;
     }
-    const groupId = callGroupIdRef.current;
-    if (groupId) sendSocket({ type: 'call_mute', groupId, muted: next });
+    const key = callKeyRef.current;
+    if (key) sendSocket({ type: 'call_mute', ...callJoinFields(key), muted: next });
   }
+
+  // Auto-accept an incoming call when mic permission is already
+  // granted; otherwise surface the one-tap invite banner.
+  const handleInvite = useCallback(async (incoming: CallInvite) => {
+    if (!incoming.sessionId
+      || suppressedSessionsRef.current.has(incoming.sessionId)) return;
+    const key = callKeyOf(incoming.roomType, incoming.roomId, incoming.conversationId);
+    if (!key) return;
+    if (callKeyRef.current === key) return; // already in this call
+    if (callKeyRef.current || joiningRef.current) {
+      setInvite(incoming); // busy in another call: show, don't switch
+      return;
+    }
+    let permission = 'prompt';
+    try {
+      const status = await navigator.permissions?.query(
+        { name: 'microphone' as PermissionName });
+      permission = status?.state || 'prompt';
+    } catch {
+      permission = 'prompt';
+    }
+    if (suppressedSessionsRef.current.has(incoming.sessionId)
+      || callKeyRef.current) return;
+    if (permission === 'granted' && incoming.autoAccept) {
+      setFeedback({
+        type: 'ok',
+        text: `Incoming call in ${incoming.name || 'chat'} — joining automatically.`,
+      });
+      await joinCall(key);
+    } else {
+      setInvite(incoming);
+    }
+  }, [joinCall]);
 
   // ---- Live socket ---------------------------------------------------------
 
@@ -435,39 +649,76 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             const at = prev.findIndex((g) => g.id === group.id);
             if (at < 0) return [...prev, group];
             const next = [...prev];
-            next[at] = { ...group, call: prev[at].call };
+            next[at] = { ...group, unreadCount: prev[at].unreadCount, call: prev[at].call };
             return next;
           });
         } else if (type === 'group_deleted') {
           const groupId = String(message.groupId || '');
           setGroups((prev) => prev.filter((g) => g.id !== groupId));
-          if (callGroupIdRef.current === groupId) stopLocalCall();
-        } else if (type === 'voice_message_created') {
-          const voice = message.message as VoiceMessage;
-          if (voice && voice.groupId === selectedIdRef.current) {
-            setMessages((prev) => (prev.some((m) => m.id === voice.id)
-              ? prev : [...prev, voice]));
+          if (callKeyRef.current === `group:${groupId}`) stopLocalCall();
+        } else if (type === 'chat_message_created' || type === 'voice_message_created') {
+          const chat = message.message as ChatMessage;
+          if (!chat) return;
+          const key = convKeyOfMessage(chat);
+          if (key && key === currentConvKeyRef.current) {
+            setMessages((prev) => (prev.some((m) => m.id === chat.id)
+              ? prev : [...prev, chat]));
+            if (!chat.mine) void markConvRead(key);
+          } else if (!chat.mine) {
+            // Bump unread badges from the server truth.
+            void loadAll();
           }
-        } else if (type === 'voice_message_deleted') {
+        } else if (type === 'chat_message_deleted' || type === 'voice_message_deleted') {
           const messageId = String(message.messageId || '');
           setMessages((prev) => prev.filter((m) => m.id !== messageId));
+        } else if (type === 'chat_messages_read') {
+          const ids = new Set((message.messageIds as string[]) || []);
+          const reader = message.reader as { kind?: string } | undefined;
+          setMessages((prev) => prev.map((m) => {
+            if (!ids.has(m.id)) return m;
+            const readBy = reader?.kind === 'admin'
+              ? [...new Set([...(m.readBy || []), 'admin'])] : m.readBy;
+            return {
+              ...m,
+              readBy,
+              readCount: Math.max(m.readCount || 0, readBy.length - 1),
+              ...(message.playedMessageId === m.id && reader?.kind === 'admin'
+                ? { played: true } : {}),
+            };
+          }));
+        } else if (type === 'call_invite') {
+          void handleInvite(message as unknown as CallInvite);
         } else if (type === 'call_state') {
-          const groupId = String(message.groupId || '');
-          const call = {
+          const key = callKeyOf(
+            String(message.roomType || message.conversationType || 'group'),
+            (message.roomId as string) || (message.groupId as string) || null,
+            (message.conversationId as string) || null,
+          );
+          const call: CallState = {
             active: Boolean(message.active),
             participants: (message.participants as CallParticipant[]) || [],
+            sessionId: (message.sessionId as string) || null,
           };
-          setGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, call } : g)));
-          if (callGroupIdRef.current === groupId) setParticipants(call.participants);
+          noteCallState(key, call);
+          if (key && callKeyRef.current === key) {
+            setParticipants(call.participants);
+            if (call.sessionId) setCallSessionId(call.sessionId);
+          }
+          if (!call.active) {
+            setInvite((prev) => (prev && prev.sessionId === call.sessionId
+              ? null : prev));
+          }
         } else if (type === 'call_joined') {
-          const groupId = String(message.groupId || '');
           if (Array.isArray(message.iceServers)) {
             iceServersRef.current = message.iceServers as RTCIceServer[];
           }
           const self = String(message.selfId || '');
           setSelfId(self);
+          setCallSessionId(String(message.sessionId || '') || null);
+          setInvite(null);
           const roster = (message.participants as CallParticipant[]) || [];
           setParticipants(roster);
+          const key = callKeyRef.current;
           // Joiner offers to everyone already in the call (no glare).
           for (const participant of roster) {
             if (participant.id === self) continue;
@@ -476,12 +727,14 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
               try {
                 const offer = await pc.createOffer();
                 await pc.setLocalDescription(offer);
-                sendSocket({
-                  type: 'call_signal',
-                  groupId,
-                  to: participant.id,
-                  signal: { kind: 'offer', sdp: offer.sdp || '' },
-                });
+                if (key) {
+                  sendSocket({
+                    type: 'call_signal',
+                    ...callJoinFields(key),
+                    to: participant.id,
+                    signal: { kind: 'offer', sdp: offer.sdp || '' },
+                  });
+                }
               } catch { /* peer left meanwhile */ }
             })();
           }
@@ -500,11 +753,11 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             : p)));
         } else if (type === 'call_signal') {
           const from = String(message.from || '');
-          const groupId = String(message.groupId || '');
           const signal = message.signal as {
             kind?: string; sdp?: string; candidate?: RTCIceCandidateInit | null;
           } | undefined;
-          if (!from || !signal || callGroupIdRef.current !== groupId) return;
+          const key = callKeyRef.current;
+          if (!from || !signal || !key) return;
           void (async () => {
             try {
               const pc = ensurePeer(from);
@@ -518,7 +771,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
                 await pc.setLocalDescription(answer);
                 sendSocket({
                   type: 'call_signal',
-                  groupId,
+                  ...callJoinFields(key),
                   to: from,
                   signal: { kind: 'answer', sdp: answer.sdp || '' },
                 });
@@ -546,19 +799,24 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
             type: 'err',
             text: String(message.error || 'Call error.'),
           });
-          if (callGroupIdRef.current
-            && String(message.groupId || '') === callGroupIdRef.current) {
-            stopLocalCall();
-          }
+          if (callKeyRef.current) stopLocalCall();
         } else if (type === 'call_ended') {
-          if (callGroupIdRef.current === String(message.groupId || '')) stopLocalCall();
+          const key = callKeyOf(
+            String(message.roomType || message.conversationType || 'group'),
+            (message.roomId as string) || (message.groupId as string) || null,
+            (message.conversationId as string) || null,
+          );
+          if (key) noteCallState(key, { active: false, participants: [], sessionId: String(message.sessionId || '') || null });
+          setInvite((prev) => (prev && prev.sessionId === message.sessionId
+            ? null : prev));
+          if (key && callKeyRef.current === key) stopLocalCall();
         }
       };
       socket.onclose = () => {
         setSocketReady(false);
         if (socketRef.current === socket) socketRef.current = null;
         socket = null;
-        if (callGroupIdRef.current) stopLocalCall();
+        if (callKeyRef.current) stopLocalCall();
         scheduleReconnect();
       };
       socket.onerror = () => {
@@ -579,7 +837,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       try { socket?.close(); } catch { /* ignore */ }
     };
-  }, [adminToken, closePeer, ensurePeer, loadAll, onUnauthorized, sendSocket, stopLocalCall]);
+  }, [adminToken, closePeer, ensurePeer, handleInvite, loadAll, markConvRead,
+    noteCallState, onUnauthorized, sendSocket, stopLocalCall]);
 
   useEffect(() => () => {
     stopLocalCall();
@@ -613,8 +872,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   }
 
   async function handleDeleteGroup(group: DeviceGroup) {
-    if (!window.confirm(`Delete group “${group.name}” and its voice messages?`)) return;
-    if (callGroupIdRef.current === group.id) leaveCall();
+    if (!window.confirm(`Delete group “${group.name}” and its messages?`)) return;
+    if (callKeyRef.current === `group:${group.id}`) leaveCall();
     const { ok } = await request(
       `/api/admin/device-groups/${encodeURIComponent(group.id)}`,
       { method: 'DELETE' },
@@ -638,7 +897,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     );
     if (ok) {
       const group = body.group as DeviceGroup;
-      setGroups((prev) => prev.map((g) => (g.id === group.id ? group : g)));
+      setGroups((prev) => prev.map((g) => (g.id === group.id ? { ...group, unreadCount: g.unreadCount } : g)));
       setFeedback({ type: 'ok', text: 'Group renamed.' });
     }
   }
@@ -655,7 +914,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     );
     if (ok) {
       const group = body.group as DeviceGroup;
-      setGroups((prev) => prev.map((g) => (g.id === group.id ? group : g)));
+      setGroups((prev) => prev.map((g) => (g.id === group.id ? { ...group, unreadCount: g.unreadCount } : g)));
       setAddDeviceId('');
     }
   }
@@ -668,14 +927,42 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     );
     if (ok) {
       const group = body.group as DeviceGroup;
-      setGroups((prev) => prev.map((g) => (g.id === group.id ? group : g)));
+      setGroups((prev) => prev.map((g) => (g.id === group.id ? { ...group, unreadCount: g.unreadCount } : g)));
     }
   }
 
-  // ---- Voice messages --------------------------------------------------------
+  // ---- Messages ------------------------------------------------------------
+
+  async function handleSendText(e: FormEvent) {
+    e.preventDefault();
+    const key = currentConvKeyRef.current;
+    const text = textDraft.trim();
+    if (!key || !text || sendingText) return;
+    setSendingText(true);
+    try {
+      const { ok, body } = await request(messagesPath(key), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'text', text, replyToId: replyTo?.id || null,
+        }),
+      });
+      if (ok) {
+        const message = body.message as ChatMessage;
+        setMessages((prev) => (prev.some((m) => m.id === message.id)
+          ? prev : [...prev, message]));
+        setTextDraft('');
+        setReplyTo(null);
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while sending message.' });
+    } finally {
+      setSendingText(false);
+    }
+  }
 
   async function startRecording() {
-    if (!selected || recordingMs !== null || sendingVoice) return;
+    if (!currentConvKeyRef.current || recordingMs !== null || sendingVoice) return;
     setFeedback(null);
     try {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -740,27 +1027,25 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       for (const track of recordStreamRef.current.getTracks()) track.stop();
       recordStreamRef.current = null;
     }
-    const groupId = selectedIdRef.current;
-    if (!groupId || !chunks.length || durationMs < 300) return;
+    const key = currentConvKeyRef.current;
+    if (!key || !chunks.length || durationMs < 300) return;
     setSendingVoice(true);
     try {
       const blob = new Blob(chunks, { type: mimeType || 'audio/webm' });
       const audioBase64 = await blobToBase64(blob);
-      const { ok, body } = await request(
-        `/api/admin/device-groups/${encodeURIComponent(groupId)}/voice-messages`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mimeType: (mimeType || 'audio/webm').split(';')[0],
-            durationMs: Math.min(durationMs, MAX_RECORD_MS),
-            audioBase64,
-            replyToId: replyTo?.id || null,
-          }),
-        },
-      );
+      const { ok, body } = await request(messagesPath(key), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'voice',
+          mimeType: (mimeType || 'audio/webm').split(';')[0],
+          durationMs: Math.min(durationMs, MAX_RECORD_MS),
+          audioBase64,
+          replyToId: replyTo?.id || null,
+        }),
+      });
       if (ok) {
-        const message = body.message as VoiceMessage;
+        const message = body.message as ChatMessage;
         setMessages((prev) => (prev.some((m) => m.id === message.id)
           ? prev : [...prev, message]));
         setReplyTo(null);
@@ -773,11 +1058,12 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     }
   }
 
-  async function loadAudio(message: VoiceMessage) {
-    if (audioUrls[message.id]) return;
+  async function loadAudio(message: ChatMessage) {
+    const key = currentConvKeyRef.current;
+    if (!key || audioUrls[message.id]) return;
     try {
       const res = await fetch(
-        `/api/admin/device-groups/${encodeURIComponent(message.groupId)}/voice-messages/${encodeURIComponent(message.id)}`,
+        `${messagesPath(key)}/${encodeURIComponent(message.id)}/audio`,
         { headers: headers() },
       );
       if (res.status === 401) {
@@ -796,27 +1082,331 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     }
   }
 
-  async function handleDeleteMessage(message: VoiceMessage) {
-    if (!window.confirm('Delete this voice message?')) return;
+  function markPlayed(message: ChatMessage) {
+    const key = currentConvKeyRef.current;
+    if (!key || message.mine) return;
+    setMessages((prev) => prev.map(
+      (m) => (m.id === message.id ? { ...m, played: true, read: true } : m)));
+    void request(`${messagesPath(key)}/${encodeURIComponent(message.id)}/played`, {
+      method: 'POST',
+    }).catch(() => null);
+  }
+
+  async function handleDeleteMessage(message: ChatMessage) {
+    const key = currentConvKeyRef.current;
+    if (!key) return;
+    if (!window.confirm('Delete this message?')) return;
     const { ok } = await request(
-      `/api/admin/device-groups/${encodeURIComponent(message.groupId)}/voice-messages/${encodeURIComponent(message.id)}`,
+      `${messagesPath(key)}/${encodeURIComponent(message.id)}`,
       { method: 'DELETE' },
     );
     if (ok) setMessages((prev) => prev.filter((m) => m.id !== message.id));
   }
 
-  const nonMembers = selected
-    ? devices.filter((d) => !selected.memberDeviceIds.includes(d.id))
-    : [];
-  const inCall = Boolean(selected && callGroupId === selected.id);
-  const callActive = Boolean(selected?.call?.active);
-  const visibleParticipants = inCall
-    ? participants
-    : (selected?.call?.participants || []);
-  const messageById = new Map(messages.map((m) => [m.id, m]));
+  // ---- Render helpers --------------------------------------------------------
 
   const btn = 'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50';
   const input = 'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
+  const badge = (count?: number) => (count && count > 0 ? (
+    <span className="inline-flex min-w-[20px] items-center justify-center rounded-full bg-red-600 px-1.5 py-0.5 text-[11px] font-bold text-white">
+      {count > 99 ? '99+' : count}
+    </span>
+  ) : null);
+
+  const groupUnread = groups.reduce((sum, g) => sum + (g.unreadCount || 0), 0);
+  const dmUnread = dmConversations.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+  const nonMembers = selected
+    ? devices.filter((d) => !selected.memberDeviceIds.includes(d.id))
+    : [];
+  const messageById = new Map(messages.map((m) => [m.id, m]));
+
+  function renderCallPanel(key: ConvKey, title: string) {
+    const inCall = callKey === key;
+    const state = callStates[key];
+    const callActive = Boolean(state?.active);
+    const visible = inCall ? participants : (state?.participants || []);
+    return (
+      <div className="rounded-2xl border border-slate-200 p-3.5 dark:border-slate-700">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+            Live voice call
+            {(inCall || callActive) && (
+              <span className="ml-2 inline-flex items-center gap-1 text-xs font-bold text-red-600 dark:text-red-400">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                {visible.length} in call
+              </span>
+            )}
+          </h3>
+          {!inCall ? (
+            <button
+              type="button"
+              onClick={() => void joinCall(key)}
+              disabled={joining || Boolean(callKey) || !socketReady}
+              className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
+            >
+              <PhoneCall className="h-4 w-4" />
+              {joining ? 'Joining…' : !socketReady ? 'Connecting…' : callActive ? 'Join call' : 'Start call'}
+            </button>
+          ) : (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={toggleMute}
+                aria-pressed={muted}
+                className={`${btn} border ${
+                  muted
+                    ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
+                }`}
+              >
+                {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                {muted ? 'Unmute' : 'Mute'}
+              </button>
+              <button
+                type="button"
+                onClick={leaveCall}
+                className={`${btn} bg-red-600 text-white hover:bg-red-700`}
+              >
+                <PhoneOff className="h-4 w-4" />
+                Leave
+              </button>
+            </div>
+          )}
+        </div>
+        {inCall && (
+          <p className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+            You are in the {title} call{muted ? ' (muted)' : ''}.
+          </p>
+        )}
+        {callKey && !inCall && (
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+            You are in another call. Leave it before joining this one.
+          </p>
+        )}
+        {visible.length > 0 ? (
+          <ul className="mt-3 space-y-1.5">
+            {visible.map((participant) => (
+              <li
+                key={participant.id}
+                className={`flex min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-1.5 text-sm ${
+                  participant.speaking && !participant.muted
+                    ? 'bg-emerald-50 ring-1 ring-emerald-300 dark:bg-emerald-950/50 dark:ring-emerald-800'
+                    : 'bg-slate-50 dark:bg-[#090D16]'
+                }`}
+              >
+                <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  participant.speaking && !participant.muted
+                    ? 'animate-pulse bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                }`} />
+                <span className="min-w-0 flex-1 truncate font-medium text-slate-800 dark:text-slate-100">
+                  {participant.name}
+                  {participant.id === selfId ? ' (you)' : ''}
+                </span>
+                {participant.muted ? (
+                  <span className="inline-flex items-center gap-1 text-xs text-red-600 dark:text-red-400">
+                    <MicOff className="h-3.5 w-3.5" /> Muted
+                  </span>
+                ) : participant.speaking ? (
+                  <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                    Speaking
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+            No live call. Start one — online devices auto-join when their
+            microphone permission is already granted.
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  function renderMessages() {
+    return (
+      <div>
+        <h3 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+          Messages
+        </h3>
+        {messages.length === 0 ? (
+          <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
+            No messages yet. Send text or a voice message below — offline
+            devices can read, play and reply later. Messages keep 30 days.
+          </p>
+        ) : (
+          <ul className="mb-3 space-y-2">
+            {messages.map((message) => {
+              const replyTarget = message.replyToId
+                ? messageById.get(message.replyToId) : null;
+              const unread = !message.mine && !message.read;
+              return (
+                <li
+                  key={message.id}
+                  className={`rounded-xl border px-3 py-2.5 ${
+                    unread
+                      ? 'border-emerald-300 bg-emerald-50/60 dark:border-emerald-800 dark:bg-emerald-950/40'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                      {message.senderName}
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      {formatWhen(message.createdAt)}
+                      {message.kind === 'voice' && message.durationMs
+                        ? ` · ${formatDuration(message.durationMs)}` : ''}
+                    </span>
+                    {message.mine ? (
+                      <span className="inline-flex items-center gap-1 text-xs text-slate-400">
+                        {message.readCount > 0
+                          ? <><CheckCheck className="h-3.5 w-3.5 text-emerald-600" /> Read ({message.readCount})</>
+                          : <><Check className="h-3.5 w-3.5" /> Sent</>}
+                      </span>
+                    ) : unread ? (
+                      <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">New</span>
+                    ) : null}
+                    {message.kind === 'voice' && !message.mine && message.played ? (
+                      <span className="text-xs text-slate-400">Played</span>
+                    ) : null}
+                  </div>
+                  {message.replyToId && (
+                    <p className="mt-0.5 truncate text-xs text-slate-400">
+                      Reply to {replyTarget
+                        ? `${replyTarget.senderName}${replyTarget.kind === 'text' && replyTarget.text ? `: ${replyTarget.text}` : ''}`
+                        : 'an earlier message'}
+                    </p>
+                  )}
+                  {message.kind === 'text' ? (
+                    <p className="mt-1 text-sm whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
+                      {message.text ?? '(message unavailable)'}
+                    </p>
+                  ) : (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {audioUrls[message.id] ? (
+                        // eslint-disable-next-line jsx-a11y/media-has-caption
+                        <audio
+                          controls
+                          autoPlay
+                          src={audioUrls[message.id]}
+                          onPlay={() => markPlayed(message)}
+                          className="h-10 min-w-0 flex-1"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void loadAudio(message)}
+                          className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+                        >
+                          <Play className="h-4 w-4" />
+                          Play ({formatDuration(message.durationMs || 0)})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReplyTo(message)}
+                      className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+                    >
+                      <Reply className="h-4 w-4" />
+                      Reply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteMessage(message)}
+                      aria-label="Delete message"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {replyTo && (
+          <div className="mb-2 flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+            <Reply className="h-4 w-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">
+              Replying to {replyTo.senderName}
+              {replyTo.kind === 'text' && replyTo.text
+                ? `: ${replyTo.text}`
+                : ` (${formatDuration(replyTo.durationMs || 0)})`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setReplyTo(null)}
+              aria-label="Cancel reply"
+              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        <form onSubmit={handleSendText} className="mb-2 flex flex-col gap-2 sm:flex-row">
+          <input
+            value={textDraft}
+            onChange={(e) => setTextDraft(e.target.value)}
+            placeholder="Type a message…"
+            maxLength={MAX_TEXT_CHARS}
+            className={input}
+            aria-label="Text message"
+          />
+          <button
+            type="submit"
+            disabled={!textDraft.trim() || sendingText}
+            className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+          >
+            <Send className="h-4 w-4" />
+            {sendingText ? 'Sending…' : 'Send'}
+          </button>
+        </form>
+
+        {recordingMs === null ? (
+          <button
+            type="button"
+            onClick={() => void startRecording()}
+            disabled={sendingVoice}
+            className={`${btn} w-full border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 sm:w-auto`}
+          >
+            <Mic className="h-4 w-4" />
+            {sendingVoice ? 'Sending…' : replyTo ? 'Record reply' : 'Record voice message'}
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-700 dark:bg-red-950/60 dark:text-red-300">
+              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
+              Recording {formatDuration(recordingMs)} / 2:00
+            </span>
+            <button
+              type="button"
+              onClick={stopRecording}
+              className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
+            >
+              Stop &amp; send
+            </button>
+            <button
+              type="button"
+              onClick={cancelRecording}
+              className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const inviteKey = invite
+    ? callKeyOf(invite.roomType, invite.roomId, invite.conversationId) : null;
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
@@ -830,8 +1420,9 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
               Device Groups &amp; Voice
             </h2>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              Group live voice calls and voice messages for panel devices.
-              Voice messages keep 30 days, max 2 minutes each.
+              Groups, Public room and personal DMs: text and voice messages
+              plus live voice calls. Messages keep 30 days, voice max 2 minutes.
+              Device-to-device DMs are private and are not shown to Admin.
             </p>
           </div>
         </div>
@@ -859,129 +1450,290 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
         </div>
       )}
 
-      {/* Create group */}
-      <form onSubmit={handleCreate} className="mb-5 space-y-3">
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            placeholder="New group name"
-            maxLength={80}
-            className={input}
-            aria-label="New group name"
-          />
+      {invite && inviteKey && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-3 dark:border-red-900/70 dark:bg-red-950/60">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
+          <p className="min-w-0 flex-1 text-sm font-semibold text-red-800 dark:text-red-200">
+            Incoming call from {invite.caller?.name || 'a device'} in {invite.name || 'chat'}.
+            Tap Join to enable microphone and join.
+          </p>
           <button
-            type="submit"
-            disabled={!newName.trim()}
-            className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+            type="button"
+            onClick={() => void joinCall(inviteKey)}
+            disabled={joining || Boolean(callKey)}
+            className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
           >
-            <Plus className="h-4 w-4" />
-            Create group
+            <PhoneCall className="h-4 w-4" />
+            Join call
           </button>
-        </div>
-        {devices.length > 0 && (
-          <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-2 dark:border-slate-700">
-            {devices.map((device) => (
-              <label
-                key={device.id}
-                className="flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <input
-                  type="checkbox"
-                  checked={createMemberIds.has(device.id)}
-                  onChange={(e) => setCreateMemberIds((prev) => {
-                    const next = new Set(prev);
-                    if (e.target.checked) next.add(device.id);
-                    else next.delete(device.id);
-                    return next;
-                  })}
-                  className="h-4 w-4 shrink-0 accent-emerald-600"
-                />
-                <span className={`h-2 w-2 shrink-0 rounded-full ${device.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
-                <span className="min-w-0 flex-1 truncate">{device.name}</span>
-                <span className="text-xs text-slate-400">{device.status}</span>
-              </label>
-            ))}
-          </div>
-        )}
-      </form>
-
-      {/* Group picker */}
-      {groups.length === 0 ? (
-        <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-sm text-slate-500 dark:bg-[#090D16] dark:text-slate-400">
-          No groups yet. Create one above and add devices.
-        </p>
-      ) : (
-        <div className="mb-5 flex flex-wrap gap-2">
-          {groups.map((group) => (
-            <button
-              key={group.id}
-              type="button"
-              onClick={() => setSelectedId(group.id)}
-              aria-pressed={group.id === selectedId}
-              className={`${btn} border ${
-                group.id === selectedId
-                  ? 'border-emerald-600 bg-emerald-700 text-white'
-                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
-              }`}
-            >
-              {group.name}
-              <span className="text-xs opacity-80">({group.memberCount})</span>
-              {group.call?.active && (
-                <span className="inline-flex items-center gap-1 text-xs font-bold">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
-                  Live
-                </span>
-              )}
-            </button>
-          ))}
+          <button
+            type="button"
+            onClick={() => {
+              suppressedSessionsRef.current.add(invite.sessionId);
+              setInvite(null);
+            }}
+            className={`${btn} border border-red-200 bg-white text-red-700 dark:border-red-900 dark:bg-transparent dark:text-red-300`}
+          >
+            Decline
+          </button>
         </div>
       )}
 
-      {selected && (
-        <div className="space-y-5">
-          {/* Rename / delete */}
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <input
-              value={rename}
-              onChange={(e) => setRename(e.target.value)}
-              maxLength={80}
-              className={input}
-              aria-label="Group name"
-            />
-            <button
-              type="button"
-              onClick={() => void handleRename()}
-              disabled={!rename.trim() || rename.trim() === selected.name}
-              className={`${btn} shrink-0 border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-            >
-              Rename
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDeleteGroup(selected)}
-              className={`${btn} shrink-0 border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300`}
-            >
-              <Trash2 className="h-4 w-4" />
-              Delete group
-            </button>
-          </div>
+      {callKey && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 dark:border-emerald-900/70 dark:bg-emerald-950/60">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-emerald-500" />
+          <p className="min-w-0 flex-1 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+            In call — {participants.length} participant{participants.length === 1 ? '' : 's'}
+            {muted ? ' · you are muted' : ''}
+          </p>
+          <button
+            type="button"
+            onClick={toggleMute}
+            aria-pressed={muted}
+            className={`${btn} border border-emerald-300 bg-white text-emerald-800 dark:border-emerald-800 dark:bg-transparent dark:text-emerald-200`}
+          >
+            {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            {muted ? 'Unmute' : 'Mute'}
+          </button>
+          <button
+            type="button"
+            onClick={leaveCall}
+            className={`${btn} bg-red-600 text-white hover:bg-red-700`}
+          >
+            <PhoneOff className="h-4 w-4" />
+            Leave
+          </button>
+        </div>
+      )}
 
-          {/* Members */}
+      {/* Tabs */}
+      <div className="mb-5 flex flex-wrap gap-2" role="tablist" aria-label="Chat sections">
+        <button
+          type="button" role="tab" aria-selected={tab === 'groups'}
+          onClick={() => setTab('groups')}
+          className={`${btn} border ${tab === 'groups'
+            ? 'border-emerald-600 bg-emerald-700 text-white'
+            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}
+        >
+          <Users className="h-4 w-4" /> Groups {badge(groupUnread)}
+        </button>
+        <button
+          type="button" role="tab" aria-selected={tab === 'public'}
+          onClick={() => setTab('public')}
+          className={`${btn} border ${tab === 'public'
+            ? 'border-emerald-600 bg-emerald-700 text-white'
+            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}
+        >
+          <Globe className="h-4 w-4" /> Public {badge(publicRoom?.unreadCount)}
+          {callStates.public?.active && (
+            <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
+          )}
+        </button>
+        <button
+          type="button" role="tab" aria-selected={tab === 'dms'}
+          onClick={() => setTab('dms')}
+          className={`${btn} border ${tab === 'dms'
+            ? 'border-emerald-600 bg-emerald-700 text-white'
+            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}
+        >
+          <MessageCircle className="h-4 w-4" /> DMs {badge(dmUnread)}
+        </button>
+      </div>
+
+      {tab === 'groups' && (
+        <>
+          <form onSubmit={handleCreate} className="mb-5 space-y-3">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="New group name"
+                maxLength={80}
+                className={input}
+                aria-label="New group name"
+              />
+              <button
+                type="submit"
+                disabled={!newName.trim()}
+                className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+              >
+                <Plus className="h-4 w-4" />
+                Create group
+              </button>
+            </div>
+            {devices.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-2 dark:border-slate-700">
+                {devices.map((device) => (
+                  <label
+                    key={device.id}
+                    className="flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={createMemberIds.has(device.id)}
+                      onChange={(e) => setCreateMemberIds((prev) => {
+                        const next = new Set(prev);
+                        if (e.target.checked) next.add(device.id);
+                        else next.delete(device.id);
+                        return next;
+                      })}
+                      className="h-4 w-4 shrink-0 accent-emerald-600"
+                    />
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${device.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
+                    <span className="min-w-0 flex-1 truncate">{device.name}</span>
+                    <span className="text-xs text-slate-400">{device.status}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </form>
+
+          {groups.length === 0 ? (
+            <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-sm text-slate-500 dark:bg-[#090D16] dark:text-slate-400">
+              No groups yet. Create one above and add devices.
+            </p>
+          ) : (
+            <div className="mb-5 flex flex-wrap gap-2">
+              {groups.map((group) => (
+                <button
+                  key={group.id}
+                  type="button"
+                  onClick={() => setSelectedId(group.id)}
+                  aria-pressed={group.id === selectedId}
+                  className={`${btn} border ${
+                    group.id === selectedId
+                      ? 'border-emerald-600 bg-emerald-700 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
+                  }`}
+                >
+                  {group.name}
+                  <span className="text-xs opacity-80">({group.memberCount})</span>
+                  {badge(group.unreadCount)}
+                  {(callStates[`group:${group.id}`]?.active || group.call?.active) && (
+                    <span className="inline-flex items-center gap-1 text-xs font-bold">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
+                      Live
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {selected && (
+            <div className="space-y-5">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  value={rename}
+                  onChange={(e) => setRename(e.target.value)}
+                  maxLength={80}
+                  className={input}
+                  aria-label="Group name"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleRename()}
+                  disabled={!rename.trim() || rename.trim() === selected.name}
+                  className={`${btn} shrink-0 border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+                >
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteGroup(selected)}
+                  className={`${btn} shrink-0 border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300`}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Delete group
+                </button>
+              </div>
+
+              <div>
+                <h3 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Members ({selected.memberCount})
+                </h3>
+                {selected.members.length === 0 ? (
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    No devices in this group yet.
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {selected.members.map((member) => (
+                      <li
+                        key={member.id}
+                        className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-slate-200 px-3 py-1.5 dark:border-slate-700"
+                      >
+                        <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${member.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
+                        <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800 dark:text-slate-100">
+                          {member.name}
+                        </span>
+                        <span className="text-xs text-slate-400">
+                          {member.online ? 'online' : member.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveMember(member)}
+                          aria-label={`Remove ${member.name} from group`}
+                          className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {nonMembers.length > 0 && (
+                  <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                    <select
+                      value={addDeviceId}
+                      onChange={(e) => setAddDeviceId(e.target.value)}
+                      className={input}
+                      aria-label="Device to add"
+                    >
+                      <option value="">Add a device…</option>
+                      {nonMembers.map((device) => (
+                        <option key={device.id} value={device.id}>
+                          {device.name} ({device.online ? 'online' : device.status})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void handleAddMember()}
+                      disabled={!addDeviceId}
+                      className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+                    >
+                      <Plus className="h-4 w-4" />
+                      Add
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {renderCallPanel(`group:${selected.id}`, selected.name)}
+              {renderMessages()}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'public' && (
+        <div className="space-y-5">
           <div>
             <h3 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Members ({selected.memberCount})
+              Public room — all active devices ({publicRoom?.memberCount ?? 0})
             </h3>
-            {selected.members.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                No devices in this group yet.
-              </p>
-            ) : (
+            <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
+              Every active device and Admin can read, send text and voice
+              messages, and join the live call. Off or expired devices are
+              excluded automatically; there is no add/remove.
+            </p>
+            {(publicRoom?.members || []).length > 0 && (
               <ul className="space-y-1.5">
-                {selected.members.map((member) => (
+                {(publicRoom?.members || []).map((member) => (
                   <li
                     key={member.id}
-                    className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-slate-200 px-3 py-1.5 dark:border-slate-700"
+                    className="flex min-h-[40px] items-center gap-2.5 rounded-xl border border-slate-200 px-3 py-1.5 dark:border-slate-700"
                   >
                     <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${member.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
                     <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800 dark:text-slate-100">
@@ -990,261 +1742,75 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
                     <span className="text-xs text-slate-400">
                       {member.online ? 'online' : member.status}
                     </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          {renderCallPanel('public', 'Public')}
+          {renderMessages()}
+        </div>
+      )}
+
+      {tab === 'dms' && (
+        <div className="space-y-5">
+          {dmConversations.length === 0 ? (
+            <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-sm text-slate-500 dark:bg-[#090D16] dark:text-slate-400">
+              No devices yet. DMs with each device will appear here.
+            </p>
+          ) : (
+            <ul className="space-y-1.5">
+              {dmConversations.map((conv) => {
+                const peerId = conv.peer.deviceId || '';
+                const isSelected = peerId === selectedDmPeer;
+                const preview = conv.lastMessage
+                  ? (conv.lastMessage.kind === 'text'
+                    ? conv.lastMessage.text || ''
+                    : `Voice message (${formatDuration(conv.lastMessage.durationMs || 0)})`)
+                  : 'No messages yet';
+                return (
+                  <li key={conv.id}>
                     <button
                       type="button"
-                      onClick={() => void handleRemoveMember(member)}
-                      aria-label={`Remove ${member.name} from group`}
-                      className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                      onClick={() => setSelectedDmPeer(peerId)}
+                      aria-pressed={isSelected}
+                      className={`flex min-h-[52px] w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left ${
+                        isSelected
+                          ? 'border-emerald-600 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/50'
+                          : 'border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800'
+                      }`}
                     >
-                      <X className="h-4 w-4" />
+                      <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${conv.peer.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">
+                          {conv.name}
+                        </span>
+                        <span className="block truncate text-xs text-slate-400">
+                          {preview}
+                        </span>
+                      </span>
+                      {callStates[`dm:${peerId}`]?.active && (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-red-600 dark:text-red-400">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                          Live
+                        </span>
+                      )}
+                      <span className="text-xs text-slate-400">
+                        {conv.peer.online ? 'online' : conv.peer.status}
+                      </span>
+                      {badge(conv.unreadCount)}
                     </button>
                   </li>
-                ))}
-              </ul>
-            )}
-            {nonMembers.length > 0 && (
-              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-                <select
-                  value={addDeviceId}
-                  onChange={(e) => setAddDeviceId(e.target.value)}
-                  className={input}
-                  aria-label="Device to add"
-                >
-                  <option value="">Add a device…</option>
-                  {nonMembers.map((device) => (
-                    <option key={device.id} value={device.id}>
-                      {device.name} ({device.online ? 'online' : device.status})
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void handleAddMember()}
-                  disabled={!addDeviceId}
-                  className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
-                >
-                  <Plus className="h-4 w-4" />
-                  Add
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Live call */}
-          <div className="rounded-2xl border border-slate-200 p-3.5 dark:border-slate-700">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                Live voice call
-                {(inCall || callActive) && (
-                  <span className="ml-2 inline-flex items-center gap-1 text-xs font-bold text-red-600 dark:text-red-400">
-                    <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
-                    {visibleParticipants.length} in call
-                  </span>
-                )}
-              </h3>
-              {!inCall ? (
-                <button
-                  type="button"
-                  onClick={() => void joinCall(selected)}
-                  disabled={joining || Boolean(callGroupId) || !socketReady}
-                  className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
-                >
-                  <PhoneCall className="h-4 w-4" />
-                  {joining ? 'Joining…' : !socketReady ? 'Connecting…' : callActive ? 'Join call' : 'Start call'}
-                </button>
-              ) : (
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={toggleMute}
-                    aria-pressed={muted}
-                    className={`${btn} border ${
-                      muted
-                        ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
-                    }`}
-                  >
-                    {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                    {muted ? 'Unmute' : 'Mute'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={leaveCall}
-                    className={`${btn} bg-red-600 text-white hover:bg-red-700`}
-                  >
-                    <PhoneOff className="h-4 w-4" />
-                    Leave
-                  </button>
-                </div>
-              )}
-            </div>
-            {callGroupId && !inCall && (
-              <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                You are in a call in another group. Leave it before joining this one.
-              </p>
-            )}
-            {visibleParticipants.length > 0 ? (
-              <ul className="mt-3 space-y-1.5">
-                {visibleParticipants.map((participant) => (
-                  <li
-                    key={participant.id}
-                    className={`flex min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-1.5 text-sm ${
-                      participant.speaking && !participant.muted
-                        ? 'bg-emerald-50 ring-1 ring-emerald-300 dark:bg-emerald-950/50 dark:ring-emerald-800'
-                        : 'bg-slate-50 dark:bg-[#090D16]'
-                    }`}
-                  >
-                    <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                      participant.speaking && !participant.muted
-                        ? 'animate-pulse bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
-                    }`} />
-                    <span className="min-w-0 flex-1 truncate font-medium text-slate-800 dark:text-slate-100">
-                      {participant.name}
-                      {participant.id === selfId ? ' (you)' : ''}
-                    </span>
-                    {participant.muted ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-red-600 dark:text-red-400">
-                        <MicOff className="h-3.5 w-3.5" /> Muted
-                      </span>
-                    ) : participant.speaking ? (
-                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                        Speaking
-                      </span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-                No live call. Start one — group devices can join from the panel.
-              </p>
-            )}
-          </div>
-
-          {/* Voice messages */}
-          <div>
-            <h3 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Voice messages
-            </h3>
-            {messages.length === 0 ? (
-              <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
-                No voice messages yet. Record one below — offline members can
-                play and reply later.
-              </p>
-            ) : (
-              <ul className="mb-3 space-y-2">
-                {messages.map((message) => {
-                  const replyTarget = message.replyToId
-                    ? messageById.get(message.replyToId) : null;
-                  return (
-                    <li
-                      key={message.id}
-                      className="rounded-xl border border-slate-200 px-3 py-2.5 dark:border-slate-700"
-                    >
-                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                        <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                          {message.senderName}
-                        </span>
-                        <span className="text-xs text-slate-400">
-                          {formatWhen(message.createdAt)} · {formatDuration(message.durationMs)}
-                        </span>
-                      </div>
-                      {message.replyToId && (
-                        <p className="mt-0.5 text-xs text-slate-400">
-                          Reply to {replyTarget ? replyTarget.senderName : 'an earlier message'}
-                        </p>
-                      )}
-                      <div className="mt-2 flex flex-wrap items-center gap-2">
-                        {audioUrls[message.id] ? (
-                          // eslint-disable-next-line jsx-a11y/media-has-caption
-                          <audio
-                            controls
-                            autoPlay
-                            src={audioUrls[message.id]}
-                            className="h-10 min-w-0 flex-1"
-                          />
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void loadAudio(message)}
-                            className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-                          >
-                            Play ({formatDuration(message.durationMs)})
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setReplyTo(message)}
-                          className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-                        >
-                          <Reply className="h-4 w-4" />
-                          Reply
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteMessage(message)}
-                          aria-label="Delete voice message"
-                          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-
-            {replyTo && (
-              <div className="mb-2 flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
-                <Reply className="h-4 w-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">
-                  Replying to {replyTo.senderName} ({formatDuration(replyTo.durationMs)})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setReplyTo(null)}
-                  aria-label="Cancel reply"
-                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            )}
-
-            {recordingMs === null ? (
-              <button
-                type="button"
-                onClick={() => void startRecording()}
-                disabled={sendingVoice}
-                className={`${btn} w-full bg-emerald-700 text-white hover:bg-emerald-800 sm:w-auto`}
-              >
-                <Mic className="h-4 w-4" />
-                {sendingVoice ? 'Sending…' : replyTo ? 'Record reply' : 'Record voice message'}
-              </button>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-700 dark:bg-red-950/60 dark:text-red-300">
-                  <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
-                  Recording {formatDuration(recordingMs)} / 2:00
-                </span>
-                <button
-                  type="button"
-                  onClick={stopRecording}
-                  className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
-                >
-                  Stop &amp; send
-                </button>
-                <button
-                  type="button"
-                  onClick={cancelRecording}
-                  className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-                >
-                  Cancel
-                </button>
-              </div>
-            )}
-          </div>
+                );
+              })}
+            </ul>
+          )}
+          {selectedDm && selectedDmPeer && (
+            <>
+              {renderCallPanel(`dm:${selectedDmPeer}`, `DM with ${selectedDm.name}`)}
+              {renderMessages()}
+            </>
+          )}
         </div>
       )}
     </section>

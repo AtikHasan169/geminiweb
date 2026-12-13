@@ -31,7 +31,8 @@ whole point — the Python reimplementation's image path hangs.
 | `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
 | `POST /api/nid/benefit` | FC Bhata benefit check (`{type:"nid\|brn", id, dob}` dob YYYY-MM-DD; Admin session or valid panel `x-device-token` only; returns benefit/programme/applied verdict) |
 | `WS /api/ai/socket` | AI generation socket (first-message auth: API key / admin session, plus active device token from panel origins; HTTP generate remains the fallback) |
-| `WS /api/device/socket` | Live Admin Devices presence/control socket (first-message auth) |
+| `WS /api/device/socket` | Live Admin Devices presence/control socket (first-message auth); also group/Public/DM live voice-call signaling with `call_invite` auto-accept for online members |
+| `…/device-groups…`, `…/public…`, `…/dm…`, `…/chat/unread` (Admin + panel variants) | Device chat: Admin groups, Public room (all active devices + Admin), and personal DMs (Admin↔device and device↔device; DM history only for its two parties — Admin never sees device-device DMs). Unified text (≤2000 chars) + voice (≤120 s / 2 MiB) messages, AES-256-GCM encrypted at rest, 30-day retention, 500/conversation, unread/read/played state |
 | `POST /api/device/status` | Device status with bhata identity + sidebar counts in the JSON body (PII out of the URL; legacy GET query form kept as compat fallback) |
 
 Auth: `APP_PASSWORD` is the API/panel key (`Authorization: Bearer`,

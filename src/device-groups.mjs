@@ -1,26 +1,36 @@
-// Admin device groups + group voice messages.
+// Admin device groups + unified device chat (text + voice messages,
+// personal DMs, and the Public room) + live-call authorization.
 //
-// A group is an Admin-managed set of bookmarklet devices. Group
-// members (active device token) and Admin can exchange recorded
-// voice messages and join the group's live WebRTC voice call
-// (signaling lives in device-socket.mjs; this module owns the
-// persisted data and the membership rules both sides check).
+// Conversations:
+//   group   Admin-managed set of bookmarklet devices (existing).
+//   public  Every ACTIVE device (not off/expired) + Admin. No
+//           add/remove; membership is derived from device status.
+//   dm      Exactly two parties: Admin<->device or device<->device.
+//           PRIVACY CHOICE: DM history is visible only to its two
+//           parties. Admin sees Admin's own DMs, never device-device
+//           DMs Admin is not a party to (no list, read, delete, or
+//           socket fan-out for those).
 //
-// Storage (MongoDB, same DB as devices):
-//   device_groups        {_id, name, memberDeviceIds, createdAt, updatedAt}
-//   device_voice_messages{_id, groupId, senderKind, senderDeviceId,
-//                         senderName, replyToId, mimeType, durationMs,
-//                         sizeBytes, audioBlob, createdAt, expiresAt}
-// Audio is AES-256-GCM encrypted at rest (encryptBytesBlob) with a
-// server-only secret — never the panel-held APP_PASSWORD. With no
-// server-only secret configured, voice storage is refused (503)
-// rather than storing audio in plaintext. Audio bytes are only ever
-// returned to Admin or a current group member; list/socket payloads
-// carry metadata only.
+// Messages are one unified model: kind 'text' | 'voice', stored in
+// the existing device_voice_messages collection (legacy group voice
+// docs have no kind/conversation fields and read back as group
+// voice). Text and audio are both AES-256-GCM encrypted at rest
+// (encryptBytesBlob) with a server-only secret — never the
+// panel-held APP_PASSWORD. With no server-only secret configured,
+// message storage is refused (503) rather than storing plaintext.
+// List/socket payloads carry decrypted text only to authorized
+// parties/members; audio bytes only via the audio endpoint.
 //
-// Limits: 100 groups, 50 members/group, voice message <= 120 s and
-// <= 2 MiB decoded, 200 messages/group (oldest pruned), 30-day
-// retention (expired pruned on read/write).
+// Read/played state: readBy/playedBy hold actor keys ('admin' or
+// 'device:<id>'); unread = others' unexpired messages not in
+// readBy. History is stored, so offline parties list it on open.
+//
+// Live calls (signaling in device-socket.mjs) are authorized here
+// per room: group, public, or DM (2-person room).
+//
+// Limits: 100 groups, 50 members/group, text <= 2000 chars, voice
+// <= 120 s and <= 2 MiB decoded, 500 messages/conversation (oldest
+// pruned), 30-day retention (expired pruned on read/write).
 import crypto from 'node:crypto';
 import {
   decryptBytesBlob, encryptBytesBlob, getMongoCollection,
@@ -29,18 +39,26 @@ import { DEVICE_COLLECTION } from './devices.mjs';
 
 export const GROUP_COLLECTION = 'device_groups';
 export const VOICE_MESSAGE_COLLECTION = 'device_voice_messages';
+export const CHAT_MESSAGE_COLLECTION = VOICE_MESSAGE_COLLECTION;
+export const PUBLIC_ROOM_ID = 'public';
+export const PUBLIC_ROOM_NAME = 'Public';
 
 export const GROUP_LIMITS = {
   maxGroups: 100,
   maxMembersPerGroup: 50,
   maxNameLength: 80,
+  textMaxChars: 2000,
+  textMaxBodyBytes: 32 * 1024,
   voiceMaxDurationMs: 120_000,
   voiceMinDurationMs: 300,
   voiceMaxBytes: 2 * 1024 * 1024,
-  voiceMaxPerGroup: 200,
+  messageMaxPerConversation: 500,
+  voiceMaxPerGroup: 500,
+  messageRetentionDays: 30,
   voiceRetentionDays: 30,
   // JSON body cap for an upload: base64 of voiceMaxBytes + metadata.
   voiceMaxBodyBytes: 4 * 1024 * 1024,
+  messageMaxBodyBytes: 4 * 1024 * 1024,
 };
 
 const VOICE_MIME_TYPES = new Set([
@@ -76,6 +94,24 @@ function cleanMemberIds(value) {
   return ids;
 }
 
+export function actorKey(actor) {
+  return actor && actor.kind === 'admin' ? 'admin' : `device:${actor.deviceId}`;
+}
+
+// Deterministic DM conversation id from the two party actor keys,
+// e.g. 'dm:admin|device:<id>' or 'dm:device:<a>|device:<b>'.
+export function dmConversationId(keyA, keyB) {
+  return `dm:${[keyA, keyB].sort().join('|')}`;
+}
+export function parseDmConversationId(id) {
+  if (typeof id !== 'string' || !id.startsWith('dm:')) return null;
+  const parts = id.slice(3).split('|');
+  if (parts.length !== 2) return null;
+  const valid = (k) => k === 'admin' || (k.startsWith('device:') && k.length > 7);
+  if (!parts.every(valid) || parts[0] === parts[1]) return null;
+  return parts;
+}
+
 export function sanitizeVoiceMimeType(raw) {
   if (typeof raw !== 'string') return null;
   const mime = raw.split(';')[0].trim().toLowerCase();
@@ -95,6 +131,13 @@ export function decodeVoiceAudioBase64(raw) {
   return bytes;
 }
 
+export function sanitizeChatText(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.replace(/\0/g, '').trim();
+  if (!text || [...text].length > GROUP_LIMITS.textMaxChars) return null;
+  return text;
+}
+
 export function createDeviceGroupService(options = {}) {
   const env = options.env || process.env;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
@@ -110,7 +153,7 @@ export function createDeviceGroupService(options = {}) {
   }
 
   // Server-only secrets only (same rule as device location): a
-  // panel-held password must never decrypt stored audio.
+  // panel-held password must never decrypt stored messages.
   function voiceSecrets() {
     const secrets = [];
     if (options.voiceSecret) secrets.push(String(options.voiceSecret));
@@ -182,53 +225,122 @@ export function createDeviceGroupService(options = {}) {
     return byId;
   }
 
-  function groupView(doc, directory, { forDeviceId = null } = {}) {
+  function groupView(doc, directory, { forDeviceId = null, unreadCount = undefined } = {}) {
     const memberDeviceIds = Array.isArray(doc.memberDeviceIds)
       ? doc.memberDeviceIds : [];
     return {
       id: doc._id,
+      type: 'group',
       name: doc.name,
       memberDeviceIds,
       members: memberDeviceIds.map((id) => directory.get(id)
         || { id, name: '(deleted device)', status: 'off', online: false }),
       memberCount: memberDeviceIds.length,
       isMember: forDeviceId ? memberDeviceIds.includes(forDeviceId) : undefined,
+      ...(unreadCount !== undefined ? { unreadCount } : {}),
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
     };
   }
 
-  function messageView(doc) {
+  function docConversation(doc) {
+    if (doc.conversationType && doc.conversationId) {
+      return { type: doc.conversationType, id: doc.conversationId };
+    }
+    return { type: 'group', id: doc.groupId };
+  }
+  function docKind(doc) { return doc.kind === 'text' ? 'text' : 'voice'; }
+  function isLive(doc) {
+    return !(doc.expiresAt && Date.parse(doc.expiresAt) <= now());
+  }
+  function senderKeyOf(doc) {
+    return doc.senderKind === 'admin' ? 'admin' : `device:${doc.senderDeviceId}`;
+  }
+
+  function decryptText(doc) {
+    if (!doc.textBlob) return null;
+    for (const secret of voiceSecrets()) {
+      try { return decryptBytesBlob(doc.textBlob, secret).toString('utf8'); }
+      catch { /* try next configured secret */ }
+    }
+    return null;
+  }
+
+  function messageView(doc, actor = null) {
+    const conv = docConversation(doc);
+    const kind = docKind(doc);
+    const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+    const playedBy = Array.isArray(doc.playedBy) ? doc.playedBy : [];
+    const mine = actor ? senderKeyOf(doc) === actorKey(actor) : false;
+    const text = kind === 'text' ? decryptText(doc) : null;
     return {
       id: doc._id,
-      groupId: doc.groupId,
+      kind,
+      conversationType: conv.type,
+      conversationId: conv.id,
+      groupId: conv.type === 'group' ? conv.id : null,
       senderKind: doc.senderKind,
       senderDeviceId: doc.senderDeviceId || null,
       senderName: doc.senderName,
       replyToId: doc.replyToId || null,
-      mimeType: doc.mimeType,
-      durationMs: doc.durationMs,
-      sizeBytes: doc.sizeBytes,
+      text,
+      ...(kind === 'text' && text === null ? { textUnavailable: true } : {}),
+      mimeType: kind === 'voice' ? doc.mimeType : null,
+      durationMs: kind === 'voice' ? doc.durationMs : null,
+      sizeBytes: kind === 'voice' ? doc.sizeBytes : null,
+      readBy,
+      playedBy,
+      readCount: readBy.filter((k) => k !== senderKeyOf(doc)).length,
+      ...(actor ? {
+        mine,
+        read: mine || readBy.includes(actorKey(actor)),
+        played: kind === 'voice'
+          ? (mine || playedBy.includes(actorKey(actor))) : undefined,
+      } : {}),
       createdAt: doc.createdAt,
       expiresAt: doc.expiresAt,
     };
   }
 
-  async function pruneVoice(voiceCol, groupId) {
-    const docs = await voiceCol.find({ groupId }).toArray();
-    const nowMs = now();
+  // All live messages (for unread counts / DM last-message). Caps
+  // keep this bounded: <=500 per conversation.
+  async function allLiveMessages(store) {
+    const docs = await store.voice.find({}).toArray();
+    return docs.filter(isLive)
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  }
+
+  function unreadFor(docs, actor, convType = null, convId = null) {
+    const key = actorKey(actor);
+    let count = 0;
+    for (const doc of docs) {
+      const conv = docConversation(doc);
+      if (convType && (conv.type !== convType || conv.id !== convId)) continue;
+      if (senderKeyOf(doc) === key) continue;
+      const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+      if (!readBy.includes(key)) count += 1;
+    }
+    return count;
+  }
+
+  async function pruneConversation(store, conv) {
+    const query = conv.type === 'group'
+      ? { groupId: conv.id } : { conversationId: conv.id };
+    const docs = await store.voice.find(query).toArray();
     const live = [];
     for (const doc of docs) {
-      if (doc.expiresAt && Date.parse(doc.expiresAt) <= nowMs) {
-        await voiceCol.deleteOne({ _id: doc._id });
+      const c = docConversation(doc);
+      if (c.type !== conv.type || c.id !== conv.id) continue;
+      if (!isLive(doc)) {
+        await store.voice.deleteOne({ _id: doc._id });
       } else {
         live.push(doc);
       }
     }
     live.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-    while (live.length > GROUP_LIMITS.voiceMaxPerGroup) {
+    while (live.length > GROUP_LIMITS.messageMaxPerConversation) {
       const oldest = live.shift();
-      await voiceCol.deleteOne({ _id: oldest._id });
+      await store.voice.deleteOne({ _id: oldest._id });
     }
     return live;
   }
@@ -245,17 +357,161 @@ export function createDeviceGroupService(options = {}) {
     return { doc };
   }
 
+  function peerView(directory, peerKey) {
+    if (peerKey === 'admin') {
+      return { kind: 'admin', deviceId: null, name: 'Admin', status: 'active', online: null };
+    }
+    const id = peerKey.slice('device:'.length);
+    const device = directory.get(id);
+    return {
+      kind: 'device',
+      deviceId: id,
+      name: device ? device.name : '(deleted device)',
+      status: device ? device.status : 'off',
+      online: device ? device.online : false,
+    };
+  }
+
+  // Resolve + authorize a conversation reference for an actor.
+  // ref: {type:'group', id} | {type:'public'} |
+  //      {type:'dm', peer:'admin'|<deviceId>} |
+  //      {type:'dm', conversationId:'dm:...'} (call rooms)
+  // Returns {conv:{type,id,name,peer,memberDeviceIds,notifyAdmin,
+  // groupDoc}} or {error}. memberDeviceIds = socket audience.
+  async function resolveConversation(store, ref, actor) {
+    const directory = await deviceDirectory(store.devices);
+    if (!ref || typeof ref !== 'object') {
+      return { error: errorResult(400, 'bad_request', 'Conversation is required.') };
+    }
+    if (ref.type === 'group') {
+      const groupId = cleanId(ref.id);
+      const { doc, error } = await loadGroupForActor(store, groupId, actor);
+      if (error) return { error };
+      return {
+        directory,
+        conv: {
+          type: 'group', id: doc._id, name: doc.name, peer: null,
+          memberDeviceIds: Array.isArray(doc.memberDeviceIds)
+            ? [...doc.memberDeviceIds] : [],
+          notifyAdmin: true, groupDoc: doc,
+        },
+      };
+    }
+    if (ref.type === 'public') {
+      if (actor.kind === 'device') {
+        const self = directory.get(actor.deviceId);
+        if (!self || self.status !== 'active') {
+          return {
+            error: errorResult(403, 'device_inactive',
+              'Only active devices can use the Public room.'),
+          };
+        }
+      }
+      const memberDeviceIds = [...directory.values()]
+        .filter((d) => d.status === 'active').map((d) => d.id);
+      return {
+        directory,
+        conv: {
+          type: 'public', id: PUBLIC_ROOM_ID, name: PUBLIC_ROOM_NAME,
+          peer: null, memberDeviceIds, notifyAdmin: true, groupDoc: null,
+        },
+      };
+    }
+    if (ref.type === 'dm') {
+      let parties = null;
+      if (ref.conversationId) {
+        parties = parseDmConversationId(String(ref.conversationId));
+        if (!parties || !parties.includes(actorKey(actor))) {
+          // Non-party (including Admin on a device-device DM): 404.
+          return { error: errorResult(404, 'not_found', 'Conversation not found.') };
+        }
+      } else {
+        const peer = typeof ref.peer === 'string' ? ref.peer.trim() : '';
+        if (actor.kind === 'admin') {
+          if (!peer || peer === 'admin' || !directory.has(peer)) {
+            return { error: errorResult(404, 'not_found', 'Device not found.') };
+          }
+          parties = ['admin', `device:${peer}`];
+        } else if (peer === 'admin') {
+          parties = ['admin', `device:${actor.deviceId}`];
+        } else {
+          if (!peer || peer === actor.deviceId || !directory.has(peer)) {
+            return { error: errorResult(404, 'not_found', 'Device not found.') };
+          }
+          parties = [`device:${actor.deviceId}`, `device:${peer}`];
+        }
+      }
+      // A deleted device party ends the DM (history stays stored
+      // until retention, but no new access through a dead party).
+      for (const key of parties) {
+        if (key.startsWith('device:')
+          && !directory.has(key.slice('device:'.length))) {
+          return { error: errorResult(404, 'not_found', 'Conversation not found.') };
+        }
+      }
+      const peerKey = parties.find((k) => k !== actorKey(actor));
+      const peer = peerView(directory, peerKey);
+      return {
+        directory,
+        conv: {
+          type: 'dm',
+          id: dmConversationId(parties[0], parties[1]),
+          name: peer.name,
+          peer,
+          parties,
+          memberDeviceIds: parties
+            .filter((k) => k.startsWith('device:'))
+            .map((k) => k.slice('device:'.length)),
+          notifyAdmin: parties.includes('admin'),
+          groupDoc: null,
+        },
+      };
+    }
+    return { error: errorResult(400, 'bad_request', 'Unknown conversation type.') };
+  }
+
+  function conversationView(conv, directory, actor, docs) {
+    return {
+      type: conv.type,
+      id: conv.id,
+      name: conv.name,
+      peer: conv.peer || null,
+      memberDeviceIds: conv.memberDeviceIds,
+      members: conv.type === 'dm' ? undefined
+        : conv.memberDeviceIds.map((id) => directory.get(id)
+          || { id, name: '(deleted device)', status: 'off', online: false }),
+      memberCount: conv.type === 'dm' ? 2 : conv.memberDeviceIds.length,
+      unreadCount: docs ? unreadFor(docs, actor, conv.type, conv.id) : undefined,
+    };
+  }
+
+  function emitChat(kind, conv, extra) {
+    emit({
+      kind,
+      conversation: { type: conv.type, id: conv.id, name: conv.name, peer: conv.peer || null },
+      groupId: conv.type === 'group' ? conv.id : null,
+      memberDeviceIds: conv.memberDeviceIds,
+      recipientDeviceIds: conv.memberDeviceIds,
+      notifyAdmin: conv.notifyAdmin,
+      ...extra,
+    });
+  }
+
   // ---- Admin group CRUD -------------------------------------------------
 
   async function adminListGroups() {
     return enqueue(() => withStore(async (store) => {
-      const [docs, directory] = await Promise.all([
+      const [docs, directory, messages] = await Promise.all([
         store.groups.find({}).toArray(),
         deviceDirectory(store.devices),
+        allLiveMessages(store),
       ]);
+      const actor = { kind: 'admin' };
       const groups = docs
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
-        .map((doc) => groupView(doc, directory));
+        .map((doc) => groupView(doc, directory, {
+          unreadCount: unreadFor(messages, actor, 'group', doc._id),
+        }));
       return result(200, { ok: true, groups, limits: GROUP_LIMITS });
     }));
   }
@@ -303,7 +559,7 @@ export function createDeviceGroupService(options = {}) {
       };
       await store.groups.insertOne(doc);
       const directory = await deviceDirectory(store.devices);
-      const group = groupView(doc, directory);
+      const group = groupView(doc, directory, { unreadCount: 0 });
       emit({ kind: 'group_created', group });
       return result(200, { ok: true, group });
     }));
@@ -405,19 +661,24 @@ export function createDeviceGroupService(options = {}) {
     }));
   }
 
-  // ---- Device-facing group reads ----------------------------------------
+  // ---- Group / Public / DM reads -----------------------------------------
 
   async function deviceListGroups(device) {
     return enqueue(() => withStore(async (store) => {
-      const [docs, directory] = await Promise.all([
+      const actor = { kind: 'device', deviceId: device.id };
+      const [docs, directory, messages] = await Promise.all([
         store.groups.find({}).toArray(),
         deviceDirectory(store.devices),
+        allLiveMessages(store),
       ]);
       const groups = docs
         .filter((doc) => Array.isArray(doc.memberDeviceIds)
           && doc.memberDeviceIds.includes(device.id))
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
-        .map((doc) => groupView(doc, directory, { forDeviceId: device.id }));
+        .map((doc) => groupView(doc, directory, {
+          forDeviceId: device.id,
+          unreadCount: unreadFor(messages, actor, 'group', doc._id),
+        }));
       return result(200, { ok: true, groups, limits: GROUP_LIMITS });
     }));
   }
@@ -426,28 +687,136 @@ export function createDeviceGroupService(options = {}) {
     return enqueue(() => withStore(async (store) => {
       const { doc, error } = await loadGroupForActor(store, groupId, actor);
       if (error) return error;
-      const directory = await deviceDirectory(store.devices);
+      const [directory, messages] = await Promise.all([
+        deviceDirectory(store.devices), allLiveMessages(store),
+      ]);
       return result(200, {
         ok: true,
         group: groupView(doc, directory, {
           forDeviceId: actor.kind === 'device' ? actor.deviceId : null,
+          unreadCount: unreadFor(messages, actor, 'group', doc._id),
         }),
         limits: GROUP_LIMITS,
       });
     }));
   }
 
-  // Membership check for live-call signaling (socket hub). Returns
-  // {ok, groupName} — device must be a current member; Admin always.
-  async function authorizeCall(groupId, actor) {
+  async function getPublic(actor) {
+    return enqueue(() => withStore(async (store) => {
+      const { conv, directory, error } = await resolveConversation(
+        store, { type: 'public' }, actor);
+      if (error) return error;
+      const messages = await allLiveMessages(store);
+      return result(200, {
+        ok: true,
+        public: conversationView(conv, directory, actor, messages),
+        room: conversationView(conv, directory, actor, messages),
+        limits: GROUP_LIMITS,
+      });
+    }));
+  }
+
+  // DM conversation list for the actor only. Admin: one per device.
+  // Device: Admin + every other device (to start a DM). Peers with
+  // no history are included with unreadCount 0 / lastMessage null.
+  async function listDms(actor) {
+    return enqueue(() => withStore(async (store) => {
+      const [directory, messages] = await Promise.all([
+        deviceDirectory(store.devices), allLiveMessages(store),
+      ]);
+      const peerKeys = actor.kind === 'admin'
+        ? [...directory.keys()].map((id) => `device:${id}`)
+        : ['admin', ...[...directory.keys()]
+          .filter((id) => id !== actor.deviceId).map((id) => `device:${id}`)];
+      const conversations = peerKeys.map((peerKey) => {
+        const id = dmConversationId(actorKey(actor), peerKey);
+        const docs = messages.filter((d) => {
+          const c = docConversation(d);
+          return c.type === 'dm' && c.id === id;
+        });
+        const last = docs.at(-1) || null;
+        const peer = peerView(directory, peerKey);
+        return {
+          type: 'dm',
+          id,
+          conversationId: id,
+          name: peer.name,
+          peer,
+          unreadCount: unreadFor(messages, actor, 'dm', id),
+          lastMessageAt: last ? last.createdAt : null,
+          lastMessage: last ? messageView(last, actor) : null,
+        };
+      });
+      conversations.sort((a, b) => {
+        if (a.lastMessageAt && b.lastMessageAt) {
+          return b.lastMessageAt.localeCompare(a.lastMessageAt);
+        }
+        if (a.lastMessageAt) return -1;
+        if (b.lastMessageAt) return 1;
+        return String(a.name).localeCompare(String(b.name));
+      });
+      return result(200, { ok: true, conversations, limits: GROUP_LIMITS });
+    }));
+  }
+
+  async function unreadSummary(actor) {
+    return enqueue(() => withStore(async (store) => {
+      const [groupDocs, directory, messages] = await Promise.all([
+        store.groups.find({}).toArray(),
+        deviceDirectory(store.devices),
+        allLiveMessages(store),
+      ]);
+      const groups = {};
+      for (const doc of groupDocs) {
+        if (actor.kind === 'device'
+          && !(Array.isArray(doc.memberDeviceIds)
+            && doc.memberDeviceIds.includes(actor.deviceId))) continue;
+        groups[doc._id] = unreadFor(messages, actor, 'group', doc._id);
+      }
+      let publicUnread = 0;
+      if (actor.kind === 'admin'
+        || directory.get(actor.deviceId)?.status === 'active') {
+        publicUnread = unreadFor(messages, actor, 'public', PUBLIC_ROOM_ID);
+      }
+      const dm = {};
+      const dmIds = new Set(messages
+        .map((d) => docConversation(d))
+        .filter((c) => c.type === 'dm')
+        .map((c) => c.id));
+      for (const id of dmIds) {
+        const parties = parseDmConversationId(id);
+        if (!parties || !parties.includes(actorKey(actor))) continue;
+        const peerKey = parties.find((k) => k !== actorKey(actor));
+        const peerId = peerKey === 'admin' ? 'admin' : peerKey.slice(7);
+        dm[peerId] = unreadFor(messages, actor, 'dm', id);
+      }
+      const total = Object.values(groups).reduce((a, b) => a + b, 0)
+        + publicUnread + Object.values(dm).reduce((a, b) => a + b, 0);
+      return result(200, {
+        ok: true, total, groups, public: publicUnread, dm, limits: GROUP_LIMITS,
+      });
+    }));
+  }
+
+  // Membership/party check for live-call signaling (socket hub).
+  async function authorizeCallRoom(ref, actor) {
     const r = await enqueue(() => withStore(async (store) => {
-      const { doc, error } = await loadGroupForActor(store, groupId, actor);
-      if (error) return { ok: false };
+      const { conv, error } = await resolveConversation(store, ref, actor);
+      if (error) {
+        return { ok: false, code: error.payload?.code || 'not_member' };
+      }
       return {
         ok: true,
-        groupName: doc.name,
-        memberDeviceIds: Array.isArray(doc.memberDeviceIds)
-          ? doc.memberDeviceIds : [],
+        roomType: conv.type,
+        roomId: conv.type === 'group' ? conv.id
+          : conv.type === 'public' ? PUBLIC_ROOM_ID : conv.id,
+        conversationType: conv.type,
+        conversationId: conv.id,
+        name: conv.name,
+        groupName: conv.name,
+        peer: conv.peer || null,
+        memberDeviceIds: conv.memberDeviceIds,
+        notifyAdmin: conv.notifyAdmin,
       };
     }));
     if (r && r.payload && r.payload.code === 'store_unavailable') {
@@ -456,13 +825,18 @@ export function createDeviceGroupService(options = {}) {
     return r;
   }
 
-  // ---- Voice messages ----------------------------------------------------
+  async function authorizeCall(groupId, actor) {
+    return authorizeCallRoom({ type: 'group', id: groupId }, actor);
+  }
 
-  async function listVoiceMessages(groupId, actor, query = {}) {
+  // ---- Unified messages (text + voice) -----------------------------------
+
+  async function listMessages(ref, actor, query = {}, { voiceOnly = false } = {}) {
     return enqueue(() => withStore(async (store) => {
-      const { error } = await loadGroupForActor(store, groupId, actor);
+      const { conv, directory, error } = await resolveConversation(store, ref, actor);
       if (error) return error;
-      let docs = await pruneVoice(store.voice, groupId);
+      let docs = await pruneConversation(store, conv);
+      if (voiceOnly) docs = docs.filter((d) => docKind(d) === 'voice');
       const before = cleanId(query.before);
       if (before) {
         const at = docs.findIndex((d) => d._id === before);
@@ -474,106 +848,135 @@ export function createDeviceGroupService(options = {}) {
       const page = docs.slice(-limit);
       return result(200, {
         ok: true,
-        messages: page.map(messageView),
+        conversation: conversationView(conv, directory, actor, docs),
+        messages: page.map((d) => messageView(d, actor)),
         hasMore: docs.length > page.length,
+        unreadCount: unreadFor(docs, actor, conv.type, conv.id),
         limits: GROUP_LIMITS,
       });
     }));
   }
 
-  async function createVoiceMessage(groupId, actor, body) {
+  async function createMessage(ref, actor, body, { forceKind = null } = {}) {
     if (!isPlainObject(body)) {
       return errorResult(400, 'bad_request', 'Request body must be a JSON object.');
     }
-    const mimeType = sanitizeVoiceMimeType(body.mimeType);
-    if (!mimeType) {
-      return errorResult(400, 'bad_request',
-        'mimeType must be a supported audio type (webm/ogg/mp4/mpeg/wav/m4a/aac/opus).');
+    const kind = forceKind || body.kind
+      || (typeof body.text === 'string' ? 'text' : 'voice');
+    if (kind !== 'text' && kind !== 'voice') {
+      return errorResult(400, 'bad_request', 'kind must be "text" or "voice".');
     }
-    const durationMs = Number(body.durationMs);
-    if (!Number.isFinite(durationMs)
-      || durationMs < GROUP_LIMITS.voiceMinDurationMs
-      || durationMs > GROUP_LIMITS.voiceMaxDurationMs) {
-      return errorResult(400, 'bad_request',
-        `durationMs must be between ${GROUP_LIMITS.voiceMinDurationMs} and ${GROUP_LIMITS.voiceMaxDurationMs}.`);
-    }
-    const audio = decodeVoiceAudioBase64(body.audioBase64);
-    if (!audio) {
-      return errorResult(400, 'bad_request',
-        `audioBase64 must be base64 audio of at most ${GROUP_LIMITS.voiceMaxBytes} bytes.`);
+    let text = null; let mimeType = null; let durationMs = null; let audio = null;
+    if (kind === 'text') {
+      text = sanitizeChatText(body.text);
+      if (!text) {
+        return errorResult(400, 'bad_request',
+          `text must be 1-${GROUP_LIMITS.textMaxChars} characters.`);
+      }
+    } else {
+      mimeType = sanitizeVoiceMimeType(body.mimeType);
+      if (!mimeType) {
+        return errorResult(400, 'bad_request',
+          'mimeType must be a supported audio type (webm/ogg/mp4/mpeg/wav/m4a/aac/opus).');
+      }
+      durationMs = Number(body.durationMs);
+      if (!Number.isFinite(durationMs)
+        || durationMs < GROUP_LIMITS.voiceMinDurationMs
+        || durationMs > GROUP_LIMITS.voiceMaxDurationMs) {
+        return errorResult(400, 'bad_request',
+          `durationMs must be between ${GROUP_LIMITS.voiceMinDurationMs} and ${GROUP_LIMITS.voiceMaxDurationMs}.`);
+      }
+      audio = decodeVoiceAudioBase64(body.audioBase64);
+      if (!audio) {
+        return errorResult(400, 'bad_request',
+          `audioBase64 must be base64 audio of at most ${GROUP_LIMITS.voiceMaxBytes} bytes.`);
+      }
     }
     const replyToId = body.replyToId ? cleanId(body.replyToId) : null;
     const secrets = voiceSecrets();
     if (!secrets.length) {
       return errorResult(503, 'encryption_unavailable',
-        'Voice message storage needs a server encryption secret (VOICE_MESSAGE_SECRET / SESSION_SECRET / COOKIE_ENCRYPTION_SECRET / EPASSPORT_STATE_SECRET / ADMIN_PASSWORD).');
+        'Message storage needs a server encryption secret (VOICE_MESSAGE_SECRET / SESSION_SECRET / COOKIE_ENCRYPTION_SECRET / EPASSPORT_STATE_SECRET / ADMIN_PASSWORD).');
     }
     return enqueue(() => withStore(async (store) => {
-      const { doc: group, error } = await loadGroupForActor(store, groupId, actor);
+      const { conv, directory, error } = await resolveConversation(store, ref, actor);
       if (error) return error;
       if (replyToId) {
         const target = await store.voice.findOne({ _id: replyToId });
-        if (!target || target.groupId !== groupId) {
+        const tc = target ? docConversation(target) : null;
+        if (!target || tc.type !== conv.type || tc.id !== conv.id || !isLive(target)) {
           return errorResult(400, 'bad_request',
-            'replyToId must be a voice message in this group.');
+            'replyToId must be a message in this conversation.');
         }
       }
-      const directory = await deviceDirectory(store.devices);
       const senderName = actor.kind === 'admin'
         ? 'Admin'
         : (directory.get(actor.deviceId)?.name || actor.deviceName || 'Device');
       const createdMs = now();
       const doc = {
         _id: crypto.randomUUID(),
-        groupId,
+        kind,
+        conversationType: conv.type,
+        conversationId: conv.id,
+        groupId: conv.type === 'group' ? conv.id : null,
         senderKind: actor.kind,
         senderDeviceId: actor.kind === 'device' ? actor.deviceId : null,
         senderName,
         replyToId,
+        textBlob: kind === 'text'
+          ? encryptBytesBlob(Buffer.from(text, 'utf8'), secrets[0]) : null,
         mimeType,
-        durationMs: Math.round(durationMs),
-        sizeBytes: audio.length,
-        audioBlob: encryptBytesBlob(audio, secrets[0]),
+        durationMs: kind === 'voice' ? Math.round(durationMs) : null,
+        sizeBytes: kind === 'voice' ? audio.length : null,
+        audioBlob: kind === 'voice' ? encryptBytesBlob(audio, secrets[0]) : null,
+        readBy: [actorKey(actor)],
+        playedBy: [],
         createdAt: new Date(createdMs).toISOString(),
         expiresAt: new Date(
-          createdMs + GROUP_LIMITS.voiceRetentionDays * 24 * 60 * 60_000,
+          createdMs + GROUP_LIMITS.messageRetentionDays * 24 * 60 * 60_000,
         ).toISOString(),
       };
       await store.voice.insertOne(doc);
-      await pruneVoice(store.voice, groupId);
-      const message = messageView(doc);
-      emit({
-        kind: 'voice_message_created',
-        groupId,
-        groupName: group.name,
-        memberDeviceIds: Array.isArray(group.memberDeviceIds)
-          ? group.memberDeviceIds : [],
-        message,
-      });
+      await pruneConversation(store, conv);
+      const message = messageView(doc, actor);
+      emitChat('chat_message_created', conv, { message });
+      if (conv.type === 'group' && kind === 'voice') {
+        // Legacy event for panels that only know group voice.
+        emit({
+          kind: 'voice_message_created',
+          groupId: conv.id,
+          groupName: conv.name,
+          memberDeviceIds: conv.memberDeviceIds,
+          message,
+        });
+      }
       return result(200, { ok: true, message });
     }));
   }
 
-  // Returns {status, payload} for errors, or
-  // {status:200, audio:Buffer, mimeType, message} for the route to
-  // stream as binary with no-store headers.
-  async function getVoiceAudio(groupId, messageId, actor) {
+  async function findMessage(store, conv, messageId) {
+    const doc = await store.voice.findOne({ _id: messageId });
+    if (!doc) return null;
+    const c = docConversation(doc);
+    if (c.type !== conv.type || c.id !== conv.id || !isLive(doc)) return null;
+    return doc;
+  }
+
+  // {status,payload} errors, or {status:200,audio,mimeType,message}.
+  async function getMessageAudio(ref, messageId, actor) {
     return enqueue(() => withStore(async (store) => {
-      const { error } = await loadGroupForActor(store, groupId, actor);
+      const { conv, error } = await resolveConversation(store, ref, actor);
       if (error) return error;
-      const doc = await store.voice.findOne({ _id: messageId });
-      if (!doc || doc.groupId !== groupId
-        || (doc.expiresAt && Date.parse(doc.expiresAt) <= now())) {
+      const doc = await findMessage(store, conv, messageId);
+      if (!doc || docKind(doc) !== 'voice') {
         return errorResult(404, 'not_found', 'Voice message not found.');
       }
       for (const secret of voiceSecrets()) {
         try {
           const audio = decryptBytesBlob(doc.audioBlob, secret);
           return {
-            status: 200,
-            audio,
-            mimeType: doc.mimeType,
-            message: messageView(doc),
+            status: 200, audio, mimeType: doc.mimeType,
+            message: messageView(doc, actor),
           };
         } catch { /* try next configured secret */ }
       }
@@ -582,30 +985,115 @@ export function createDeviceGroupService(options = {}) {
     }));
   }
 
-  async function deleteVoiceMessage(groupId, messageId, actor) {
+  async function deleteMessage(ref, messageId, actor) {
     return enqueue(() => withStore(async (store) => {
-      const { doc: group, error } = await loadGroupForActor(store, groupId, actor);
+      const { conv, error } = await resolveConversation(store, ref, actor);
       if (error) return error;
-      const doc = await store.voice.findOne({ _id: messageId });
-      if (!doc || doc.groupId !== groupId) {
-        return errorResult(404, 'not_found', 'Voice message not found.');
-      }
+      const doc = await findMessage(store, conv, messageId);
+      if (!doc) return errorResult(404, 'not_found', 'Message not found.');
       if (actor.kind === 'device' && doc.senderDeviceId !== actor.deviceId) {
         return errorResult(403, 'forbidden',
-          'Only Admin or the sender can delete this voice message.');
+          'Only Admin or the sender can delete this message.');
       }
       await store.voice.deleteOne({ _id: messageId });
-      emit({
-        kind: 'voice_message_deleted',
-        groupId,
-        memberDeviceIds: Array.isArray(group.memberDeviceIds)
-          ? group.memberDeviceIds : [],
-        messageId,
-      });
+      emitChat('chat_message_deleted', conv, { messageId });
+      if (conv.type === 'group' && docKind(doc) === 'voice') {
+        emit({
+          kind: 'voice_message_deleted',
+          groupId: conv.id,
+          memberDeviceIds: conv.memberDeviceIds,
+          messageId,
+        });
+      }
       return result(200, { ok: true, deletedMessageId: messageId });
     }));
   }
 
+  // Mark others' messages read. Body: {} = all, {upToId}, or
+  // {messageIds:[...]}. Returns updated ids + remaining unread.
+  async function markRead(ref, actor, body = {}) {
+    return enqueue(() => withStore(async (store) => {
+      const { conv, directory, error } = await resolveConversation(store, ref, actor);
+      if (error) return error;
+      const docs = await pruneConversation(store, conv);
+      let targets = docs;
+      if (isPlainObject(body) && Array.isArray(body.messageIds)) {
+        const wanted = new Set(body.messageIds.map(cleanId).filter(Boolean));
+        targets = docs.filter((d) => wanted.has(d._id));
+      } else if (isPlainObject(body) && body.upToId) {
+        const at = docs.findIndex((d) => d._id === cleanId(body.upToId));
+        if (at >= 0) targets = docs.slice(0, at + 1);
+      }
+      const key = actorKey(actor);
+      const updated = [];
+      for (const doc of targets) {
+        if (senderKeyOf(doc) === key) continue;
+        const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+        if (readBy.includes(key)) continue;
+        doc.readBy = [...readBy, key];
+        const { _id, ...fields } = doc;
+        await store.voice.updateOne({ _id }, { $set: fields });
+        updated.push(doc._id);
+      }
+      const readAt = new Date(now()).toISOString();
+      if (updated.length) {
+        emitChat('chat_messages_read', conv, {
+          reader: {
+            kind: actor.kind,
+            deviceId: actor.kind === 'device' ? actor.deviceId : null,
+            name: actor.kind === 'admin' ? 'Admin'
+              : (directory.get(actor.deviceId)?.name || actor.deviceName || 'Device'),
+          },
+          messageIds: updated,
+          readAt,
+        });
+      }
+      const after = await pruneConversation(store, conv);
+      return result(200, {
+        ok: true,
+        readMessageIds: updated,
+        unreadCount: unreadFor(after, actor, conv.type, conv.id),
+        readAt,
+      });
+    }));
+  }
+
+  // Voice played state (also marks read).
+  async function markPlayed(ref, messageId, actor) {
+    return enqueue(() => withStore(async (store) => {
+      const { conv, directory, error } = await resolveConversation(store, ref, actor);
+      if (error) return error;
+      const doc = await findMessage(store, conv, messageId);
+      if (!doc || docKind(doc) !== 'voice') {
+        return errorResult(404, 'not_found', 'Voice message not found.');
+      }
+      const key = actorKey(actor);
+      const playedBy = Array.isArray(doc.playedBy) ? doc.playedBy : [];
+      const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+      let changed = false;
+      if (!playedBy.includes(key)) { doc.playedBy = [...playedBy, key]; changed = true; }
+      if (!readBy.includes(key)) { doc.readBy = [...readBy, key]; changed = true; }
+      if (changed) {
+        const { _id, ...fields } = doc;
+        await store.voice.updateOne({ _id }, { $set: fields });
+        emitChat('chat_messages_read', conv, {
+          reader: {
+            kind: actor.kind,
+            deviceId: actor.kind === 'device' ? actor.deviceId : null,
+            name: actor.kind === 'admin' ? 'Admin'
+              : (directory.get(actor.deviceId)?.name || actor.deviceName || 'Device'),
+          },
+          messageIds: [doc._id],
+          playedMessageId: doc._id,
+          readAt: new Date(now()).toISOString(),
+        });
+      }
+      return result(200, { ok: true, message: messageView(doc, actor) });
+    }));
+  }
+
+  // Legacy group-voice surface (unchanged contract).
+  const groupRef = (groupId) => ({ type: 'group', id: groupId });
   return {
     adminListGroups,
     adminCreateGroup,
@@ -615,11 +1103,25 @@ export function createDeviceGroupService(options = {}) {
     adminDeleteGroup,
     deviceListGroups,
     getGroup,
+    getPublic,
+    listDms,
+    unreadSummary,
     authorizeCall,
-    listVoiceMessages,
-    createVoiceMessage,
-    getVoiceAudio,
-    deleteVoiceMessage,
+    authorizeCallRoom,
+    listMessages,
+    createMessage,
+    getMessageAudio,
+    deleteMessage,
+    markRead,
+    markPlayed,
+    listVoiceMessages: (groupId, actor, query) => (
+      listMessages(groupRef(groupId), actor, query, { voiceOnly: true })),
+    createVoiceMessage: (groupId, actor, body) => (
+      createMessage(groupRef(groupId), actor, body, { forceKind: 'voice' })),
+    getVoiceAudio: (groupId, messageId, actor) => (
+      getMessageAudio(groupRef(groupId), messageId, actor)),
+    deleteVoiceMessage: (groupId, messageId, actor) => (
+      deleteMessage(groupRef(groupId), messageId, actor)),
   };
 }
 
@@ -648,6 +1150,20 @@ export const deviceGroupsAdminDelete = (id) => defaultService.adminDeleteGroup(i
 export const deviceGroupsForDevice = (device) => defaultService.deviceListGroups(device);
 export const deviceGroupGet = (id, actor) => defaultService.getGroup(id, actor);
 export const deviceGroupAuthorizeCall = (id, actor) => defaultService.authorizeCall(id, actor);
+export const chatAuthorizeCallRoom = (ref, actor) => defaultService.authorizeCallRoom(ref, actor);
+export const chatPublicGet = (actor) => defaultService.getPublic(actor);
+export const chatDmList = (actor) => defaultService.listDms(actor);
+export const chatUnreadSummary = (actor) => defaultService.unreadSummary(actor);
+export const chatMessagesList = (ref, actor, query) => defaultService.listMessages(ref, actor, query);
+export const chatMessageCreate = (ref, actor, body) => defaultService.createMessage(ref, actor, body);
+export const chatMessageAudio = (ref, messageId, actor) => (
+  defaultService.getMessageAudio(ref, messageId, actor));
+export const chatMessageDelete = (ref, messageId, actor) => (
+  defaultService.deleteMessage(ref, messageId, actor));
+export const chatMessagesMarkRead = (ref, actor, body) => (
+  defaultService.markRead(ref, actor, body));
+export const chatMessageMarkPlayed = (ref, messageId, actor) => (
+  defaultService.markPlayed(ref, messageId, actor));
 export const voiceMessagesList = (id, actor, query) => (
   defaultService.listVoiceMessages(id, actor, query));
 export const voiceMessageCreate = (id, actor, body) => (

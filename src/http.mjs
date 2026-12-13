@@ -87,15 +87,16 @@ export function rateLimitHeaders(limited) {
   return { 'Retry-After': String(limited.retryAfter || 60) };
 }
 
-// Read the full request body as a Buffer (enforces the 20 MB cap).
-export function readBody(req) {
+// Read the full request body as a Buffer. The default cap is the
+// gateway upload limit; sensitive JSON routes may pass a tighter cap.
+export function readBody(req, maxBytes = MAX_TOTAL_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let tooBig = false;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > MAX_TOTAL_BYTES) {
+      if (total > maxBytes) {
         tooBig = true;
         return;
       }
@@ -103,7 +104,10 @@ export function readBody(req) {
     });
     req.on('end', () => {
       if (tooBig) {
-        reject(Object.assign(new Error('Upload exceeds the size limit.'), { status: 413 }));
+        reject(Object.assign(new Error('Upload exceeds the size limit.'), {
+          status: 413,
+          code: 'payload_too_large',
+        }));
         return;
       }
       resolve(Buffer.concat(chunks));

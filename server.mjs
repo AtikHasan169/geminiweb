@@ -97,6 +97,16 @@ import {
 import { createDeviceSocketHub } from './src/device-socket.mjs';
 import {
   GROUP_LIMITS,
+  chatAuthorizeCallRoom,
+  chatDmList,
+  chatMessageAudio,
+  chatMessageCreate,
+  chatMessageDelete,
+  chatMessageMarkPlayed,
+  chatMessagesList,
+  chatMessagesMarkRead,
+  chatPublicGet,
+  chatUnreadSummary,
   deviceGroupAuthorizeCall,
   deviceGroupGet,
   deviceGroupsAdminAddMember,
@@ -141,6 +151,7 @@ const deviceSocketHub = createDeviceSocketHub({
   validateDeviceToken: (token) => deviceValidateTokenForSocket(token),
   validateAdminToken: (token) => verifyAdminSessionToken(token),
   authorizeGroupCall: (groupId, actor) => deviceGroupAuthorizeCall(groupId, actor),
+  authorizeCallRoom: (ref, actor) => chatAuthorizeCallRoom(ref, actor),
   iceServers: () => groupIceServers(),
   onDeviceLocation: (deviceId, location) => deviceUpdateLocation(deviceId, location),
   onPresence: async (deviceId) => {
@@ -450,8 +461,10 @@ const IDENTITY_LIMITS = {
 // each attempt presents real portal credentials upstream.
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
+
 // Voice-message uploads are large-ish; listing/playback is cheap.
 const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
+const CHAT_WRITE_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 const VOICE_READ_LIMIT = createRateLimiter({ limit: 240, windowMs: 60_000 });
 
 function identityLimitBucket(pathname) {
@@ -1067,25 +1080,43 @@ async function route(req, res) {
   }
 
 
-  // -- Device groups + group voice messages --------------------------------
+  // -- Device groups + chat (text/voice, DM, Public) -----------------------
   // Admin: existing admin auth (session / ADMIN_PASSWORD). Panel:
-  // active x-device-token and current group membership. Voice audio
-  // is encrypted at rest; only metadata rides list/socket payloads.
-  // Live group voice calls signal over /api/device/socket
-  // (call_join/call_signal/call_mute/call_speaking/call_leave).
+  // active x-device-token; group membership / DM party / Public
+  // active-device rules are enforced in device-groups.mjs. DM
+  // history is only for its two parties (Admin never sees
+  // device-device DMs). Text+audio encrypted at rest. Live calls
+  // (group/Public/DM) signal over /api/device/socket with
+  // call_invite auto-accept for online audience members.
   const withCallState = (payload) => {
     if (!payload || typeof payload !== 'object') return payload;
-    const decorate = (group) => (group && group.id
+    const decorateGroup = (group) => (group && group.id
       ? { ...group, call: deviceSocketHub.getCallState(group.id) }
       : group);
+    const decorateConv = (conv) => {
+      if (!conv || !conv.type) return conv;
+      const ref = conv.type === 'group' ? { type: 'group', id: conv.id }
+        : conv.type === 'public' ? { type: 'public' }
+          : { type: 'dm', conversationId: conv.id };
+      return { ...conv, call: deviceSocketHub.getCallStateForRoom(ref) };
+    };
+    const hasChat = payload.ok && (payload.groups || payload.group
+      || payload.public || payload.room || payload.conversations
+      || payload.conversation);
     return {
       ...payload,
       ...(Array.isArray(payload.groups)
-        ? { groups: payload.groups.map(decorate) } : {}),
-      ...(payload.group ? { group: decorate(payload.group) } : {}),
-      // ICE/TURN credentials only on success: a non-member device
-      // probing a group id must not collect them from the 404.
-      ...(payload.ok ? { iceServers: groupIceServers() } : {}),
+        ? { groups: payload.groups.map(decorateGroup) } : {}),
+      ...(payload.group ? { group: decorateGroup(payload.group) } : {}),
+      ...(payload.public ? { public: decorateConv(payload.public) } : {}),
+      ...(payload.room ? { room: decorateConv(payload.room) } : {}),
+      ...(Array.isArray(payload.conversations)
+        ? { conversations: payload.conversations.map(decorateConv) } : {}),
+      ...(payload.conversation
+        ? { conversation: decorateConv(payload.conversation) } : {}),
+      // ICE/TURN credentials only on success for an authorized
+      // conversation read: probing ids must not collect them.
+      ...(hasChat ? { iceServers: groupIceServers() } : {}),
     };
   };
   const readGroupJson = async (maxBytes) => {
@@ -1103,59 +1134,171 @@ async function route(req, res) {
       };
     }
   };
-  const voiceRateLimited = (limiter, actorKey) => {
+  const chatRateLimited = (limiter, actorKey) => {
     const verdict = limiter.hit(actorKey);
     if (verdict.allowed) return false;
     sendJson(res, 429, {
       ok: false,
-      error: 'Too many voice message requests. Wait a moment and try again.',
+      error: 'Too many chat requests. Wait a moment and try again.',
       code: 'rate_limited',
       retry_after: verdict.retryAfter,
     }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
     return true;
   };
-  // Shared voice-message sub-routes for Admin and panel actors.
-  // Returns true when the request was handled.
-  const handleVoiceMessages = async (actor, actorKey, groupId, messageId) => {
-    if (!messageId && method === 'GET') {
-      if (voiceRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
-      const { status, payload } = await voiceMessagesList(groupId, actor, query);
-      sendJson(res, status, payload, cors);
+  const sendAudio = (audioResult) => {
+    res.writeHead(200, {
+      'Content-Type': audioResult.mimeType,
+      'Content-Length': audioResult.audio.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...cors,
+    });
+    res.end(audioResult.audio);
+  };
+  // Unified message sub-routes. tail = segments after 'messages'
+  // (or after 'voice-messages' when voiceOnly). Returns true when
+  // handled. Shapes:
+  //   GET    messages                 list (?limit=&before=)
+  //   POST   messages                 {kind:'text',text} |
+  //                                   {kind:'voice',mimeType,
+  //                                    durationMs,audioBase64}
+  //   POST   messages/read            {} | {upToId} | {messageIds}
+  //   GET    messages/:id/audio       voice audio bytes
+  //   GET    messages/:id             voice audio bytes (compat)
+  //   POST   messages/:id/played      mark voice played (+read)
+  //   DELETE messages/:id             sender or Admin (party only)
+  const handleChatMessages = async (actor, actorKey, ref, tail, voiceOnly = false) => {
+    const seg = (tail || []).filter(Boolean).map((x) => decodeURIComponent(x));
+    if (seg.length === 0 && method === 'GET') {
+      if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+      const { status, payload } = voiceOnly
+        ? await voiceMessagesList(ref.id, actor, query)
+        : await chatMessagesList(ref, actor, query);
+      sendJson(res, status, withCallState(payload), cors);
       return true;
     }
-    if (!messageId && method === 'POST') {
-      if (voiceRateLimited(VOICE_UPLOAD_LIMIT, actorKey)) return true;
+    if (seg.length === 0 && method === 'POST') {
+      const declared = Number(req.headers['content-length'] || 0);
+      const limiter = declared > 64 * 1024 ? VOICE_UPLOAD_LIMIT : CHAT_WRITE_LIMIT;
+      if (chatRateLimited(limiter, actorKey)) return true;
       const { body, errorStatus, errorPayload } = await readGroupJson(
-        GROUP_LIMITS.voiceMaxBodyBytes);
+        GROUP_LIMITS.messageMaxBodyBytes);
       if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return true; }
-      const { status, payload } = await voiceMessageCreate(groupId, actor, body);
+      const { status, payload } = voiceOnly
+        ? await voiceMessageCreate(ref.id, actor, body)
+        : await chatMessageCreate(ref, actor, body);
       sendJson(res, status, payload, cors);
       return true;
     }
-    if (messageId && method === 'GET') {
-      if (voiceRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
-      const audioResult = await voiceMessageAudio(groupId, messageId, actor);
-      if (audioResult.status !== 200) {
-        sendJson(res, audioResult.status, audioResult.payload, cors);
+    if (!voiceOnly && seg.length === 1 && seg[0] === 'read' && method === 'POST') {
+      if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+      const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
+      if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return true; }
+      const { status, payload } = await chatMessagesMarkRead(ref, actor, body || {});
+      sendJson(res, status, payload, cors);
+      return true;
+    }
+    if (seg.length >= 1 && seg.length <= 2) {
+      const messageId = seg[0];
+      if (method === 'GET' && (seg.length === 1 || seg[1] === 'audio')) {
+        if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+        const audioResult = voiceOnly
+          ? await voiceMessageAudio(ref.id, messageId, actor)
+          : await chatMessageAudio(ref, messageId, actor);
+        if (audioResult.status !== 200) {
+          sendJson(res, audioResult.status, audioResult.payload, cors);
+          return true;
+        }
+        sendAudio(audioResult);
         return true;
       }
-      res.writeHead(200, {
-        'Content-Type': audioResult.mimeType,
-        'Content-Length': audioResult.audio.length,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        ...cors,
-      });
-      res.end(audioResult.audio);
-      return true;
-    }
-    if (messageId && method === 'DELETE') {
-      const { status, payload } = await voiceMessageDelete(groupId, messageId, actor);
-      sendJson(res, status, payload, cors);
-      return true;
+      if (!voiceOnly && method === 'POST' && seg[1] === 'played') {
+        if (chatRateLimited(VOICE_READ_LIMIT, actorKey)) return true;
+        const { status, payload } = await chatMessageMarkPlayed(ref, messageId, actor);
+        sendJson(res, status, payload, cors);
+        return true;
+      }
+      if (method === 'DELETE' && seg.length === 1) {
+        const { status, payload } = voiceOnly
+          ? await voiceMessageDelete(ref.id, messageId, actor)
+          : await chatMessageDelete(ref, messageId, actor);
+        sendJson(res, status, payload, cors);
+        return true;
+      }
     }
     return false;
   };
+  const adminActor = { kind: 'admin' };
+  const adminKey = () => `admin:${clientIp(req)}`;
+  // Returns {actor, actorKey, device} or null (error already sent).
+  const requireDeviceActor = async () => {
+    if (!deviceToken) {
+      sendJson(res, 401, {
+        ok: false, error: 'An active bookmarklet device token is required.',
+        code: 'device_required',
+      }, cors);
+      return null;
+    }
+    const check = await deviceValidateToken(deviceToken);
+    if (!check.ok) {
+      sendJson(res, check.payload.code === 'store_unavailable' ? 503 : 403,
+        check.payload, cors);
+      return null;
+    }
+    return {
+      device: check.device,
+      actor: {
+        kind: 'device', deviceId: check.device.id, deviceName: check.device.name,
+      },
+      actorKey: `device:${check.device.id}`,
+    };
+  };
+  const tailAfter = (pathnameValue, marker) => {
+    const at = pathnameValue.indexOf(marker);
+    if (at < 0) return null;
+    const rest = pathnameValue.slice(at + marker.length);
+    return rest ? rest.replace(/^\//, '').split('/') : [];
+  };
+
+  // Admin chat: unread summary, Public room, DMs (Admin's own only).
+  if (pathname === '/api/admin/chat/unread' && method === 'GET') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await chatUnreadSummary(adminActor);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (pathname === '/api/admin/public' && method === 'GET') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await chatPublicGet(adminActor);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  if (pathname.startsWith('/api/admin/public/messages')) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const handled = await handleChatMessages(
+      adminActor, adminKey(), { type: 'public' },
+      tailAfter(pathname, '/api/admin/public/messages'));
+    if (handled) return;
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
+  if (pathname === '/api/admin/dm' && method === 'GET') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await chatDmList(adminActor);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  const adminDmMatch = pathname.match(/^\/api\/admin\/dm\/([^/]+)\/messages(?:\/(.+))?$/);
+  if (adminDmMatch) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const handled = await handleChatMessages(
+      adminActor, adminKey(),
+      { type: 'dm', peer: decodeURIComponent(adminDmMatch[1]) },
+      adminDmMatch[2] ? adminDmMatch[2].split('/') : []);
+    if (handled) return;
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
 
   if (pathname === '/api/admin/device-groups' && (method === 'GET' || method === 'POST')) {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
@@ -1171,16 +1314,16 @@ async function route(req, res) {
     return;
   }
   const adminGroupMatch = pathname.match(
-    /^\/api\/admin\/device-groups\/([^/]+)(?:\/(members)(?:\/([^/]+))?|\/(voice-messages)(?:\/([^/]+))?)?$/,
+    /^\/api\/admin\/device-groups\/([^/]+)(?:\/(members)(?:\/([^/]+))?|\/(voice-messages|messages)(?:\/(.+))?)?$/,
   );
   if (adminGroupMatch) {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const groupId = decodeURIComponent(adminGroupMatch[1]);
-    const actor = { kind: 'admin' };
     if (adminGroupMatch[4]) {
-      const handled = await handleVoiceMessages(
-        actor, `admin:${clientIp(req)}`, groupId,
-        adminGroupMatch[5] ? decodeURIComponent(adminGroupMatch[5]) : null);
+      const handled = await handleChatMessages(
+        adminActor, adminKey(), { type: 'group', id: groupId },
+        adminGroupMatch[5] ? adminGroupMatch[5].split('/') : [],
+        adminGroupMatch[4] === 'voice-messages');
       if (handled) return;
     } else if (adminGroupMatch[2] && method === 'POST' && !adminGroupMatch[3]) {
       const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
@@ -1194,7 +1337,7 @@ async function route(req, res) {
       sendJson(res, status, withCallState(payload), cors);
       return;
     } else if (!adminGroupMatch[2] && method === 'GET') {
-      const { status, payload } = await deviceGroupGet(groupId, actor);
+      const { status, payload } = await deviceGroupGet(groupId, adminActor);
       sendJson(res, status, withCallState(payload), cors);
       return;
     } else if (!adminGroupMatch[2] && method === 'PATCH') {
@@ -1211,52 +1354,73 @@ async function route(req, res) {
     sendError(res, 405, 'Method Not Allowed', {}, cors);
     return;
   }
+
+  // Panel chat: unread, Public, DMs, groups.
+  if (pathname === '/api/device/chat/unread' && method === 'GET') {
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const { status, payload } = await chatUnreadSummary(auth.actor);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (pathname === '/api/device/public' && method === 'GET') {
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const { status, payload } = await chatPublicGet(auth.actor);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  if (pathname.startsWith('/api/device/public/messages')) {
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const handled = await handleChatMessages(
+      auth.actor, auth.actorKey, { type: 'public' },
+      tailAfter(pathname, '/api/device/public/messages'));
+    if (handled) return;
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
+  if (pathname === '/api/device/dm' && method === 'GET') {
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const { status, payload } = await chatDmList(auth.actor);
+    sendJson(res, status, withCallState(payload), cors);
+    return;
+  }
+  const deviceDmMatch = pathname.match(/^\/api\/device\/dm\/([^/]+)\/messages(?:\/(.+))?$/);
+  if (deviceDmMatch) {
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const handled = await handleChatMessages(
+      auth.actor, auth.actorKey,
+      { type: 'dm', peer: decodeURIComponent(deviceDmMatch[1]) },
+      deviceDmMatch[2] ? deviceDmMatch[2].split('/') : []);
+    if (handled) return;
+    sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
   if (pathname === '/api/device/groups' && method === 'GET') {
-    if (!deviceToken) {
-      sendJson(res, 401, {
-        ok: false, error: 'An active bookmarklet device token is required.',
-        code: 'device_required',
-      }, cors);
-      return;
-    }
-    const check = await deviceValidateToken(deviceToken);
-    if (!check.ok) {
-      sendJson(res, check.payload.code === 'store_unavailable' ? 503 : 403,
-        check.payload, cors);
-      return;
-    }
-    const { status, payload } = await deviceGroupsForDevice(check.device);
+    const auth = await requireDeviceActor();
+    if (!auth) return;
+    const { status, payload } = await deviceGroupsForDevice(auth.device);
     sendJson(res, status, withCallState(payload), cors);
     return;
   }
   const deviceGroupMatch = pathname.match(
-    /^\/api\/device\/groups\/([^/]+)(?:\/(voice-messages)(?:\/([^/]+))?)?$/,
+    /^\/api\/device\/groups\/([^/]+)(?:\/(voice-messages|messages)(?:\/(.+))?)?$/,
   );
   if (deviceGroupMatch) {
-    if (!deviceToken) {
-      sendJson(res, 401, {
-        ok: false, error: 'An active bookmarklet device token is required.',
-        code: 'device_required',
-      }, cors);
-      return;
-    }
-    const check = await deviceValidateToken(deviceToken);
-    if (!check.ok) {
-      sendJson(res, check.payload.code === 'store_unavailable' ? 503 : 403,
-        check.payload, cors);
-      return;
-    }
+    const auth = await requireDeviceActor();
+    if (!auth) return;
     const groupId = decodeURIComponent(deviceGroupMatch[1]);
-    const actor = {
-      kind: 'device', deviceId: check.device.id, deviceName: check.device.name,
-    };
     if (deviceGroupMatch[2]) {
-      const handled = await handleVoiceMessages(
-        actor, `device:${check.device.id}`, groupId,
-        deviceGroupMatch[3] ? decodeURIComponent(deviceGroupMatch[3]) : null);
+      const handled = await handleChatMessages(
+        auth.actor, auth.actorKey, { type: 'group', id: groupId },
+        deviceGroupMatch[3] ? deviceGroupMatch[3].split('/') : [],
+        deviceGroupMatch[2] === 'voice-messages');
       if (handled) return;
     } else if (method === 'GET') {
-      const { status, payload } = await deviceGroupGet(groupId, actor);
+      const { status, payload } = await deviceGroupGet(groupId, auth.actor);
       sendJson(res, status, withCallState(payload), cors);
       return;
     }
@@ -2050,11 +2214,16 @@ async function route(req, res) {
       '/api/device/activate', '/api/device/status', '/api/device/event',
       '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
       '/api/admin/devices', '/api/admin/device-groups', '/api/device/groups',
+      '/api/admin/chat/unread', '/api/device/chat/unread',
+      '/api/admin/public', '/api/device/public',
+      '/api/admin/dm', '/api/device/dm',
     ]);
     if (knownPaths.has(pathname)
       || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind))?$/.test(pathname)
-      || /^\/api\/admin\/device-groups\/[^/]+(?:\/(?:members(?:\/[^/]+)?|voice-messages(?:\/[^/]+)?))?$/.test(pathname)
-      || /^\/api\/device\/groups\/[^/]+(?:\/voice-messages(?:\/[^/]+)?)?$/.test(pathname)
+      || /^\/api\/admin\/device-groups\/[^/]+(?:\/(?:members(?:\/[^/]+)?|(?:voice-)?messages(?:\/.+)?))?$/.test(pathname)
+      || /^\/api\/device\/groups\/[^/]+(?:\/(?:voice-)?messages(?:\/.+)?)?$/.test(pathname)
+      || /^\/api\/(?:admin|device)\/public\/messages(?:\/.+)?$/.test(pathname)
+      || /^\/api\/(?:admin|device)\/dm\/[^/]+\/messages(?:\/.+)?$/.test(pathname)
       || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {
