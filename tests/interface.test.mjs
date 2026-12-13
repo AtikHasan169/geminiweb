@@ -631,3 +631,20 @@ test('Admin Device Groups card: incoming call ringtone/vibration/banner', () => 
   assert.match(card, /startRinging\(incoming\.sessionId\);\s+setInvite\(incoming\)/);
   assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);\s+stopRinging\(\);/);
 });
+
+test('Admin Device Groups card: new-message popup notifications', () => {
+  const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
+  for (const label of [
+    'showMessageToast', 'Enable notifications',
+    'Notification.requestPermission', 'new Notification(',
+    'navigator.vibrate?.([80])', 'openConversation',
+    'Dismiss notification', 'attachment_message_created',
+    'location_message_created',
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  // No popup for own message or the currently open conversation:
+  // toast only in the not-mine / not-current branch.
+  assert.match(card, /key === currentConvKeyRef\.current/);
+  assert.match(card, /\} else if \(!chat\.mine\) \{\s+\/\/ Popup/);
+});

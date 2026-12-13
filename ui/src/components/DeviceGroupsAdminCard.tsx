@@ -306,6 +306,11 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const [attachmentState, setAttachmentState] = useState<
     Record<string, 'loading' | 'error'>>({});
   const [invite, setInvite] = useState<CallInvite | null>(null);
+  const [toasts, setToasts] = useState<Array<{
+    id: string; key: ConvKey; title: string; body: string;
+  }>>([]);
+  const [notifyPermission, setNotifyPermission] = useState<string>(
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
   const [callStates, setCallStates] = useState<Record<string, CallState>>({});
 
   // Live call state.
@@ -345,6 +350,10 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   attachmentUrlsRef.current = attachmentUrls;
   const attachmentLoadingRef = useRef<Set<string>>(new Set());
   const joiningRef = useRef(false);
+  const groupsRef = useRef<DeviceGroup[]>([]);
+  groupsRef.current = groups;
+  const dmConversationsRef = useRef<DmConversation[]>([]);
+  dmConversationsRef.current = dmConversations;
   // Incoming-call ringing: oscillator after user interaction
   // (autoplay-safe), vibration where available, visual banner
   // always. Stops on join / leave / decline / call end, 30s cap.
@@ -614,6 +623,87 @@ const ringBeep = useCallback(() => {
     };
   }, [ringBeep, stopRinging]);
 
+// New-message popup notifications: toast sender/room/type/
+  // preview, tap opens the conversation. Never own messages or
+  // the currently open conversation. Beep only after user
+  // interaction (autoplay-safe), vibration where available,
+  // browser Notification when granted and tab hidden. Unread
+  // badges come from loadAll() server counts.
+  const openConversation = useCallback((key: ConvKey) => {
+    if (key === 'public') setTab('public');
+    else if (key.startsWith('dm:')) {
+      setTab('dms');
+      setSelectedDmPeer(key.slice(3));
+    } else {
+      setTab('groups');
+      setSelectedId(key.slice(6));
+    }
+  }, []);
+
+  const showMessageToast = useCallback((chat: ChatMessage, key: ConvKey) => {
+    const room = key === 'public' ? 'Public'
+      : key.startsWith('dm:')
+        ? (dmConversationsRef.current.find(
+          (c) => c.peer.deviceId === key.slice(3))?.name
+          || chat.senderName || 'Direct message')
+        : (groupsRef.current.find((g) => g.id === key.slice(6))?.name
+          || 'Group');
+    const typeLabel = chat.kind === 'attachment'
+      ? (isImageAttachment(chat) ? 'Photo' : 'Attachment')
+      : chat.kind === 'location' ? 'Location'
+        : chat.kind === 'voice' ? 'Voice message' : 'Message';
+    const preview = messagePreview(chat);
+    const title = `${chat.senderName || 'Device'} · ${room}`;
+    const body = `${typeLabel}${preview ? ` — ${preview}` : ''}`;
+    const toast = { id: chat.id, key, title, body };
+    setToasts((prev) => [...prev.filter((t) => t.id !== chat.id), toast]
+      .slice(-3));
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== chat.id));
+    }, 6000);
+    try {
+      if (ringUnlockedRef.current) {
+        if (!ringAudioRef.current) ringAudioRef.current = new AudioContext();
+        const ctx = ringAudioRef.current;
+        if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+        if (ctx.state === 'running') {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = 740;
+          const now = ctx.currentTime;
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.exponentialRampToValueAtTime(0.08, now + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.2);
+        }
+      }
+    } catch { /* notification sound is best-effort */ }
+    try { navigator.vibrate?.([80]); } catch { /* ignore */ }
+    try {
+      if (typeof Notification !== 'undefined'
+        && Notification.permission === 'granted' && document.hidden) {
+        const note = new Notification(title, { body, tag: `fc-chat-${key}` });
+        note.onclick = () => {
+          window.focus();
+          openConversation(key);
+          note.close();
+        };
+      }
+    } catch { /* ignore */ }
+  }, [openConversation]);
+
+  const requestNotificationPermission = useCallback(async () => {
+    try {
+      if (typeof Notification === 'undefined') return;
+      const result = await Notification.requestPermission();
+      setNotifyPermission(result);
+    } catch { /* unsupported */ }
+  }, []);
+
   const stopLocalCall = useCallback(() => {
     stopRinging();
     for (const participantId of [...peersRef.current.keys()]) closePeer(participantId);
@@ -873,7 +963,8 @@ const ringBeep = useCallback(() => {
               ? prev : [...prev, chat]));
             if (!chat.mine) void markConvRead(key);
           } else if (!chat.mine) {
-            // Bump unread badges from the server truth.
+            // Popup + bump unread badges from the server truth.
+            if (key) showMessageToast(chat, key);
             void loadAll();
           }
         } else if (type === 'chat_message_deleted' || type === 'voice_message_deleted'
@@ -1049,7 +1140,8 @@ const ringBeep = useCallback(() => {
       try { socket?.close(); } catch { /* ignore */ }
     };
   }, [adminToken, closePeer, ensurePeer, handleInvite, loadAll, markConvRead,
-    noteCallState, onUnauthorized, sendSocket, stopLocalCall, stopRinging]);
+    noteCallState, onUnauthorized, sendSocket, showMessageToast,
+    stopLocalCall, stopRinging]);
 
   useEffect(() => () => {
     if (pendingPreviewUrlRef.current) {
@@ -2078,6 +2170,15 @@ const ringBeep = useCallback(() => {
             </p>
           </div>
         </div>
+        {notifyPermission === 'default' && (
+          <button
+            type="button"
+            onClick={() => void requestNotificationPermission()}
+            className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+          >
+            Enable notifications
+          </button>
+        )}
         <button
           type="button"
           onClick={() => void loadAll()}
@@ -2088,6 +2189,38 @@ const ringBeep = useCallback(() => {
           Refresh
         </button>
       </div>
+
+      {toasts.length > 0 && (
+        <div className="fixed right-3 top-3 z-50 flex w-[min(360px,calc(100vw-24px))] flex-col gap-2">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              role="status"
+              onClick={() => {
+                openConversation(toast.key);
+                setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+              }}
+              className="flex cursor-pointer items-center gap-2 rounded-2xl bg-slate-900 px-3.5 py-3 text-white shadow-xl dark:bg-slate-100 dark:text-slate-900"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-bold">💬 {toast.title}</p>
+                <p className="truncate text-xs opacity-85">{toast.body}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                }}
+                className="shrink-0 rounded-lg border border-white/40 px-2 py-1 text-xs font-bold dark:border-slate-400"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {feedback && (
         <div
