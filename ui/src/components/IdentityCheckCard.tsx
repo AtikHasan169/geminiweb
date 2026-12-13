@@ -6,6 +6,19 @@ type Method = 'nid-epassport' | 'nid-captcha' | 'brn' | 'mobile' | 'benefit';
 interface ApiError {
   message: string;
   code?: string;
+  status?: number;
+  fallback?: string;
+  recaptcha_site_key?: string;
+  recaptcha_action?: string;
+}
+
+declare global {
+  interface Window {
+    grecaptcha?: {
+      ready: (callback: () => void) => void;
+      execute: (siteKey: string, options: { action: string }) => Promise<string>;
+    };
+  }
 }
 
 const inputClass =
@@ -43,6 +56,12 @@ async function postJson(
     throw {
       message: typeof data.error === 'string' ? data.error : `Request failed (HTTP ${res.status}).`,
       code: typeof data.code === 'string' ? data.code : undefined,
+      status: res.status,
+      fallback: typeof data.fallback === 'string' ? data.fallback : undefined,
+      recaptcha_site_key:
+        typeof data.recaptcha_site_key === 'string' ? data.recaptcha_site_key : undefined,
+      recaptcha_action:
+        typeof data.recaptcha_action === 'string' ? data.recaptcha_action : undefined,
     } as ApiError;
   }
   return data;
@@ -447,26 +466,103 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
 }
 
 
+const recaptchaLoads = new Map<string, Promise<void>>();
+
+function loadRecaptcha(siteKey: string): Promise<void> {
+  const existing = recaptchaLoads.get(siteKey);
+  if (existing) return existing;
+  const loading = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = `https://www.google.com/recaptcha/api.js?render=${encodeURIComponent(siteKey)}`;
+    script.async = true;
+    script.defer = true;
+    script.dataset.neirRecaptcha = siteKey;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('reCAPTCHA script could not load.'));
+    document.head.appendChild(script);
+  });
+  recaptchaLoads.set(siteKey, loading);
+  loading.catch(() => recaptchaLoads.delete(siteKey));
+  return loading;
+}
+
+async function executeNeirRecaptcha(siteKey: string, action: string): Promise<string> {
+  await loadRecaptcha(siteKey);
+  const grecaptcha = window.grecaptcha;
+  if (!grecaptcha) throw new Error('Invisible reCAPTCHA is unavailable in this browser.');
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => reject(new Error('Invisible reCAPTCHA timed out.')),
+      15000,
+    );
+    grecaptcha.ready(() => {
+      window.clearTimeout(timer);
+      resolve();
+    });
+  });
+  const token = await Promise.race([
+    grecaptcha.execute(siteKey, { action }),
+    new Promise<never>((_, reject) =>
+      window.setTimeout(() => reject(new Error('Invisible reCAPTCHA timed out.')), 15000),
+    ),
+  ]);
+  if (!token) throw new Error('Invisible reCAPTCHA returned no token.');
+  return token;
+}
+
 function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
   const [nid, setNid] = useState('');
   const [dob, setDob] = useState('');
   const [mobile, setMobile] = useState('');
   const [running, setRunning] = useState(false);
+  const [stage, setStage] = useState('');
   const [error, setError] = useState<ApiError | null>(null);
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   async function handleCheck() {
     if (running) return;
-    setError(null); setData(null);
+    setError(null); setData(null); setStage('');
     const cleanNid = cleanIdentityNumber(nid);
     if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) { setError({ message: 'NID number must be 10, 13 or 17 digits.' }); return; }
     if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
-    if (!/^01[3-9]\d{8}$/.test(mobile.replace(/[\s-]/g, ''))) { setError({ message: 'Mobile number must be 11 digits starting 01.' }); return; }
+    const cleanMobile = mobile.replace(/[\s-]/g, '');
+    if (!/^01[3-9]\d{8}$/.test(cleanMobile)) { setError({ message: 'Mobile number must be 11 digits starting 01.' }); return; }
+    const body = { nid: cleanNid, dob: dobIso(dob), mobile: cleanMobile };
     setRunning(true);
     try {
-      setData(await postJson('/api/nid/mobile', { nid: cleanNid, dob: dobIso(dob), mobile: mobile.replace(/[\s-]/g, '') }, adminToken));
-    } catch (err) { setError(err as ApiError); } finally { setRunning(false); }
+      setStage('Checking Income Tax…');
+      try {
+        setData(await postJson('/api/nid/mobile', body, adminToken));
+      } catch (err) {
+        const apiError = err as ApiError;
+        if (apiError.status !== 428 || apiError.fallback !== 'neir') throw apiError;
+        if (!apiError.recaptcha_site_key || !apiError.recaptcha_action) {
+          throw { message: 'Income Tax is unavailable and the NEIR fallback details were missing.' } as ApiError;
+        }
+        setStage('Income Tax unavailable. Running invisible NEIR reCAPTCHA…');
+        let token: string;
+        try {
+          token = await executeNeirRecaptcha(apiError.recaptcha_site_key, apiError.recaptcha_action);
+        } catch {
+          throw {
+            message: 'NEIR invisible reCAPTCHA could not run in this browser, so the fallback check was not sent.',
+            code: 'neir_recaptcha_unavailable',
+          } as ApiError;
+        }
+        setStage('Checking with NEIR fallback…');
+        setData(await postJson('/api/nid/mobile', {
+          ...body,
+          fallback: 'neir',
+          neir_recaptcha_token: token,
+          recaptcha_token: token,
+        }, adminToken));
+      }
+    } catch (err) { setError(err as ApiError); } finally { setRunning(false); setStage(''); }
   }
   const ok = data?.success === true;
+  const source = str(data?.source).toLowerCase() === 'neir' ? 'NEIR fallback' : 'Income Tax';
+  const title = ok
+    ? (source === 'NEIR fallback' ? 'Number belongs to this NID' : 'Number belongs to')
+    : 'Not matched / could not verify';
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -477,12 +573,24 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
         <div><label htmlFor="identity-mobile-number" className={labelClass}>Mobile number</label>
           <input id="identity-mobile-number" type="text" inputMode="numeric" autoComplete="off" value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="01XXXXXXXXX" className={inputClass} /></div>
       </div>
+      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-[13px] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#070B12] dark:text-slate-400">
+        <strong className="font-semibold text-slate-900 dark:text-slate-100">NEIR fallback:</strong>{' '}
+        if Income Tax is unavailable, this manual check runs invisible reCAPTCHA and checks the
+        mobile against the NID last 4 digits using the placeholder name{' '}
+        <strong className="font-semibold text-slate-900 dark:text-slate-100">MD. RAHIM UDDIN</strong>.
+        NEIR may send an OTP on success and returns belongs yes/no without the owner name.
+      </div>
       <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
         <ShieldCheck className="h-3.5 w-3.5" />{running ? 'Checking…' : 'Check Number Belongs To'}
       </button>
+      {stage && <p aria-live="polite" className="text-xs font-medium text-slate-600 dark:text-slate-400">{stage}</p>}
       {error && <ErrorBox error={error} />}
-      {data && <ResultPanel ok={ok} title={ok ? 'Number belongs to' : 'Not matched / could not verify'}
-        rows={[['Name', str(data.name)], ['Result', ok ? 'Belongs to this NID' : str(data.error)]]} raw={data} />}
+      {data && <ResultPanel ok={ok} title={title}
+        rows={[
+          ['Source', source],
+          ['Name', str(data.name)],
+          ['Result', ok ? 'Belongs to this NID' : str(data.error)],
+        ]} raw={data} />}
     </div>
   );
 }

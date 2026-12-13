@@ -200,6 +200,22 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /FC Bhata Benefit/);
   assert.match(card, /\/api\/nid\/mobile/);
   assert.match(card, /\/api\/nid\/benefit/);
+  // Number Belongs To shows the NEIR fallback and placeholder name before
+  // checking; only a manual check that receives Income Tax 428 loads and
+  // executes invisible reCAPTCHA v3, then retries with the NEIR fields.
+  assert.match(card, /NEIR fallback:/);
+  assert.match(card, /MD\. RAHIM UDDIN/);
+  assert.match(card, /invisible reCAPTCHA/);
+  assert.match(card, /apiError\.status !== 428/);
+  assert.match(card, /apiError\.fallback !== 'neir'/);
+  assert.match(card, /recaptcha\/api\.js\?render=/);
+  assert.match(card, /grecaptcha\.execute\(siteKey, \{ action \}\)/);
+  assert.match(card, /fallback: 'neir'/);
+  assert.match(card, /neir_recaptcha_token: token/);
+  assert.match(card, /recaptcha_token: token/);
+  assert.match(card, /'NEIR fallback' : 'Income Tax'/);
+  assert.match(card, /\['Source', source\]/);
+  assert.match(card, /returns belongs yes\/no without the owner name/);
   // Bangla digits normalize to English in every NID/BRN input before
   // length validation (e-Passport, captcha, mobile, benefit).
   assert.match(card, /function cleanIdentityNumber/);
