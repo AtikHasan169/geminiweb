@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, ChevronDown, Copy, KeyRound, MapPin, MonitorSmartphone, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, Copy, Footprints, KeyRound, MapPin, MonitorSmartphone, Navigation, RefreshCw } from 'lucide-react';
 
 type SidebarCounts = {
   draftNew: number | null;
@@ -200,6 +200,20 @@ function locationMapsUrl(location: DeviceLocation | null): string | null {
     : null;
 }
 
+// Directions to the device's precise coordinates. Origin is omitted,
+// so Google Maps starts from the Admin's current location ("Your
+// location") and routes to the destination pin, like tapping Start
+// on a shared location.
+function locationDirectionsUrl(
+  location: DeviceLocation | null,
+  travelMode: 'driving' | 'walking',
+): string | null {
+  const coords = locationCoords(location);
+  return coords
+    ? `https://www.google.com/maps/dir/?api=1&destination=${coords.latitude},${coords.longitude}&travelmode=${travelMode}`
+    : null;
+}
+
 function locationLabel(location: DeviceLocation | null): string {
   if (!location) return 'Location not reported';
   if (location.status === 'denied') return 'Location denied';
@@ -269,6 +283,8 @@ function DeviceLocationMap({ device }: { device: DeviceAdmin }) {
   const location = device.lastLocation;
   const embedUrl = locationEmbedUrl(location);
   const mapsUrl = locationMapsUrl(location);
+  const drivingUrl = locationDirectionsUrl(location, 'driving');
+  const walkingUrl = locationDirectionsUrl(location, 'walking');
   const diameter = locationAccuracyDiameterPx(location);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -301,15 +317,41 @@ function DeviceLocationMap({ device }: { device: DeviceAdmin }) {
           </div>
         </div>
         {mapsUrl ? (
-          <a
-            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
-            href={mapsUrl}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <MapPin className="h-3.5 w-3.5" />
-            Open in Google Maps
-          </a>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {drivingUrl ? (
+              <a
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm dark:bg-emerald-500 dark:text-emerald-950"
+                href={drivingUrl}
+                target="_blank"
+                rel="noreferrer"
+                aria-label={`Directions to ${device.name}`}
+              >
+                <Navigation className="h-3.5 w-3.5" />
+                Directions
+              </a>
+            ) : null}
+            {walkingUrl ? (
+              <a
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+                href={walkingUrl}
+                target="_blank"
+                rel="noreferrer"
+                aria-label={`Walking directions to ${device.name}`}
+              >
+                <Footprints className="h-3.5 w-3.5" />
+                Walk
+              </a>
+            ) : null}
+            <a
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+              href={mapsUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <MapPin className="h-3.5 w-3.5" />
+              Open in Google Maps
+            </a>
+          </div>
         ) : null}
       </div>
       {embedUrl ? (

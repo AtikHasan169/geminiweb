@@ -500,4 +500,13 @@ test('Admin Devices expanded card embeds a live location map', () => {
   assert.match(devices, /message\.type === 'device_updated'/);
   // Denied / not-yet-reported devices get a clear placeholder.
   assert.match(devices, /Location permission denied on this device/);
+  // Directions: origin omitted (Admin current location), destination
+  // is the device's precise coordinates, driving + walking choices.
+  assert.match(devices, /google\.com\/maps\/dir\/\?api=1&destination=\$\{coords\.latitude\},\$\{coords\.longitude\}&travelmode=\$\{travelMode\}/);
+  assert.match(devices, /locationDirectionsUrl\(location, 'driving'\)/);
+  assert.match(devices, /locationDirectionsUrl\(location, 'walking'\)/);
+  assert.match(devices, />\s*Directions\s*</);
+  assert.match(devices, />\s*Walk\s*</);
+  assert.doesNotMatch(devices, /maps\/dir\/\?api=1&origin=/);
 });
+
