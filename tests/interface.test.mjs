@@ -643,8 +643,10 @@ test('Admin Device Groups card: new-message popup notifications', () => {
   ]) {
     assert.ok(card.includes(label), label);
   }
-  // No popup for own message or the currently open conversation:
-  // toast only in the not-mine / not-current branch.
-  assert.match(card, /key === currentConvKeyRef\.current/);
-  assert.match(card, /\} else if \(!chat\.mine\) \{\s+\/\/ Popup/);
+  // Own = sender is Admin (never socket chat.mine, which was
+  // sender-relative and suppressed every popup); popup even for
+  // the auto-selected conversation, deduped by message id.
+  assert.match(card, /const own = chat\.senderKind === 'admin'/);
+  assert.match(card, /seenToastIdsRef/);
+  assert.ok(!card.includes('else if (!chat.mine)'));
 });

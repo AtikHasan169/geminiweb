@@ -306,6 +306,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const [attachmentState, setAttachmentState] = useState<
     Record<string, 'loading' | 'error'>>({});
   const [invite, setInvite] = useState<CallInvite | null>(null);
+  const seenToastIdsRef = useRef<Set<string>>(new Set());
   const [toasts, setToasts] = useState<Array<{
     id: string; key: ConvKey; title: string; body: string;
   }>>([]);
@@ -441,8 +442,9 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     }
   }, [request, markConvRead, noteCallState]);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (): Promise<number> => {
     setLoading(true);
+    let unreadTotal = 0;
     try {
       const [groupsRes, devicesRes, publicRes, dmRes] = await Promise.all([
         request('/api/admin/device-groups'),
@@ -452,6 +454,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       ]);
       if (groupsRes.ok) {
         const next = (groupsRes.body.groups as DeviceGroup[]) || [];
+        unreadTotal += next.reduce((sum, g) => sum + (g.unreadCount || 0), 0);
         setGroups(next);
         for (const g of next) noteCallState(`group:${g.id}`, g.call);
         if (Array.isArray(groupsRes.body.iceServers)) {
@@ -466,11 +469,13 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       }
       if (publicRes.ok) {
         const room = publicRes.body.public as PublicRoom;
+        unreadTotal += room?.unreadCount || 0;
         setPublicRoom(room);
         noteCallState('public', room?.call);
       }
       if (dmRes.ok) {
         const convs = (dmRes.body.conversations as DmConversation[]) || [];
+        unreadTotal += convs.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
         setDmConversations(convs);
         for (const c of convs) {
           if (c.peer.deviceId) noteCallState(`dm:${c.peer.deviceId}`, c.call);
@@ -484,6 +489,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     } finally {
       setLoading(false);
     }
+    return unreadTotal;
   }, [request, noteCallState]);
 
   useEffect(() => { void loadAll(); }, [loadAll]);
@@ -911,6 +917,8 @@ const ringBeep = useCallback(() => {
     let reconnectTimer: number | null = null;
     let backoffMs = 1000;
     let stopped = false;
+    let authedOnce = false;
+    let authTimer: number | null = null;
     const connect = () => {
       if (stopped) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -921,6 +929,12 @@ const ringBeep = useCallback(() => {
         return;
       }
       socketRef.current = socket;
+      // Connecting/auth hang guard (10s), same as panel.
+      authTimer = window.setTimeout(() => {
+        if (socketRef.current === socket) {
+          try { socket?.close(); } catch { /* ignore */ }
+        }
+      }, 10000);
       socket.onopen = () => {
         socket?.send(JSON.stringify({ type: 'auth', role: 'admin', token: adminToken || '' }));
       };
@@ -934,8 +948,26 @@ const ringBeep = useCallback(() => {
         const type = String(message.type || '');
         if (type === 'auth_ok') {
           backoffMs = 1000;
+          if (authTimer !== null) window.clearTimeout(authTimer);
           setSocketReady(true);
-          void loadAll();
+          const reconnected = authedOnce;
+          authedOnce = true;
+          void loadAll().then((total) => {
+            // Offline sync summary popup after reconnect.
+            if (reconnected && total > 0) {
+              showMessageToast({
+                id: `unread-sync-${Date.now()}`,
+                kind: 'text', conversationType: 'public',
+                conversationId: 'public', groupId: null,
+                senderKind: 'device', senderDeviceId: null,
+                senderName: 'Messages', replyToId: null,
+                text: `${total} unread message(s) — tap to open`,
+                mimeType: null, durationMs: null, sizeBytes: null,
+                readBy: [], playedBy: [], readCount: 0,
+                createdAt: new Date().toISOString(), expiresAt: '',
+              }, 'public');
+            }
+          });
         } else if (type === 'auth_error') {
           stopped = true;
           try { socket?.close(); } catch { /* ignore */ }
@@ -958,14 +990,23 @@ const ringBeep = useCallback(() => {
           const chat = message.message as ChatMessage;
           if (!chat) return;
           const key = convKeyOfMessage(chat);
+          // Own = sender is Admin. Never trust chat.mine on a
+          // socket broadcast: older servers sent the sender-relative
+          // view (mine:true) to every recipient, suppressing popups.
+          const own = chat.senderKind === 'admin';
+          const normalized = { ...chat, mine: own };
           if (key && key === currentConvKeyRef.current) {
             setMessages((prev) => (prev.some((m) => m.id === chat.id)
-              ? prev : [...prev, chat]));
-            if (!chat.mine) void markConvRead(key);
-          } else if (!chat.mine) {
-            // Popup + bump unread badges from the server truth.
-            if (key) showMessageToast(chat, key);
-            void loadAll();
+              ? prev : [...prev, normalized]));
+            if (!own) void markConvRead(key);
+          }
+          if (!own && key && !seenToastIdsRef.current.has(chat.id)) {
+            // Popup even for the selected conversation: the Admin
+            // card auto-selects the first group/DM and may be
+            // scrolled out of view, so selected != seen.
+            seenToastIdsRef.current.add(chat.id);
+            showMessageToast(normalized, key);
+            if (key !== currentConvKeyRef.current) void loadAll();
           }
         } else if (type === 'chat_message_deleted' || type === 'voice_message_deleted'
           || type === 'attachment_message_deleted' || type === 'location_message_deleted') {
@@ -1115,6 +1156,7 @@ const ringBeep = useCallback(() => {
         }
       };
       socket.onclose = () => {
+        if (authTimer !== null) window.clearTimeout(authTimer);
         setSocketReady(false);
         if (socketRef.current === socket) socketRef.current = null;
         socket = null;
@@ -1129,14 +1171,31 @@ const ringBeep = useCallback(() => {
       if (stopped || reconnectTimer !== null) return;
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
-        backoffMs = Math.min(backoffMs * 2, 30000);
+        backoffMs = Math.min(backoffMs * 2, 15000);
         connect();
-      }, backoffMs);
+      }, backoffMs + Math.floor(Math.random() * 250));
     };
     connect();
+    const wake = () => {
+      if (stopped) return;
+      if (socket && (socket.readyState === WebSocket.OPEN
+        || socket.readyState === WebSocket.CONNECTING)) return;
+      backoffMs = 1000;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    };
+    const onVisible = () => { if (!document.hidden) wake(); };
+    window.addEventListener('online', wake);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       stopped = true;
+      window.removeEventListener('online', wake);
+      document.removeEventListener('visibilitychange', onVisible);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (authTimer !== null) window.clearTimeout(authTimer);
       try { socket?.close(); } catch { /* ignore */ }
     };
   }, [adminToken, closePeer, ensurePeer, handleInvite, loadAll, markConvRead,
@@ -1485,25 +1544,7 @@ const ringBeep = useCallback(() => {
     }
   }
 
-  // Inline photo previews: load image attachments (authenticated
-  // blob) as they appear, one at a time so a long history does not
-  // fire a burst of downloads.
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      for (const message of messages) {
-        if (cancelled) return;
-        if (message.kind === 'attachment' && isImageAttachment(message)
-          && !attachmentUrlsRef.current[message.id]
-          && !attachmentLoadingRef.current.has(message.id)) {
-          // eslint-disable-next-line no-await-in-loop
-          await loadAttachmentImage(message);
-        }
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages]);
+  // Lazy photo: metadata only in list; bytes load on tap.
 
   async function startRecording() {
     if (!currentConvKeyRef.current || recordingMs !== null || sendingVoice) return;
@@ -2191,7 +2232,7 @@ const ringBeep = useCallback(() => {
       </div>
 
       {toasts.length > 0 && (
-        <div className="fixed right-3 top-3 z-50 flex w-[min(360px,calc(100vw-24px))] flex-col gap-2">
+        <div className="fixed right-3 top-3 z-[2147483000] flex w-[min(360px,calc(100vw-24px))] flex-col gap-2">
           {toasts.map((toast) => (
             <div
               key={toast.id}

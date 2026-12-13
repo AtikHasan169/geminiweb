@@ -225,6 +225,7 @@ test('DM attachment stays private; Public location needs active device', async (
     { type: 'public' }, pub.payload.message.id, as('dev-b'))).status, 200);
   const devB = collections.bookmarklet_devices.docs.get('dev-b');
   devB.status = 'off';
+  service.invalidateCache('bookmarklet_devices');
   assert.equal((await service.getMessageAttachment(
     { type: 'public' }, pub.payload.message.id, as('dev-b'))).status, 403);
   const pubLoc = await service.createMessage({ type: 'public' }, ADMIN,
@@ -350,6 +351,8 @@ test('retention prune, conversation cap, no-secret refusal', async () => {
   // Expire it: list prunes it and download 404s.
   const stored = collections.device_voice_messages.docs.get(sent.payload.message.id);
   stored.expiresAt = new Date(Date.now() - 1000).toISOString();
+  service.invalidateCache('device_voice_messages');
+  await service.flushPersistence();
   assert.equal((await service.getMessageAttachment(
     ref, sent.payload.message.id, as('dev-a'))).status, 404);
   const list = await service.listMessages(ref, as('dev-a'));
@@ -367,7 +370,9 @@ test('retention prune, conversation cap, no-secret refusal', async () => {
       expiresAt: new Date(Date.now() + 86400_000).toISOString(),
     });
   }
+  service.invalidateCache('device_voice_messages');
   assert.equal((await service.createMessage(ref, ADMIN, pngBody())).status, 200);
+  await service.flushPersistence();
   assert.equal(collections.device_voice_messages.docs.size,
     GROUP_LIMITS.messageMaxPerConversation);
   assert.ok(!collections.device_voice_messages.docs.has('seed-0'));

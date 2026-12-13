@@ -108,6 +108,9 @@ import {
   chatMessagesMarkRead,
   chatPublicGet,
   chatUnreadSummary,
+  chatWarmCache,
+  chatFlushPersistence,
+  chatInvalidateCache,
   deviceGroupAuthorizeCall,
   deviceGroupGet,
   deviceGroupsAdminAddMember,
@@ -161,7 +164,10 @@ const deviceSocketHub = createDeviceSocketHub({
   },
 });
 setDeviceLiveHooks({
-  onChange: (evt) => deviceSocketHub.handleDeviceChange(evt),
+  onChange: (evt) => {
+    chatInvalidateCache('bookmarklet_devices');
+    deviceSocketHub.handleDeviceChange(evt);
+  },
   isOnline: (id, lastSeenAt) => deviceSocketHub.isOnline(id, lastSeenAt),
 });
 setDeviceGroupLiveHooks({
@@ -2305,6 +2311,18 @@ server.on('upgrade', (req, socket, head) => {
     try { socket.destroy(); } catch { /* ignore */ }
   }
 });
+// Redeploy/startup: download chat data from Mongo into RAM before
+// serving; background queue syncs new data back. Bounded timeout.
+try {
+  const warmed = await Promise.race([
+    chatWarmCache(),
+    new Promise((resolve) => setTimeout(() => resolve(null), 15000)),
+  ]);
+  console.log('[geminiweb] chat RAM cache warm:',
+    warmed ? JSON.stringify(warmed.counts) : 'timeout/unavailable');
+} catch {
+  console.log('[geminiweb] chat RAM cache warm failed; lazy load');
+}
 server.listen(PORT, () => {
   console.log(`[geminiweb] listening on :${PORT} (backend ${BACKEND_VERSION})`);
   // Cold-load cookie + usage state from MongoDB into memory, and start
@@ -2331,7 +2349,7 @@ function shutdown(signal) {
   server.close(async () => {
     try {
       await Promise.race([
-        Promise.all([usage.flushPersist(), flushCookieWrites(), finalSnapshot]),
+        Promise.all([usage.flushPersist(), flushCookieWrites(), finalSnapshot, chatFlushPersistence(3500)]),
         new Promise((r) => setTimeout(r, 4000)),
       ]);
     } catch { /* ignore */ }

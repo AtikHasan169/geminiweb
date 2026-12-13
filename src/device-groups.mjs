@@ -362,7 +362,7 @@ export function createDeviceGroupService(options = {}) {
     return secrets;
   }
 
-  async function collection(name) {
+  async function rawCollection(name) {
     if (options.collections && options.collections[name]) {
       return options.collections[name];
     }
@@ -370,6 +370,224 @@ export function createDeviceGroupService(options = {}) {
       return options.getCollection(name);
     }
     return getMongoCollection(name, env);
+  }
+
+  // ---- RAM cache + background Mongo persistence -------------------
+  // Startup/redeploy: warmCache() downloads groups/messages/devices
+  // from Mongo into RAM before serving (server.mjs awaits it with a
+  // timeout). Reads then serve from RAM; writes update RAM at once
+  // (message docs stay encrypted blobs exactly as in Mongo) and a
+  // sequential background queue syncs them back with retry.
+  // flushPersistence() drains the queue (shutdown/tests). Devices
+  // are also written by the devices service, so that cache
+  // refreshes from Mongo every 15s; groups/messages are written
+  // only here, so RAM stays authoritative after load.
+  const cacheByName = new Map();
+  const persistQueue = [];
+  let persistRunning = false;
+  let persistWaiters = [];
+  function schedulePersist(op) {
+    persistQueue.push(op);
+    void runPersistQueue();
+  }
+  async function runPersistQueue() {
+    if (persistRunning) return;
+    persistRunning = true;
+    while (persistQueue.length) {
+      const op = persistQueue[0];
+      let done = false;
+      for (let attempt = 0; attempt < 8 && !done; attempt += 1) {
+        try { await op(); done = true; } catch {
+          if (attempt < 7) {
+            await new Promise((r) => setTimeout(
+              r, Math.min(5000, 250 * 2 ** attempt)));
+          }
+        }
+      }
+      // After 8 failures keep the op queued for the next flush /
+      // write instead of dropping it (no silent data loss).
+      if (!done) break;
+      persistQueue.shift();
+    }
+    persistRunning = false;
+    const waiters = persistWaiters;
+    persistWaiters = [];
+    for (const resolve of waiters) resolve(persistQueue.length === 0);
+  }
+  async function flushPersistence(timeoutMs = 4000) {
+    void runPersistQueue();
+    if (!persistQueue.length && !persistRunning) return true;
+    return Promise.race([
+      new Promise((resolve) => persistWaiters.push(resolve)),
+      new Promise((resolve) => setTimeout(
+        () => resolve(persistQueue.length === 0), timeoutMs)),
+    ]);
+  }
+  const cloneDoc = (doc) => (doc ? structuredClone(doc) : doc);
+  const matchesQuery = (doc, query) => Object.entries(query || {})
+    .every(([k, v]) => doc[k] === v);
+  function cachedCollection(name, real) {
+    let entry = cacheByName.get(name);
+    if (entry) { entry.real = real; return entry.api; }
+    entry = {
+      real, docs: new Map(), loaded: false, loadPromise: null,
+      indexGroup: new Map(), indexConversation: new Map(),
+      loadedAt: 0,
+      refreshMs: name === DEVICE_COLLECTION ? 15000 : Infinity,
+    };
+    entry.load = async (force = false) => {
+      if (entry.loadPromise) return entry.loadPromise;
+      if (entry.loaded && !force
+        && Date.now() - entry.loadedAt < entry.refreshMs) return true;
+      entry.loadPromise = (async () => {
+        const docs = await entry.real.find({}).toArray();
+        // Refresh must not drop not-yet-persisted RAM writes:
+        // keep cached docs whose persist op is still queued by
+        // merging Mongo under RAM for groups/messages; devices
+        // (externally written) take Mongo as truth.
+        const next = new Map(docs.map((d) => [d._id, cloneDoc(d)]));
+        if (name !== DEVICE_COLLECTION && entry.loaded) {
+          for (const [id, doc] of entry.docs) {
+            if (!next.has(id)) next.set(id, doc);
+          }
+        }
+        entry.docs = next;
+        entry.reindex();
+        entry.loaded = true;
+        entry.loadedAt = Date.now();
+        return true;
+      })();
+      try { return await entry.loadPromise; } finally {
+        entry.loadPromise = null;
+      }
+    };
+    entry.reindex = () => {
+      entry.indexGroup = new Map();
+      entry.indexConversation = new Map();
+      for (const doc of entry.docs.values()) {
+        if (doc.groupId) {
+          if (!entry.indexGroup.has(doc.groupId)) {
+            entry.indexGroup.set(doc.groupId, new Set());
+          }
+          entry.indexGroup.get(doc.groupId).add(doc._id);
+        }
+        if (doc.conversationId) {
+          if (!entry.indexConversation.has(doc.conversationId)) {
+            entry.indexConversation.set(doc.conversationId, new Set());
+          }
+          entry.indexConversation.get(doc.conversationId).add(doc._id);
+        }
+      }
+    };
+    entry.indexAdd = (doc) => {
+      for (const [field, index] of [['groupId', entry.indexGroup],
+        ['conversationId', entry.indexConversation]]) {
+        if (!doc[field]) continue;
+        if (!index.has(doc[field])) index.set(doc[field], new Set());
+        index.get(doc[field]).add(doc._id);
+      }
+    };
+    entry.indexRemove = (doc) => {
+      for (const [field, index] of [['groupId', entry.indexGroup],
+        ['conversationId', entry.indexConversation]]) {
+        const set = doc[field] && index.get(doc[field]);
+        if (set) set.delete(doc._id);
+      }
+    };
+    entry.api = {
+      find(query = {}) {
+        return {
+          toArray: async () => {
+            await entry.load();
+            // RAM indexes: conversation/group queries never scan
+            // every message; _id is the primary Map.
+            let rows;
+            if (query && query._id !== undefined) {
+              const doc = entry.docs.get(query._id);
+              rows = doc ? [doc] : [];
+            } else if (query && query.conversationId !== undefined) {
+              rows = [...(entry.indexConversation
+                .get(query.conversationId) || [])]
+                .map((id) => entry.docs.get(id)).filter(Boolean);
+            } else if (query && query.groupId !== undefined) {
+              rows = [...(entry.indexGroup.get(query.groupId) || [])]
+                .map((id) => entry.docs.get(id)).filter(Boolean);
+            } else {
+              rows = [...entry.docs.values()];
+            }
+            return rows.filter((d) => matchesQuery(d, query)).map(cloneDoc);
+          },
+        };
+      },
+      async findOne(query = {}) {
+        await entry.load();
+        const doc = query && query._id !== undefined
+          ? entry.docs.get(query._id)
+          : [...entry.docs.values()].find((d) => matchesQuery(d, query));
+        return doc && matchesQuery(doc, query) ? cloneDoc(doc) : null;
+      },
+      async insertOne(doc) {
+        await entry.load();
+        entry.docs.set(doc._id, cloneDoc(doc));
+        entry.indexAdd(doc);
+        const snapshot = cloneDoc(doc);
+        schedulePersist(() => entry.real.insertOne(snapshot));
+        return { insertedId: doc._id };
+      },
+      async updateOne(query, update) {
+        await entry.load();
+        const doc = [...entry.docs.values()]
+          .find((d) => matchesQuery(d, query));
+        if (doc && update && update.$set) {
+          Object.assign(doc, cloneDoc(update.$set));
+        }
+        const q = cloneDoc(query); const u = cloneDoc(update);
+        schedulePersist(() => entry.real.updateOne(q, u));
+        return { matchedCount: doc ? 1 : 0, modifiedCount: doc ? 1 : 0 };
+      },
+      async deleteOne(query) {
+        await entry.load();
+        const doc = [...entry.docs.values()]
+          .find((d) => matchesQuery(d, query));
+        if (doc) { entry.indexRemove(doc); entry.docs.delete(doc._id); }
+        const q = cloneDoc(query);
+        schedulePersist(() => entry.real.deleteOne(q));
+        return { deletedCount: doc ? 1 : 0 };
+      },
+    };
+    cacheByName.set(name, entry);
+    return entry.api;
+  }
+  async function collection(name) {
+    const real = await rawCollection(name);
+    return real ? cachedCollection(name, real) : real;
+  }
+  async function warmCache() {
+    const names = [GROUP_COLLECTION, VOICE_MESSAGE_COLLECTION,
+      DEVICE_COLLECTION];
+    const counts = {};
+    for (const name of names) {
+      const real = await rawCollection(name);
+      if (!real) return { ok: false, counts };
+      const api = cachedCollection(name, real);
+      await cacheByName.get(name).load(true);
+      counts[name] = cacheByName.get(name).docs.size;
+      void api;
+    }
+    return { ok: true, counts };
+  }
+  function invalidateCache(name) {
+    const entry = cacheByName.get(name);
+    if (entry) { entry.loaded = false; entry.loadedAt = 0; }
+  }
+  function cacheStats() {
+    const stats = { pendingWrites: persistQueue.length, collections: {} };
+    for (const [name, entry] of cacheByName) {
+      stats.collections[name] = {
+        loaded: entry.loaded, docs: entry.docs.size,
+      };
+    }
+    return stats;
   }
 
   async function withStore(fn) {
@@ -1219,7 +1437,17 @@ export function createDeviceGroupService(options = {}) {
       await store.voice.insertOne(doc);
       await pruneConversation(store, conv);
       const message = messageView(doc, actor);
-      emitChat('chat_message_created', conv, { message });
+      // Broadcast view must be actor-neutral: messageView(doc, actor)
+      // sets mine/read/played relative to the SENDER, and sending
+      // that object to every recipient made panel/Admin treat each
+      // incoming message as their own and suppress the popup.
+      const broadcastMessage = messageView(doc);
+      // Minimal socket payload: read/played rosters and expiry
+      // are list/read-state data, not needed for popup/render.
+      delete broadcastMessage.readBy;
+      delete broadcastMessage.playedBy;
+      delete broadcastMessage.expiresAt;
+      emitChat('chat_message_created', conv, { message: broadcastMessage });
       if (conv.type === 'group' && kind === 'voice') {
         // Legacy event for panels that only know group voice.
         emit({
@@ -1227,7 +1455,7 @@ export function createDeviceGroupService(options = {}) {
           groupId: conv.id,
           groupName: conv.name,
           memberDeviceIds: conv.memberDeviceIds,
-          message,
+          message: broadcastMessage,
         });
       }
       return result(200, { ok: true, message });
@@ -1404,6 +1632,10 @@ export function createDeviceGroupService(options = {}) {
   // Legacy group-voice surface (unchanged contract).
   const groupRef = (groupId) => ({ type: 'group', id: groupId });
   return {
+    warmCache,
+    flushPersistence,
+    invalidateCache,
+    cacheStats,
     adminListGroups,
     adminCreateGroup,
     adminPatchGroup,
@@ -1450,6 +1682,11 @@ const defaultService = createDeviceGroupService({
   isDeviceOnline: (id, lastSeenAt) => (liveHooks.isDeviceOnline
     ? liveHooks.isDeviceOnline(id, lastSeenAt) : null),
 });
+export const chatWarmCache = () => defaultService.warmCache();
+export const chatFlushPersistence = (timeoutMs) => (
+  defaultService.flushPersistence(timeoutMs));
+export const chatInvalidateCache = (name) => defaultService.invalidateCache(name);
+export const chatCacheStats = () => defaultService.cacheStats();
 export const deviceGroupsAdminList = () => defaultService.adminListGroups();
 export const deviceGroupsAdminCreate = (body) => defaultService.adminCreateGroup(body);
 export const deviceGroupsAdminPatch = (id, body) => defaultService.adminPatchGroup(id, body);

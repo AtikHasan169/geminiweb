@@ -174,6 +174,8 @@ test('voice messages: encrypted at rest, member-only, reply, delete rules', asyn
   assert.equal(message.mimeType, 'audio/webm');
   assert.ok(!('audioBase64' in message) && !('audioBlob' in message));
 
+  // Background persistence: flush drains the Mongo write queue.
+  assert.equal(await service.flushPersistence(), true);
   // Stored audio is encrypted: neither plaintext nor its base64 form.
   const stored = [...collections.device_voice_messages.docs.values()][0];
   assert.ok(!stored.audioBlob.includes(AUDIO_B64));
@@ -203,6 +205,12 @@ test('voice messages: encrypted at rest, member-only, reply, delete rules', asyn
   const evt = events.filter((e) => e.kind === 'voice_message_created').at(-1);
   assert.deepEqual(evt.memberDeviceIds, ['dev-a', 'dev-b']);
   assert.ok(!JSON.stringify(evt).includes(AUDIO_B64));
+  // Broadcast view is actor-neutral: sender-relative mine:true sent
+  // to recipients made clients suppress new-message popups.
+  assert.equal(adminMsg.payload.message.mine, true);
+  assert.equal(evt.message.mine, undefined);
+  const chatEvt = events.filter((e) => e.kind === 'chat_message_created').at(-1);
+  assert.equal(chatEvt.message.mine, undefined);
 
   // Only sender or Admin deletes.
   assert.equal((await service.deleteVoiceMessage(groupId, message.id, asB)).status, 403);
@@ -593,4 +601,45 @@ test('HTTP routes: group endpoints require Admin or device auth', async () => {
     child.kill('SIGKILL');
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('RAM cache: warm load, background persist, restart reload', async () => {
+  const { service, seedDevice, collections, events } = makeWorld();
+  await seedDevice('dev-a', 'Rahim tablet');
+  await seedDevice('dev-b', 'Karim phone');
+  const warm = await service.warmCache();
+  assert.equal(warm.ok, true);
+  assert.equal(warm.counts.bookmarklet_devices, 2);
+  const { payload } = await service.adminCreateGroup({
+    name: 'Cache Team', memberDeviceIds: ['dev-a', 'dev-b'],
+  });
+  const asA = { kind: 'device', deviceId: 'dev-a', deviceName: 'Rahim tablet' };
+  const sent = await service.createMessage(
+    { type: 'group', id: payload.group.id }, asA,
+    { kind: 'text', text: 'ram first' });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.payload.message.mine, true);
+  // Broadcast is actor-neutral (popup suppression root cause).
+  const evt = events.filter((e) => e.kind === 'chat_message_created').at(-1);
+  assert.equal(evt.message.mine, undefined);
+  // Readable from RAM immediately; Mongo after background flush.
+  const list = await service.listMessages(
+    { type: 'group', id: payload.group.id },
+    { kind: 'device', deviceId: 'dev-b' }, {});
+  assert.equal(list.payload.messages.at(-1).text, 'ram first');
+  assert.equal(await service.flushPersistence(), true);
+  assert.equal(service.cacheStats().pendingWrites, 0);
+  assert.equal(collections.device_voice_messages.docs.size, 1);
+  // Simulated redeploy: fresh service over same Mongo collections
+  // warms RAM from Mongo and serves the message.
+  const restarted = createDeviceGroupService({
+    collections, env: { SESSION_SECRET: 'group-test-secret' },
+  });
+  const warm2 = await restarted.warmCache();
+  assert.equal(warm2.ok, true);
+  assert.equal(warm2.counts.device_voice_messages, 1);
+  const list2 = await restarted.listMessages(
+    { type: 'group', id: payload.group.id },
+    { kind: 'device', deviceId: 'dev-b' }, {});
+  assert.equal(list2.payload.messages.at(-1).text, 'ram first');
 });
