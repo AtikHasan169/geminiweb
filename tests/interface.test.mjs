@@ -216,6 +216,15 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /'NEIR fallback' : 'Income Tax'/);
   assert.match(card, /\['Source', source\]/);
   assert.match(card, /returns belongs yes\/no without the owner name/);
+  // reCAPTCHA failure keeps the sanitized browser detail, retries the
+  // script load once via recaptcha.net, and offers the Open NEIR path
+  // instead of claiming token generation works on this hostname.
+  assert.match(card, /sanitizeRecaptchaError/);
+  assert.match(card, /Browser detail:/);
+  assert.match(card, /www\.recaptcha\.net/);
+  assert.match(card, /bound to the NEIR domain/);
+  assert.match(card, /Open NEIR/);
+  assert.match(card, /https:\/\/neir\.btrc\.gov\.bd\//);
   // Bangla digits normalize to English in every NID/BRN input before
   // length validation (e-Passport, captcha, mobile, benefit).
   assert.match(card, /function cleanIdentityNumber/);
