@@ -469,5 +469,13 @@ test('Admin Devices shows last location with map link and denied state', () => {
   assert.match(devices, /Location denied/);
   assert.match(devices, /Location unavailable/);
   assert.match(devices, /google\.com\/maps\?q=/);
-  assert.match(devices, /Open map/);
+  // Summary coordinates are a clickable Google Maps link outside the
+  // expand toggle button (no nested interactive elements).
+  assert.match(devices, /aria-label=\{`Open location/);
+  assert.match(devices, /locationLabel\(device\.lastLocation\)\.replace\(\/\^Location \/, ''\)/);
+  // Expanded card shows a clear map button near location/time/accuracy,
+  // before the stat tiles, not buried in collapsible user info.
+  assert.match(devices, /Open in Google Maps/);
+  assert.ok(devices.indexOf('Open in Google Maps') < devices.indexOf('Compact stat tiles'));
+  assert.doesNotMatch(devices, />\s*Open map\s*</);
 });

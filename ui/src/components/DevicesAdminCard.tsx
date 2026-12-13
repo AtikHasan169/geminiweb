@@ -186,16 +186,29 @@ function signedCountsLine(counts: SidebarCounts | null): string {
 }
 
 
+function locationCoords(location: DeviceLocation | null): { latitude: number; longitude: number } | null {
+  if (!location || location.status !== 'granted'
+      || typeof location.latitude !== 'number'
+      || typeof location.longitude !== 'number') return null;
+  return { latitude: location.latitude, longitude: location.longitude };
+}
+
+function locationMapsUrl(location: DeviceLocation | null): string | null {
+  const coords = locationCoords(location);
+  return coords
+    ? `https://www.google.com/maps?q=${coords.latitude},${coords.longitude}`
+    : null;
+}
+
 function locationLabel(location: DeviceLocation | null): string {
   if (!location) return 'Location not reported';
   if (location.status === 'denied') return 'Location denied';
   if (location.status === 'timeout') return 'Location timed out';
-  if (location.status !== 'granted'
-      || typeof location.latitude !== 'number'
-      || typeof location.longitude !== 'number') return 'Location unavailable';
+  const coords = locationCoords(location);
+  if (!coords) return 'Location unavailable';
   const accuracy = typeof location.accuracy === 'number'
     ? ` (±${Math.round(location.accuracy)} m)` : '';
-  return `Location ${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}${accuracy}`;
+  return `Location ${coords.latitude.toFixed(6)}, ${coords.longitude.toFixed(6)}${accuracy}`;
 }
 
 function agoLabel(seconds: number | null): string {
@@ -827,11 +840,26 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       Today {device.todayWork} · Total {device.counts.work}
                       {' · '}Expires {device.expiresAt ? formatDate(device.expiresAt) : 'never'}
                       {' · '}Last seen {agoLabel(device.lastSeenAgoSeconds)}
-                      {' · '}{locationLabel(device.lastLocation)}
                     </span>
                   </span>
                   <ChevronDown className={`mt-1 h-4 w-4 shrink-0 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
                 </button>
+                <div className="px-3.5 pb-3 text-xs leading-relaxed break-words text-slate-500 tabular-nums sm:px-4 dark:text-slate-400">
+                  {locationMapsUrl(device.lastLocation) ? (
+                    <>
+                      Location{' '}
+                      <a
+                        className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
+                        href={locationMapsUrl(device.lastLocation) || undefined}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Open location ${locationLabel(device.lastLocation)} in Google Maps`}
+                      >
+                        {locationLabel(device.lastLocation).replace(/^Location /, '')}
+                      </a>
+                    </>
+                  ) : locationLabel(device.lastLocation)}
+                </div>
                 {expanded && (
                 <div className="space-y-4 px-3.5 pb-4 sm:px-4">
                   {/* Header: name, account, status, key */}
@@ -860,6 +888,37 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                         {device.online ? 'Online' : 'Offline'} · {agoLabel(device.lastSeenAgoSeconds)}
                       </span>
                     </div>
+                  </div>
+
+                  {/* Last location — prominent, with map action */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">Last location</div>
+                      <div className="mt-0.5 text-xs font-medium break-words text-slate-700 tabular-nums dark:text-slate-200">
+                        {locationMapsUrl(device.lastLocation) ? (
+                          <a
+                            className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
+                            href={locationMapsUrl(device.lastLocation) || undefined}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {locationLabel(device.lastLocation)}
+                          </a>
+                        ) : locationLabel(device.lastLocation)}
+                        {device.lastLocation?.timestamp
+                          ? ` · ${formatDate(device.lastLocation.timestamp)}` : ''}
+                      </div>
+                    </div>
+                    {locationMapsUrl(device.lastLocation) ? (
+                      <a
+                        className="inline-flex min-h-[44px] shrink-0 items-center rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+                        href={locationMapsUrl(device.lastLocation) || undefined}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Open in Google Maps
+                      </a>
+                    ) : null}
                   </div>
 
                   {/* Compact stat tiles */}
@@ -917,29 +976,6 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                       </div>
                     ))}
                   </dl>
-                  <div className="mt-3 min-w-0">
-                    <div className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">Last location</div>
-                    <div className="mt-0.5 font-medium break-words text-slate-700 tabular-nums dark:text-slate-200">
-                      {locationLabel(device.lastLocation)}
-                      {device.lastLocation?.timestamp
-                        ? ` · ${formatDate(device.lastLocation.timestamp)}` : ''}
-                      {device.lastLocation?.status === 'granted'
-                        && typeof device.lastLocation.latitude === 'number'
-                        && typeof device.lastLocation.longitude === 'number' ? (
-                        <>
-                          {' · '}
-                          <a
-                            className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
-                            href={`https://www.google.com/maps?q=${device.lastLocation.latitude},${device.lastLocation.longitude}`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            Open map
-                          </a>
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
                     </div>
                   </details>
 
