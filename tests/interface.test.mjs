@@ -479,3 +479,25 @@ test('Admin Devices shows last location with map link and denied state', () => {
   assert.ok(devices.indexOf('Open in Google Maps') < devices.indexOf('Compact stat tiles'));
   assert.doesNotMatch(devices, />\s*Open map\s*</);
 });
+
+test('Admin Devices expanded card embeds a live location map', () => {
+  const devices = read('ui', 'src', 'components', 'DevicesAdminCard.tsx');
+  // Google share location style: embedded map (no API key), centred
+  // marker dot, accuracy circle scaled to the zoom, last-updated
+  // label, and the Open in Google Maps action.
+  assert.match(devices, /function DeviceLocationMap/);
+  assert.match(devices, /maps\.google\.com\/maps\?q=/);
+  assert.match(devices, /output=embed/);
+  assert.match(devices, /Live location/);
+  assert.match(devices, /Last updated/);
+  assert.match(devices, /locationAccuracyDiameterPx/);
+  assert.match(devices, /border-blue-500\/70 bg-blue-500\/15/);
+  assert.match(devices, /title=\{`Live location map for/);
+  // Map sits in the expanded card before the stat tiles, and socket
+  // device_updated merges in place so a new location recentres the
+  // map without a page reload.
+  assert.ok(devices.indexOf('<DeviceLocationMap') < devices.indexOf('Compact stat tiles'));
+  assert.match(devices, /message\.type === 'device_updated'/);
+  // Denied / not-yet-reported devices get a clear placeholder.
+  assert.match(devices, /Location permission denied on this device/);
+});

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, ChevronDown, Copy, KeyRound, MonitorSmartphone, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, Copy, KeyRound, MapPin, MonitorSmartphone, RefreshCw } from 'lucide-react';
 
 type SidebarCounts = {
   draftNew: number | null;
@@ -209,6 +209,140 @@ function locationLabel(location: DeviceLocation | null): string {
   const accuracy = typeof location.accuracy === 'number'
     ? ` (±${Math.round(location.accuracy)} m)` : '';
   return `Location ${coords.latitude.toFixed(6)}, ${coords.longitude.toFixed(6)}${accuracy}`;
+}
+
+// Embedded map (Google Maps embed, no API key): the pin is centred
+// by the embed, and the accuracy circle is drawn over the centre at
+// the scale of the chosen zoom, like Google share location. Zoom is
+// picked from the GPS accuracy so the circle stays readable: a
+// tighter fix zooms closer, a loose fix zooms out.
+function locationMapZoom(location: DeviceLocation | null): number {
+  const accuracy = typeof location?.accuracy === 'number' && location.accuracy > 0
+    ? location.accuracy : 50;
+  if (accuracy <= 15) return 19;
+  if (accuracy <= 40) return 18;
+  if (accuracy <= 90) return 17;
+  if (accuracy <= 200) return 16;
+  if (accuracy <= 450) return 15;
+  if (accuracy <= 1000) return 14;
+  return 13;
+}
+
+function locationEmbedUrl(location: DeviceLocation | null): string | null {
+  const coords = locationCoords(location);
+  if (!coords) return null;
+  return `https://maps.google.com/maps?q=${coords.latitude},${coords.longitude}`
+    + `&z=${locationMapZoom(location)}&output=embed`;
+}
+
+// Diameter in CSS pixels of the accuracy circle at the embed zoom:
+// metres-per-pixel at the equator is 156543.03392 / 2^zoom, scaled by
+// cos(latitude). Clamped so a very tight/loose fix stays visible
+// without covering the whole map.
+function locationAccuracyDiameterPx(location: DeviceLocation | null): number | null {
+  const coords = locationCoords(location);
+  if (!coords || typeof location?.accuracy !== 'number' || location.accuracy <= 0) return null;
+  const metresPerPixel = (156543.03392 * Math.cos((coords.latitude * Math.PI) / 180))
+    / 2 ** locationMapZoom(location);
+  const diameter = (2 * location.accuracy) / metresPerPixel;
+  return Math.round(Math.min(260, Math.max(28, diameter)));
+}
+
+function locationUpdatedLabel(timestamp: string | null | undefined, nowMs: number): string {
+  if (!timestamp) return 'Last updated —';
+  const at = new Date(timestamp).getTime();
+  if (Number.isNaN(at)) return 'Last updated —';
+  const seconds = Math.max(0, Math.floor((nowMs - at) / 1000));
+  if (seconds < 60) return 'Last updated just now';
+  if (seconds < 3600) return `Last updated ${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `Last updated ${Math.floor(seconds / 3600)}h ago`;
+  return `Last updated ${Math.floor(seconds / 86400)}d ago`;
+}
+
+// Google-share-location style map for one device. The device list is
+// already merged in place from the admin socket (device_updated), so
+// a new location report re-renders this card with new coordinates:
+// the iframe src changes and the map recentres without a page reload,
+// while unrelated socket updates keep the same src and do not reload
+// the map. The "last updated" label ticks on its own timer.
+function DeviceLocationMap({ device }: { device: DeviceAdmin }) {
+  const location = device.lastLocation;
+  const embedUrl = locationEmbedUrl(location);
+  const mapsUrl = locationMapsUrl(location);
+  const diameter = locationAccuracyDiameterPx(location);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-[#111827]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${device.online && embedUrl ? 'animate-pulse bg-emerald-500' : 'bg-slate-400'}`} />
+            {device.online && embedUrl ? 'Live location' : 'Last location'}
+          </div>
+          <div className="mt-0.5 text-xs font-medium break-words text-slate-700 tabular-nums dark:text-slate-200">
+            {mapsUrl ? (
+              <a
+                className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
+                href={mapsUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {locationLabel(location)}
+              </a>
+            ) : locationLabel(location)}
+          </div>
+          <div className="mt-0.5 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+            {locationUpdatedLabel(location?.timestamp, nowMs)}
+            {location?.timestamp ? ` · ${formatDate(location.timestamp)}` : ''}
+          </div>
+        </div>
+        {mapsUrl ? (
+          <a
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+            href={mapsUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <MapPin className="h-3.5 w-3.5" />
+            Open in Google Maps
+          </a>
+        ) : null}
+      </div>
+      {embedUrl ? (
+        <div className="relative h-64 w-full sm:h-72">
+          <iframe
+            title={`Live location map for ${device.name}`}
+            src={embedUrl}
+            className="absolute inset-0 h-full w-full border-0"
+            loading="lazy"
+            referrerPolicy="no-referrer-when-downgrade"
+            allowFullScreen
+          />
+          {diameter ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-blue-500/70 bg-blue-500/15"
+              style={{ width: diameter, height: diameter }}
+            />
+          ) : null}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-blue-600 shadow-md ring-2 ring-blue-600/40"
+          />
+        </div>
+      ) : (
+        <div className="flex h-32 w-full items-center justify-center bg-slate-50 px-4 text-center text-xs text-slate-500 dark:bg-slate-800/50 dark:text-slate-400">
+          {location?.status === 'denied'
+            ? 'Location permission denied on this device — no map to show.'
+            : 'No location reported yet — the map appears here when the device shares its location.'}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function agoLabel(seconds: number | null): string {
@@ -890,36 +1024,8 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     </div>
                   </div>
 
-                  {/* Last location — prominent, with map action */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-[#111827]">
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">Last location</div>
-                      <div className="mt-0.5 text-xs font-medium break-words text-slate-700 tabular-nums dark:text-slate-200">
-                        {locationMapsUrl(device.lastLocation) ? (
-                          <a
-                            className="font-semibold text-emerald-700 underline underline-offset-2 dark:text-emerald-300"
-                            href={locationMapsUrl(device.lastLocation) || undefined}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            {locationLabel(device.lastLocation)}
-                          </a>
-                        ) : locationLabel(device.lastLocation)}
-                        {device.lastLocation?.timestamp
-                          ? ` · ${formatDate(device.lastLocation.timestamp)}` : ''}
-                      </div>
-                    </div>
-                    {locationMapsUrl(device.lastLocation) ? (
-                      <a
-                        className="inline-flex min-h-[44px] shrink-0 items-center rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300"
-                        href={locationMapsUrl(device.lastLocation) || undefined}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Open in Google Maps
-                      </a>
-                    ) : null}
-                  </div>
+                  {/* Live location map (Google share location style) */}
+                  <DeviceLocationMap device={device} />
 
                   {/* Compact stat tiles */}
                   <div className="grid grid-cols-1 gap-2 @sm:grid-cols-2 @3xl:grid-cols-4">
