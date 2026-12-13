@@ -5,6 +5,11 @@
 //   group   Admin-managed set of bookmarklet devices (existing).
 //   public  Every ACTIVE device (not off/expired) + Admin. No
 //           add/remove; membership is derived from device status.
+//           Admin can turn the whole Public room off (persisted
+//           device_chat_settings doc 'public-room', default on):
+//           while off, Public messages/calls are refused with
+//           403 public_disabled and getPublic returns null room
+//           so Admin/panel hide it; groups and DMs continue.
 //   dm      Exactly two parties: Admin<->device or device<->device.
 //           PRIVACY CHOICE: DM history is visible only to its two
 //           parties. Admin sees Admin's own DMs, never device-device
@@ -45,6 +50,8 @@ import {
 import { DEVICE_COLLECTION } from './devices.mjs';
 
 export const GROUP_COLLECTION = 'device_groups';
+export const CHAT_SETTINGS_COLLECTION = 'device_chat_settings';
+export const PUBLIC_ROOM_SETTINGS_ID = 'public-room';
 export const VOICE_MESSAGE_COLLECTION = 'device_voice_messages';
 export const CHAT_MESSAGE_COLLECTION = VOICE_MESSAGE_COLLECTION;
 export const PUBLIC_ROOM_ID = 'public';
@@ -339,6 +346,9 @@ export function createDeviceGroupService(options = {}) {
   const isDeviceOnline = typeof options.isDeviceOnline === 'function'
     ? options.isDeviceOnline : null;
 
+  // Write queue only: mutations serialize (read-modify-write on
+  // RAM docs); pure reads serve concurrently from RAM and must
+  // not wait behind writes (Admin loadAll fires 5 reads at once).
   let queue = Promise.resolve();
   function enqueue(fn) {
     const run = queue.then(fn, fn);
@@ -494,10 +504,30 @@ export function createDeviceGroupService(options = {}) {
         if (set) set.delete(doc._id);
       }
     };
+    const lightDoc = (doc) => {
+      // Scan projection: never clone audio/attachment bytes for
+      // counts/lists/previews. Small encrypted blobs (text/meta/
+      // location) stay so messageView can decrypt on demand.
+      if (!doc || (doc.audioBlob == null && doc.attachmentBlob == null)) {
+        return doc ? { ...doc } : doc;
+      }
+      const { audioBlob, attachmentBlob, ...rest } = doc;
+      void audioBlob; void attachmentBlob;
+      return rest;
+    };
     entry.api = {
-      find(query = {}) {
+      // Light scan (see lightDoc): counts, unread, DM/group lists,
+      // history pages. Full find/findOne remain for downloads.
+      findLight(query = {}) {
         return {
           toArray: async () => {
+            const rows = await entry.api.find(query).toArrayRaw();
+            return rows.map(lightDoc);
+          },
+        };
+      },
+      find(query = {}) {
+        const toArrayRaw = async () => {
             await entry.load();
             // RAM indexes: conversation/group queries never scan
             // every message; _id is the primary Map.
@@ -515,8 +545,11 @@ export function createDeviceGroupService(options = {}) {
             } else {
               rows = [...entry.docs.values()];
             }
-            return rows.filter((d) => matchesQuery(d, query)).map(cloneDoc);
-          },
+            return rows.filter((d) => matchesQuery(d, query));
+        };
+        return {
+          toArrayRaw,
+          toArray: async () => (await toArrayRaw()).map(cloneDoc),
         };
       },
       async findOne(query = {}) {
@@ -536,8 +569,10 @@ export function createDeviceGroupService(options = {}) {
       },
       async updateOne(query, update) {
         await entry.load();
-        const doc = [...entry.docs.values()]
-          .find((d) => matchesQuery(d, query));
+        const byId = query && query._id !== undefined
+          ? entry.docs.get(query._id) : null;
+        const doc = byId && matchesQuery(byId, query) ? byId
+          : [...entry.docs.values()].find((d) => matchesQuery(d, query));
         if (doc && update && update.$set) {
           Object.assign(doc, cloneDoc(update.$set));
         }
@@ -547,8 +582,10 @@ export function createDeviceGroupService(options = {}) {
       },
       async deleteOne(query) {
         await entry.load();
-        const doc = [...entry.docs.values()]
-          .find((d) => matchesQuery(d, query));
+        const byId = query && query._id !== undefined
+          ? entry.docs.get(query._id) : null;
+        const doc = byId && matchesQuery(byId, query) ? byId
+          : [...entry.docs.values()].find((d) => matchesQuery(d, query));
         if (doc) { entry.indexRemove(doc); entry.docs.delete(doc._id); }
         const q = cloneDoc(query);
         schedulePersist(() => entry.real.deleteOne(q));
@@ -564,17 +601,23 @@ export function createDeviceGroupService(options = {}) {
   }
   async function warmCache() {
     const names = [GROUP_COLLECTION, VOICE_MESSAGE_COLLECTION,
-      DEVICE_COLLECTION];
+      DEVICE_COLLECTION, CHAT_SETTINGS_COLLECTION];
     const counts = {};
-    for (const name of names) {
+    // Parallel: collections are independent; sequential warm
+    // multiplied Mongo round-trips at startup.
+    const results = await Promise.all(names.map(async (name) => {
       const real = await rawCollection(name);
-      if (!real) return { ok: false, counts };
-      const api = cachedCollection(name, real);
+      if (!real) return { name, ok: name === CHAT_SETTINGS_COLLECTION };
+      cachedCollection(name, real);
       await cacheByName.get(name).load(true);
-      counts[name] = cacheByName.get(name).docs.size;
-      void api;
+      return { name, ok: true, count: cacheByName.get(name).docs.size };
+    }));
+    let ok = true;
+    for (const r of results) {
+      counts[r.name] = r.count || 0;
+      if (!r.ok) ok = false;
     }
-    return { ok: true, counts };
+    return { ok, counts };
   }
   function invalidateCache(name) {
     const entry = cacheByName.get(name);
@@ -591,19 +634,20 @@ export function createDeviceGroupService(options = {}) {
   }
 
   async function withStore(fn) {
-    let groups; let voice; let devices;
+    let groups; let voice; let devices; let settings;
     try {
-      [groups, voice, devices] = await Promise.all([
+      [groups, voice, devices, settings] = await Promise.all([
         collection(GROUP_COLLECTION),
         collection(VOICE_MESSAGE_COLLECTION),
         collection(DEVICE_COLLECTION),
+        collection(CHAT_SETTINGS_COLLECTION),
       ]);
     } catch {
       return storeUnavailable();
     }
     if (!groups || !voice || !devices) return storeUnavailable();
     try {
-      return await fn({ groups, voice, devices });
+      return await fn({ groups, voice, devices, settings });
     } catch {
       return storeUnavailable();
     }
@@ -614,8 +658,85 @@ export function createDeviceGroupService(options = {}) {
     try { onEvent(evt); } catch { /* socket notify must never break a write */ }
   }
 
+  // ---- Public room on/off setting --------------------------------------
+  // Persisted doc {_id:'public-room', publicEnabled, enabled,
+  // updatedAt} in device_chat_settings, served from the RAM cache
+  // (warmCache loads it at startup; writes update RAM at once and
+  // sync to Mongo in the background like groups/messages).
+  // Missing doc / missing collection = enabled (default on).
+  async function readPublicEnabled(store) {
+    if (!store || !store.settings) return true;
+    const doc = await store.settings.findOne({ _id: PUBLIC_ROOM_SETTINGS_ID });
+    if (!doc) return true;
+    if (typeof doc.publicEnabled === 'boolean') return doc.publicEnabled;
+    return doc.enabled !== false;
+  }
+  const publicEnabledFields = (enabled) => ({
+    publicEnabled: enabled, enabled,
+  });
+  function publicDisabledError() {
+    return result(403, {
+      ok: false,
+      error: 'Public room is turned off by Admin.',
+      code: 'public_disabled',
+      publicEnabled: false,
+      enabled: false,
+    });
+  }
+
+  async function getChatSettings() {
+    return withStore(async (store) => {
+      const enabled = await readPublicEnabled(store);
+      return result(200, {
+        ok: true,
+        ...publicEnabledFields(enabled),
+        settings: publicEnabledFields(enabled),
+      });
+    });
+  }
+
+  // Admin only (route enforces admin auth). Accepts a boolean or
+  // {publicEnabled:boolean} / {enabled:boolean}.
+  async function adminSetPublicEnabled(body) {
+    const enabled = typeof body === 'boolean' ? body
+      : isPlainObject(body) && typeof body.publicEnabled === 'boolean'
+        ? body.publicEnabled
+        : isPlainObject(body) && typeof body.enabled === 'boolean'
+          ? body.enabled : null;
+    if (enabled === null) {
+      return errorResult(400, 'bad_request',
+        'publicEnabled must be a boolean.');
+    }
+    return enqueue(() => withStore(async (store) => {
+      if (!store.settings) return storeUnavailable();
+      const updatedAt = new Date(now()).toISOString();
+      const existing = await store.settings.findOne(
+        { _id: PUBLIC_ROOM_SETTINGS_ID });
+      if (existing) {
+        await store.settings.updateOne(
+          { _id: PUBLIC_ROOM_SETTINGS_ID },
+          { $set: { publicEnabled: enabled, enabled, updatedAt } });
+      } else {
+        await store.settings.insertOne({
+          _id: PUBLIC_ROOM_SETTINGS_ID,
+          publicEnabled: enabled, enabled, updatedAt,
+        });
+      }
+      emit({
+        kind: 'public_room_updated',
+        publicEnabled: enabled,
+        enabled,
+      });
+      return result(200, {
+        ok: true,
+        ...publicEnabledFields(enabled),
+        settings: publicEnabledFields(enabled),
+      });
+    }));
+  }
+
   async function deviceDirectory(devicesCol) {
-    const docs = await devicesCol.find({}).toArray();
+    const docs = await devicesCol.findLight({}).toArray();
     const byId = new Map();
     for (const doc of docs) {
       const status = doc.status === 'off' ? 'off'
@@ -720,6 +841,21 @@ export function createDeviceGroupService(options = {}) {
     return checked.error ? null : checked;
   }
 
+  // Short popup preview (never file bytes / coordinates).
+  function previewOf(kind, text, attachment, durationMs) {
+    if (kind === 'text') return text ? String(text).slice(0, 140) : '';
+    if (kind === 'voice') {
+      const secs = Math.max(0, Math.round((durationMs || 0) / 1000));
+      return `Voice message (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')})`;
+    }
+    if (kind === 'attachment') {
+      const image = attachment && String(attachment.mimeType || '').startsWith('image/');
+      return `${image ? 'Photo' : 'File'}: ${attachment ? attachment.fileName : 'attachment'}`;
+    }
+    if (kind === 'location') return 'Shared location';
+    return 'Message';
+  }
+
   function messageView(doc, actor = null) {
     const conv = docConversation(doc);
     const kind = docKind(doc);
@@ -738,6 +874,12 @@ export function createDeviceGroupService(options = {}) {
       senderKind: doc.senderKind,
       senderDeviceId: doc.senderDeviceId || null,
       senderName: doc.senderName,
+      sender: {
+        kind: doc.senderKind,
+        deviceId: doc.senderDeviceId || null,
+        name: doc.senderName,
+      },
+      preview: previewOf(kind, text, attachment, doc.durationMs),
       replyToId: doc.replyToId || null,
       text,
       ...(kind === 'text' && text === null ? { textUnavailable: true } : {}),
@@ -777,9 +919,26 @@ export function createDeviceGroupService(options = {}) {
   // All live messages (for unread counts / DM last-message). Caps
   // keep this bounded: <=500 per conversation.
   async function allLiveMessages(store) {
-    const docs = await store.voice.find({}).toArray();
+    const docs = await store.voice.findLight({}).toArray();
     return docs.filter(isLive)
       .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  }
+
+  // One pass over messages -> unread per conversation key
+  // ('group:<id>' | 'public:public' | 'dm:<id>'). List endpoints
+  // used unreadFor per group/DM: O(conversations x messages).
+  function unreadCountsByConv(docs, actor) {
+    const key = actorKey(actor);
+    const counts = new Map();
+    for (const doc of docs) {
+      if (senderKeyOf(doc) === key) continue;
+      const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+      if (readBy.includes(key)) continue;
+      const conv = docConversation(doc);
+      const mapKey = `${conv.type}:${conv.id}`;
+      counts.set(mapKey, (counts.get(mapKey) || 0) + 1);
+    }
+    return counts;
   }
 
   function unreadFor(docs, actor, convType = null, convId = null) {
@@ -798,7 +957,7 @@ export function createDeviceGroupService(options = {}) {
   async function pruneConversation(store, conv) {
     const query = conv.type === 'group'
       ? { groupId: conv.id } : { conversationId: conv.id };
-    const docs = await store.voice.find(query).toArray();
+    const docs = await store.voice.findLight(query).toArray();
     const live = [];
     for (const doc of docs) {
       const c = docConversation(doc);
@@ -870,6 +1029,9 @@ export function createDeviceGroupService(options = {}) {
       };
     }
     if (ref.type === 'public') {
+      if (!(await readPublicEnabled(store))) {
+        return { error: publicDisabledError() };
+      }
       if (actor.kind === 'device') {
         const self = directory.get(actor.deviceId);
         if (!self || self.status !== 'active') {
@@ -972,20 +1134,25 @@ export function createDeviceGroupService(options = {}) {
   // ---- Admin group CRUD -------------------------------------------------
 
   async function adminListGroups() {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
       const [docs, directory, messages] = await Promise.all([
-        store.groups.find({}).toArray(),
+        store.groups.findLight({}).toArray(),
         deviceDirectory(store.devices),
         allLiveMessages(store),
       ]);
       const actor = { kind: 'admin' };
+      const unread = unreadCountsByConv(messages, actor);
       const groups = docs
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
         .map((doc) => groupView(doc, directory, {
-          unreadCount: unreadFor(messages, actor, 'group', doc._id),
+          unreadCount: unread.get(`group:${doc._id}`) || 0,
         }));
-      return result(200, { ok: true, groups, limits: GROUP_LIMITS });
-    }));
+      const enabled = await readPublicEnabled(store);
+      return result(200, {
+        ok: true, groups, limits: GROUP_LIMITS,
+        ...publicEnabledFields(enabled),
+      });
+    });
   }
 
   async function validateMembers(store, memberDeviceIds) {
@@ -1118,7 +1285,7 @@ export function createDeviceGroupService(options = {}) {
     return enqueue(() => withStore(async (store) => {
       const doc = await store.groups.findOne({ _id: groupId });
       if (!doc) return errorResult(404, 'not_found', 'Group not found.');
-      const messages = await store.voice.find({ groupId }).toArray();
+      const messages = await store.voice.findLight({ groupId }).toArray();
       for (const message of messages) {
         await store.voice.deleteOne({ _id: message._id });
       }
@@ -1136,32 +1303,38 @@ export function createDeviceGroupService(options = {}) {
   // ---- Group / Public / DM reads -----------------------------------------
 
   async function deviceListGroups(device) {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
       const actor = { kind: 'device', deviceId: device.id };
       const [docs, directory, messages] = await Promise.all([
-        store.groups.find({}).toArray(),
+        store.groups.findLight({}).toArray(),
         deviceDirectory(store.devices),
         allLiveMessages(store),
       ]);
+      const unread = unreadCountsByConv(messages, actor);
       const groups = docs
         .filter((doc) => Array.isArray(doc.memberDeviceIds)
           && doc.memberDeviceIds.includes(device.id))
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
         .map((doc) => groupView(doc, directory, {
           forDeviceId: device.id,
-          unreadCount: unreadFor(messages, actor, 'group', doc._id),
+          unreadCount: unread.get(`group:${doc._id}`) || 0,
         }));
-      return result(200, { ok: true, groups, limits: GROUP_LIMITS });
-    }));
+      const enabled = await readPublicEnabled(store);
+      return result(200, {
+        ok: true, groups, limits: GROUP_LIMITS,
+        ...publicEnabledFields(enabled),
+      });
+    });
   }
 
   async function getGroup(groupId, actor) {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
       const { doc, error } = await loadGroupForActor(store, groupId, actor);
       if (error) return error;
       const [directory, messages] = await Promise.all([
         deviceDirectory(store.devices), allLiveMessages(store),
       ]);
+      const enabled = await readPublicEnabled(store);
       return result(200, {
         ok: true,
         group: groupView(doc, directory, {
@@ -1169,30 +1342,45 @@ export function createDeviceGroupService(options = {}) {
           unreadCount: unreadFor(messages, actor, 'group', doc._id),
         }),
         limits: GROUP_LIMITS,
+        ...publicEnabledFields(enabled),
       });
-    }));
+    });
   }
 
   async function getPublic(actor) {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
+      // Off is not an error here: Admin/panel read this to hide
+      // the Public room, so answer ok with a null room.
+      if (!(await readPublicEnabled(store))) {
+        return result(200, {
+          ok: true,
+          publicEnabled: false,
+          enabled: false,
+          public: null,
+          room: null,
+          limits: GROUP_LIMITS,
+        });
+      }
       const { conv, directory, error } = await resolveConversation(
         store, { type: 'public' }, actor);
       if (error) return error;
       const messages = await allLiveMessages(store);
       return result(200, {
         ok: true,
+        publicEnabled: true,
+        enabled: true,
         public: conversationView(conv, directory, actor, messages),
         room: conversationView(conv, directory, actor, messages),
         limits: GROUP_LIMITS,
       });
-    }));
+    });
   }
 
   // DM conversation list for the actor only. Admin: one per device.
   // Device: Admin + every other device (to start a DM). Peers with
   // no history are included with unreadCount 0 / lastMessage null.
   async function listDms(actor) {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
       const [directory, messages] = await Promise.all([
         deviceDirectory(store.devices), allLiveMessages(store),
       ]);
@@ -1200,12 +1388,17 @@ export function createDeviceGroupService(options = {}) {
         ? [...directory.keys()].map((id) => `device:${id}`)
         : ['admin', ...[...directory.keys()]
           .filter((id) => id !== actor.deviceId).map((id) => `device:${id}`)];
+      const unread = unreadCountsByConv(messages, actor);
+      const dmDocsById = new Map();
+      for (const d of messages) {
+        const c = docConversation(d);
+        if (c.type !== 'dm') continue;
+        if (!dmDocsById.has(c.id)) dmDocsById.set(c.id, []);
+        dmDocsById.get(c.id).push(d);
+      }
       const conversations = peerKeys.map((peerKey) => {
         const id = dmConversationId(actorKey(actor), peerKey);
-        const docs = messages.filter((d) => {
-          const c = docConversation(d);
-          return c.type === 'dm' && c.id === id;
-        });
+        const docs = dmDocsById.get(id) || [];
         const last = docs.at(-1) || null;
         const peer = peerView(directory, peerKey);
         return {
@@ -1214,7 +1407,7 @@ export function createDeviceGroupService(options = {}) {
           conversationId: id,
           name: peer.name,
           peer,
-          unreadCount: unreadFor(messages, actor, 'dm', id),
+          unreadCount: unread.get(`dm:${id}`) || 0,
           lastMessageAt: last ? last.createdAt : null,
           lastMessage: last ? messageView(last, actor) : null,
         };
@@ -1227,28 +1420,34 @@ export function createDeviceGroupService(options = {}) {
         if (b.lastMessageAt) return 1;
         return String(a.name).localeCompare(String(b.name));
       });
-      return result(200, { ok: true, conversations, limits: GROUP_LIMITS });
-    }));
+      const enabled = await readPublicEnabled(store);
+      return result(200, {
+        ok: true, conversations, limits: GROUP_LIMITS,
+        ...publicEnabledFields(enabled),
+      });
+    });
   }
 
   async function unreadSummary(actor) {
-    return enqueue(() => withStore(async (store) => {
+    return withStore(async (store) => {
       const [groupDocs, directory, messages] = await Promise.all([
-        store.groups.find({}).toArray(),
+        store.groups.findLight({}).toArray(),
         deviceDirectory(store.devices),
         allLiveMessages(store),
       ]);
+      const unread = unreadCountsByConv(messages, actor);
       const groups = {};
       for (const doc of groupDocs) {
         if (actor.kind === 'device'
           && !(Array.isArray(doc.memberDeviceIds)
             && doc.memberDeviceIds.includes(actor.deviceId))) continue;
-        groups[doc._id] = unreadFor(messages, actor, 'group', doc._id);
+        groups[doc._id] = unread.get(`group:${doc._id}`) || 0;
       }
+      const enabled = await readPublicEnabled(store);
       let publicUnread = 0;
-      if (actor.kind === 'admin'
-        || directory.get(actor.deviceId)?.status === 'active') {
-        publicUnread = unreadFor(messages, actor, 'public', PUBLIC_ROOM_ID);
+      if (enabled && (actor.kind === 'admin'
+        || directory.get(actor.deviceId)?.status === 'active')) {
+        publicUnread = unread.get(`public:${PUBLIC_ROOM_ID}`) || 0;
       }
       const dm = {};
       const dmIds = new Set(messages
@@ -1260,25 +1459,98 @@ export function createDeviceGroupService(options = {}) {
         if (!parties || !parties.includes(actorKey(actor))) continue;
         const peerKey = parties.find((k) => k !== actorKey(actor));
         const peerId = peerKey === 'admin' ? 'admin' : peerKey.slice(7);
-        dm[peerId] = unreadFor(messages, actor, 'dm', id);
+        dm[peerId] = unread.get(`dm:${id}`) || 0;
       }
       const total = Object.values(groups).reduce((a, b) => a + b, 0)
         + publicUnread + Object.values(dm).reduce((a, b) => a + b, 0);
+      // Missed-message sync for offline -> online popups: latest
+      // unread per conversation the actor may see (same audience
+      // rules as the counts: member groups only, Public only
+      // while enabled + active/Admin, DM parties only — Admin
+      // never gets device-device DM metadata). Small payload:
+      // truncated text, no read rosters, no location coordinates.
+      const groupNames = new Map(groupDocs.map((d) => [d._id, d.name]));
+      const latestByConv = new Map();
+      for (const doc of messages) {
+        const conv = docConversation(doc);
+        if (senderKeyOf(doc) === actorKey(actor)) continue;
+        const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
+        if (readBy.includes(actorKey(actor))) continue;
+        let conversationName = null;
+        if (conv.type === 'group') {
+          if (!(conv.id in groups)) continue;
+          conversationName = groupNames.get(conv.id) || 'Group';
+        } else if (conv.type === 'public') {
+          if (!enabled || (actor.kind !== 'admin'
+            && directory.get(actor.deviceId)?.status !== 'active')) continue;
+          conversationName = PUBLIC_ROOM_NAME;
+        } else if (conv.type === 'dm') {
+          const parties = parseDmConversationId(conv.id);
+          if (!parties || !parties.includes(actorKey(actor))) continue;
+          const peerKey = parties.find((k) => k !== actorKey(actor));
+          conversationName = peerKey === 'admin' ? 'Admin'
+            : (directory.get(peerKey.slice(7))?.name || 'Direct message');
+        } else continue;
+        latestByConv.set(`${conv.type}:${conv.id}`, { doc, conversationName });
+      }
+      const latest = [...latestByConv.values()]
+        .sort((a, b) => String(b.doc.createdAt)
+          .localeCompare(String(a.doc.createdAt)))
+        .slice(0, 5)
+        .map(({ doc, conversationName }) => {
+          const view = messageView(doc, actor);
+          return {
+          id: view.id,
+          kind: view.kind,
+          conversationType: view.conversationType,
+          conversationId: view.conversationId,
+          conversationName,
+          groupId: view.groupId,
+          senderKind: view.senderKind,
+          senderDeviceId: view.senderDeviceId,
+          senderName: view.senderName,
+          sender: view.sender,
+          preview: view.preview,
+          text: view.text ? String(view.text).slice(0, 140) : null,
+          mimeType: view.mimeType,
+          durationMs: view.durationMs,
+          attachment: view.attachment ? {
+            fileName: view.attachment.fileName,
+            mimeType: view.attachment.mimeType,
+            size: view.attachment.size,
+            caption: view.attachment.caption
+              ? String(view.attachment.caption).slice(0, 140) : null,
+          } : null,
+          mine: false,
+          read: false,
+          createdAt: view.createdAt,
+          };
+        });
       return result(200, {
-        ok: true, total, groups, public: publicUnread, dm, limits: GROUP_LIMITS,
+        ok: true, total, groups, public: publicUnread, dm,
+        latest, latestMessage: latest[0] || null,
+        limits: GROUP_LIMITS,
+        ...publicEnabledFields(enabled),
       });
-    }));
+    });
   }
 
   // Membership/party check for live-call signaling (socket hub).
   async function authorizeCallRoom(ref, actor) {
-    const r = await enqueue(() => withStore(async (store) => {
+    const r = await withStore(async (store) => {
       const { conv, error } = await resolveConversation(store, ref, actor);
       if (error) {
-        return { ok: false, code: error.payload?.code || 'not_member' };
+        return {
+          ok: false,
+          code: error.payload?.code || 'not_member',
+          ...(typeof error.payload?.publicEnabled === 'boolean'
+            ? publicEnabledFields(error.payload.publicEnabled) : {}),
+        };
       }
+      const enabled = await readPublicEnabled(store);
       return {
         ok: true,
+        ...publicEnabledFields(enabled),
         roomType: conv.type,
         roomId: conv.type === 'group' ? conv.id
           : conv.type === 'public' ? PUBLIC_ROOM_ID : conv.id,
@@ -1290,7 +1562,7 @@ export function createDeviceGroupService(options = {}) {
         memberDeviceIds: conv.memberDeviceIds,
         notifyAdmin: conv.notifyAdmin,
       };
-    }));
+    });
     if (r && r.payload && r.payload.code === 'store_unavailable') {
       return { ok: false, code: 'store_unavailable' };
     }
@@ -1318,8 +1590,10 @@ export function createDeviceGroupService(options = {}) {
       const limit = Number.isFinite(rawLimit) && rawLimit > 0
         ? Math.min(Math.floor(rawLimit), 100) : 50;
       const page = docs.slice(-limit);
+      const enabled = await readPublicEnabled(store);
       return result(200, {
         ok: true,
+        ...publicEnabledFields(enabled),
         conversation: conversationView(conv, directory, actor, docs),
         messages: page.map((d) => messageView(d, actor)),
         hasMore: docs.length > page.length,
@@ -1447,15 +1721,17 @@ export function createDeviceGroupService(options = {}) {
       delete broadcastMessage.readBy;
       delete broadcastMessage.playedBy;
       delete broadcastMessage.expiresAt;
+      broadcastMessage.conversationName = conv.name;
       emitChat('chat_message_created', conv, { message: broadcastMessage });
-      if (conv.type === 'group' && kind === 'voice') {
-        // Legacy event for panels that only know group voice.
-        emit({
-          kind: 'voice_message_created',
-          groupId: conv.id,
-          groupName: conv.name,
-          memberDeviceIds: conv.memberDeviceIds,
+      if (kind !== 'text') {
+        // Kind alias (voice/attachment/location_message_created)
+        // for clients that listen per kind; same audience/privacy
+        // as chat_message_created. Clients dedupe by message id.
+        // (Replaces the old group-voice-only legacy emit, which
+        // missed DM/Public voice and all attachment/location.)
+        emitChat(`${kind}_message_created`, conv, {
           message: broadcastMessage,
+          groupName: conv.type === 'group' ? conv.name : null,
         });
       }
       return result(200, { ok: true, message });
@@ -1534,13 +1810,8 @@ export function createDeviceGroupService(options = {}) {
       }
       await store.voice.deleteOne({ _id: messageId });
       emitChat('chat_message_deleted', conv, { messageId });
-      if (conv.type === 'group' && docKind(doc) === 'voice') {
-        emit({
-          kind: 'voice_message_deleted',
-          groupId: conv.id,
-          memberDeviceIds: conv.memberDeviceIds,
-          messageId,
-        });
+      if (docKind(doc) !== 'text') {
+        emitChat(`${docKind(doc)}_message_deleted`, conv, { messageId });
       }
       return result(200, { ok: true, deletedMessageId: messageId });
     }));
@@ -1568,8 +1839,8 @@ export function createDeviceGroupService(options = {}) {
         const readBy = Array.isArray(doc.readBy) ? doc.readBy : [];
         if (readBy.includes(key)) continue;
         doc.readBy = [...readBy, key];
-        const { _id, ...fields } = doc;
-        await store.voice.updateOne({ _id }, { $set: fields });
+        await store.voice.updateOne(
+          { _id: doc._id }, { $set: { readBy: doc.readBy } });
         updated.push(doc._id);
       }
       const readAt = new Date(now()).toISOString();
@@ -1585,11 +1856,10 @@ export function createDeviceGroupService(options = {}) {
           readAt,
         });
       }
-      const after = await pruneConversation(store, conv);
       return result(200, {
         ok: true,
         readMessageIds: updated,
-        unreadCount: unreadFor(after, actor, conv.type, conv.id),
+        unreadCount: unreadFor(docs, actor, conv.type, conv.id),
         readAt,
       });
     }));
@@ -1611,8 +1881,9 @@ export function createDeviceGroupService(options = {}) {
       if (!playedBy.includes(key)) { doc.playedBy = [...playedBy, key]; changed = true; }
       if (!readBy.includes(key)) { doc.readBy = [...readBy, key]; changed = true; }
       if (changed) {
-        const { _id, ...fields } = doc;
-        await store.voice.updateOne({ _id }, { $set: fields });
+        await store.voice.updateOne({ _id: doc._id }, {
+          $set: { readBy: doc.readBy, playedBy: doc.playedBy },
+        });
         emitChat('chat_messages_read', conv, {
           reader: {
             kind: actor.kind,
@@ -1636,6 +1907,8 @@ export function createDeviceGroupService(options = {}) {
     flushPersistence,
     invalidateCache,
     cacheStats,
+    getChatSettings,
+    adminSetPublicEnabled,
     adminListGroups,
     adminCreateGroup,
     adminPatchGroup,
@@ -1699,6 +1972,10 @@ export const deviceGroupGet = (id, actor) => defaultService.getGroup(id, actor);
 export const deviceGroupAuthorizeCall = (id, actor) => defaultService.authorizeCall(id, actor);
 export const chatAuthorizeCallRoom = (ref, actor) => defaultService.authorizeCallRoom(ref, actor);
 export const chatPublicGet = (actor) => defaultService.getPublic(actor);
+export const chatSettingsGet = () => defaultService.getChatSettings();
+export const chatPublicSetEnabled = (body) => (
+  defaultService.adminSetPublicEnabled(body));
+export const chatAdminSetPublicEnabled = chatPublicSetEnabled;
 export const chatDmList = (actor) => defaultService.listDms(actor);
 export const chatUnreadSummary = (actor) => defaultService.unreadSummary(actor);
 export const chatMessagesList = (ref, actor, query) => defaultService.listMessages(ref, actor, query);

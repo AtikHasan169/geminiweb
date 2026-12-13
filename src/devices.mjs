@@ -1203,7 +1203,8 @@ export function createDeviceService(options = {}) {
   // tokens and store failures reject.
   async function validateTokenForSocket(token) {
     if (!parseToken(token)) return { ok: false, code: 'token_invalid' };
-    const r = await enqueue(() => withStore(async (col) => {
+    // Read-only auth: do not queue behind device writes.
+    const r = await withStore(async (col) => {
       const payload = parseToken(token);
       const doc = await col.findOne({ _id: payload.d });
       if (!doc) return { ok: false, code: 'token_invalid' };
@@ -1217,7 +1218,7 @@ export function createDeviceService(options = {}) {
         code: status === 'off' ? 'device_off'
           : status === 'expired' ? 'device_expired' : '',
       };
-    }));
+    });
     if (r && r.payload && r.payload.code === 'store_unavailable') {
       return { ok: false, code: 'store_unavailable' };
     }
@@ -1257,13 +1258,13 @@ export function createDeviceService(options = {}) {
   }
 
   async function adminList() {
-    return enqueue(() => withStore(async (col) => {
+    return withStore(async (col) => {
       const docs = await col.find({}).toArray();
       const devices = docs
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
         .map(adminDevice);
       return result(200, { ok: true, devices });
-    }));
+    });
   }
 
   async function adminCreate(body) {

@@ -30,7 +30,14 @@
 // permission is already granted, else show a one-tap join prompt;
 // a manual leave suppresses rejoin for that sessionId client-side.
 // Audio itself is peer-to-peer (DTLS-SRTP) and never passes through
-// this server. Chat change events from device-groups.mjs are fanned
+// this server. When the last participant leaves, disconnects or
+// is removed, the room is deleted and the whole audience (+ Admin,
+// except device-device DMs) gets call_ended plus an inactive
+// call_state, so every client clears call/invite/ringing and the
+// next join starts a fresh session with a new invite. A
+// same-device tab replace is not everyone leaving: the session
+// continues with no call_ended in between. Chat change events
+// from device-groups.mjs are fanned
 // out via handleGroupEvent only to the conversation audience:
 // group members + Admin, Public active devices + Admin, or the two
 // DM parties (Admin only when Admin is a party).
@@ -404,7 +411,13 @@ export function createDeviceSocketHub(options = {}) {
     sendToRoomAudience(room, { type: 'call_state', ...callStateByKey(roomKey) });
   }
 
-  function leaveCall(conn, reason = 'left') {
+  // keepRoomIfEmpty is only for a same-device tab replace: the
+  // replacement join is already in flight, so the session must
+  // survive the momentary empty room without broadcasting
+  // call_ended / an inactive call_state that would clear every
+  // client's invite/ringing and then resurrect the same
+  // sessionId as if it were a new call.
+  function leaveCall(conn, reason = 'left', { keepRoomIfEmpty = false } = {}) {
     const roomKey = conn.callRoomKey;
     if (!roomKey) return;
     conn.callRoomKey = null;
@@ -424,6 +437,7 @@ export function createDeviceSocketHub(options = {}) {
       }
     }
     if (room.participants.size === 0) {
+      if (keepRoomIfEmpty) return;
       const fields = roomFields(room);
       callRooms.delete(roomKey);
       sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
@@ -463,6 +477,21 @@ export function createDeviceSocketHub(options = {}) {
   function endCall(roomKey, reason = 'group_deleted') {
     const room = callRooms.get(roomKey);
     if (!room) return;
+    if (room.participants.size === 0) {
+      // Defensive: an empty room must never linger as a zombie
+      // session; end it for the audience like a last leave does.
+      const fields = roomFields(room);
+      callRooms.delete(roomKey);
+      sendToRoomAudience(room, { type: 'call_ended', ...fields, reason });
+      sendToRoomAudience(room, {
+        type: 'call_state',
+        ...callStateByKey(roomKey, {
+          roomType: fields.roomType, roomId: fields.roomId,
+          conversationId: fields.conversationId, sessionId: fields.sessionId,
+        }),
+      });
+      return;
+    }
     for (const participant of [...room.participants.values()]) {
       participant.conn.send({
         type: 'call_error', ...roomFields(room), code: reason,
@@ -583,9 +612,9 @@ export function createDeviceSocketHub(options = {}) {
         type: 'call_error', ...roomFields(room), code: 'replaced',
         error: 'This device joined the call from another tab.',
       });
-      leaveCall(existing.conn, 'replaced');
-      // leaveCall may have deleted the room if it emptied; re-add.
-      if (!callRooms.has(roomKey)) callRooms.set(roomKey, room);
+      // Tab replace, not everyone leaving: keep the room/session
+      // even when this was the sole participant (see leaveCall).
+      leaveCall(existing.conn, 'replaced', { keepRoomIfEmpty: true });
     }
     if (!room.participants.has(participantId)
       && room.participants.size >= CALL_LIMITS.maxParticipants) {
@@ -743,6 +772,21 @@ export function createDeviceSocketHub(options = {}) {
   // device-groups.mjs change events -> member panels + Admin.
   function handleGroupEvent(evt) {
     if (!evt) return;
+    if (evt.kind === 'public_room_updated') {
+      const enabled = typeof evt.publicEnabled === 'boolean'
+        ? evt.publicEnabled : evt.enabled !== false;
+      // Turning Public off ends any live Public call at once;
+      // group/DM calls are untouched.
+      if (!enabled) endCall('public', 'public_disabled');
+      const message = {
+        type: 'public_room_updated',
+        publicEnabled: enabled,
+        enabled,
+      };
+      broadcastAdmin(message);
+      sendToAllActiveDevices(message);
+      return;
+    }
     if (evt.kind === 'group_created' || evt.kind === 'group_updated') {
       const group = evt.group;
       if (!group) return;
@@ -767,29 +811,20 @@ export function createDeviceSocketHub(options = {}) {
       broadcastAdmin({ type: 'group_deleted', groupId: evt.groupId });
       return;
     }
-    if (evt.kind === 'voice_message_created') {
-      const message = {
-        type: 'voice_message_created',
-        groupId: evt.groupId,
-        groupName: evt.groupName,
-        message: evt.message,
-      };
-      sendToDevices(evt.memberDeviceIds, message);
-      broadcastAdmin(message);
-      return;
-    }
-    if (evt.kind === 'voice_message_deleted') {
-      const message = {
-        type: 'voice_message_deleted',
-        groupId: evt.groupId,
-        messageId: evt.messageId,
-      };
-      sendToDevices(evt.memberDeviceIds, message);
-      broadcastAdmin(message);
-      return;
-    }
+    // chat_message_created + kind aliases
+    // (voice/attachment/location_message_created|_deleted) all
+    // share one audience rule: conversation recipients, Admin
+    // only when notifyAdmin (never device-device DMs). The old
+    // voice-only branch broadcast to Admin unconditionally and
+    // attachment/location aliases never existed.
     if (evt.kind === 'chat_message_created'
+      || evt.kind === 'voice_message_created'
+      || evt.kind === 'attachment_message_created'
+      || evt.kind === 'location_message_created'
       || evt.kind === 'chat_message_deleted'
+      || evt.kind === 'voice_message_deleted'
+      || evt.kind === 'attachment_message_deleted'
+      || evt.kind === 'location_message_deleted'
       || evt.kind === 'chat_messages_read') {
       const conv = evt.conversation || {};
       const message = {
@@ -797,7 +832,12 @@ export function createDeviceSocketHub(options = {}) {
         conversation: conv,
         conversationType: conv.type || null,
         conversationId: conv.id || null,
+        conversationName: conv.name || evt.groupName || null,
         groupId: evt.groupId || null,
+        groupName: evt.groupName
+          || (conv.type === 'group' ? conv.name || null : null),
+        ...(evt.message && evt.message.preview
+          ? { preview: evt.message.preview } : {}),
         ...(evt.message ? { message: evt.message } : {}),
         ...(evt.messageId ? { messageId: evt.messageId } : {}),
         ...(evt.reader ? { reader: evt.reader } : {}),

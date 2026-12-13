@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Check, ChevronDown, Copy, Footprints, KeyRound, MapPin, MonitorSmartphone, Navigation, RefreshCw } from 'lucide-react';
 
@@ -440,6 +440,27 @@ function TrendBars({ days }: { days: { date: string; work: number }[] }) {
   );
 }
 
+// Refresh flicker guard: identical refreshed devices keep their
+// previous reference, so the list/DOM/scroll do not repaint.
+function sameDeviceJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function stableDevices(
+  prev: DeviceAdmin[] | null, next: DeviceAdmin[],
+): DeviceAdmin[] {
+  if (!prev) return next;
+  if (sameDeviceJson(prev, next)) return prev;
+  const byId = new Map(prev.map((device) => [device.id, device]));
+  const merged = next.map((device) => {
+    const old = byId.get(device.id);
+    return old && sameDeviceJson(old, device) ? old : device;
+  });
+  if (merged.length === prev.length
+    && merged.every((device, i) => device === prev[i])) return prev;
+  return merged;
+}
+
 export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCardProps) {
   const [devices, setDevices] = useState<DeviceAdmin[] | null>(null);
   const [name, setName] = useState('');
@@ -460,6 +481,11 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   // Explicit per-field reveals inside Account info only. The value is part
   // of the in-memory key so a changed account is masked again by default.
   const [revealedAccountFields, setRevealedAccountFields] = useState<Set<string>>(new Set());
+  const [refreshing, setRefreshing] = useState(false);
+  const loadDevicesInFlightRef = useRef<Promise<void> | null>(null);
+  const loadDevicesQueuedRef = useRef<Promise<void> | null>(null);
+  const loadDevicesRef = useRef<(manual?: boolean) => Promise<void>>(
+    async () => {});
 
   function revealedAccountFieldKey(
     deviceId: string,
@@ -519,27 +545,68 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
     [adminToken],
   );
 
-  const loadDevices = useCallback(async () => {
-    try {
-      const res = await fetch('/api/admin/devices', { headers: headers() });
-      if (res.status === 401) {
-        onUnauthorized?.();
-        return;
+  // Smooth refresh: the current list stays on screen (never
+  // blanked, even on error), unchanged devices keep their DOM,
+  // and search/filter/expanded/scroll are untouched. Concurrent
+  // loads coalesce; a manual click mid-flight queues one more.
+  const loadDevices = useCallback((manual = false): Promise<void> => {
+    if (loadDevicesInFlightRef.current) {
+      if (!manual) return loadDevicesInFlightRef.current;
+      setRefreshing(true);
+      if (!loadDevicesQueuedRef.current) {
+        loadDevicesQueuedRef.current =
+          loadDevicesInFlightRef.current.then(() => {
+            loadDevicesQueuedRef.current = null;
+            return loadDevicesRef.current(true);
+          });
       }
-      const body = (await res.json().catch(() => ({}))) as {
-        devices?: DeviceAdmin[];
-        error?: string;
-      };
-      if (!res.ok) {
-        setDevices([]);
-        setFeedback({ type: 'err', text: body.error || 'Failed to load devices.' });
-        return;
-      }
-      setDevices(body.devices || []);
-    } catch {
-      setFeedback({ type: 'err', text: 'Network error while loading devices.' });
+      return loadDevicesQueuedRef.current;
     }
+    if (manual) setRefreshing(true);
+    const run = (async () => {
+      try {
+        const res = await fetch('/api/admin/devices', { headers: headers() });
+        if (res.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        const body = (await res.json().catch(() => ({}))) as {
+          devices?: DeviceAdmin[];
+          error?: string;
+        };
+        if (!res.ok) {
+          // Keep the previous list; only a first-load failure
+          // settles into the empty state.
+          setDevices((prev) => (prev === null ? [] : prev));
+          const text = body.error || 'Failed to load devices.';
+          setFeedback((prev) => (prev?.text === text
+            ? prev : { type: 'err', text }));
+          return;
+        }
+        const scrollY = window.scrollY;
+        setDevices((prev) => stableDevices(prev, body.devices || []));
+        window.requestAnimationFrame(() => {
+          if (Math.abs(window.scrollY - scrollY) > 1) {
+            window.scrollTo(0, scrollY);
+          }
+        });
+      } catch {
+        const text = 'Network error while loading devices.';
+        setFeedback((prev) => (prev?.text === text
+          ? prev : { type: 'err', text }));
+      } finally {
+        if (!loadDevicesQueuedRef.current) setRefreshing(false);
+      }
+    })();
+    loadDevicesInFlightRef.current = run;
+    void run.then(() => {
+      if (loadDevicesInFlightRef.current === run) {
+        loadDevicesInFlightRef.current = null;
+      }
+    });
+    return run;
   }, [headers, onUnauthorized]);
+  loadDevicesRef.current = loadDevices;
 
   useEffect(() => {
     void loadDevices();
@@ -598,6 +665,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
               return [...prev, updated].sort((a, b) =>
                 String(a.createdAt).localeCompare(String(b.createdAt)));
             }
+            if (sameDeviceJson(prev[at], updated)) return prev;
             const next = [...prev];
             next[at] = updated;
             return next;
@@ -779,8 +847,18 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
             </p>
           </div>
         </div>
-        <button type="button" onClick={() => void loadDevices()} className={smallButtonClass}>
-          <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+        <button
+          type="button"
+          onClick={() => void loadDevices(true)}
+          aria-busy={refreshing}
+          aria-label={refreshing
+            ? 'Refreshing devices — current list stays on screen'
+            : 'Refresh devices'}
+          className={`${smallButtonClass} ${refreshing ? 'cursor-progress' : ''}`}
+        >
+          <RefreshCw
+            className={`mr-1.5 h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+          />
           Refresh
         </button>
       </div>

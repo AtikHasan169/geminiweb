@@ -7,6 +7,7 @@
 // Backend behavior is the original geminiweb/magpie one; geminiwebapi
 // contributes only the React shell interface.
 import http from 'node:http';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,6 +108,8 @@ import {
   chatMessagesList,
   chatMessagesMarkRead,
   chatPublicGet,
+  chatPublicSetEnabled,
+  chatSettingsGet,
   chatUnreadSummary,
   chatWarmCache,
   chatFlushPersistence,
@@ -165,6 +168,8 @@ const deviceSocketHub = createDeviceSocketHub({
 });
 setDeviceLiveHooks({
   onChange: (evt) => {
+    // Device status/name changed outside chat service: drop the
+    // RAM device cache so authorization never uses stale status.
     chatInvalidateCache('bookmarklet_devices');
     deviceSocketHub.handleDeviceChange(evt);
   },
@@ -192,8 +197,15 @@ const PUBLIC_DIR = process.env.GEMINIWEB_PUBLIC_DIR || path.join(__dirname, 'pub
 // interface is served instead so nothing breaks.
 const DIST_DIR = process.env.GEMINIWEB_DIST_DIR || path.join(__dirname, 'dist');
 
+let staticDirCache = { dir: null, at: 0 };
 function staticDir() {
-  return fs.existsSync(path.join(DIST_DIR, 'index.html')) ? DIST_DIR : PUBLIC_DIR;
+  if (staticDirCache.dir && Date.now() - staticDirCache.at < 5000) {
+    return staticDirCache.dir;
+  }
+  const dir = fs.existsSync(path.join(DIST_DIR, 'index.html'))
+    ? DIST_DIR : PUBLIC_DIR;
+  staticDirCache = { dir, at: Date.now() };
+  return dir;
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +437,7 @@ const MIME = {
   '.png': 'image/png',
 };
 
+const gzipCache = new Map();
 function serveStatic(req, res, cors, pathname) {
   const dir = staticDir();
   const file = pathname === '/' || pathname.startsWith('/admin') ? 'index.html' : pathname.slice(1);
@@ -434,20 +447,49 @@ function serveStatic(req, res, cors, pathname) {
     sendError(res, 400, 'Bad path.', {}, cors);
     return;
   }
+  const sendFile = (filePath, data) => {
+    const ext = path.extname(filePath);
+    const hashed = /\/assets\//.test(filePath.replace(/\\/g, '/'));
+    const headers = {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      // Vite assets are content-hashed: cache forever. index.html
+      // must revalidate so a new deploy is picked up at once.
+      'Cache-Control': hashed
+        ? 'public, max-age=31536000, immutable' : 'no-cache',
+      ...cors,
+    };
+    const compressible = ['.js', '.css', '.html', '.json', '.svg']
+      .includes(ext) && data.length > 1024;
+    if (compressible
+      && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+      const key = `${filePath}:${data.length}`;
+      let gz = gzipCache.get(key);
+      if (!gz) {
+        gz = zlib.gzipSync(data, { level: 6 });
+        if (gzipCache.size > 64) gzipCache.clear();
+        gzipCache.set(key, gz);
+      }
+      res.writeHead(200, {
+        ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding',
+      });
+      res.end(gz);
+      return;
+    }
+    res.writeHead(200, headers);
+    res.end(data);
+  };
   fs.readFile(full, (err, data) => {
     if (err) {
       // SPA fallback: unknown UI paths serve index.html (API paths are
       // routed before this and never reach here).
-      fs.readFile(path.join(dir, 'index.html'), (err2, indexData) => {
+      const indexPath = path.join(dir, 'index.html');
+      fs.readFile(indexPath, (err2, indexData) => {
         if (err2) { sendError(res, 404, 'Not Found', {}, cors); return; }
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...cors });
-        res.end(indexData);
+        sendFile(indexPath, indexData);
       });
       return;
     }
-    const ext = path.extname(full);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', ...cors });
-    res.end(data);
+    sendFile(full, data);
   });
 }
 
@@ -1303,7 +1345,22 @@ async function route(req, res) {
     return rest ? rest.replace(/^\//, '').split('/') : [];
   };
 
-  // Admin chat: unread summary, Public room, DMs (Admin's own only).
+  // Admin chat: Public room on/off setting (admin-auth only),
+  // unread summary, Public room, DMs (Admin's own only).
+  if (pathname === '/api/admin/chat/settings'
+    && (method === 'GET' || method === 'PATCH')) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    if (method === 'GET') {
+      const { status, payload } = await chatSettingsGet();
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    const { body, errorStatus, errorPayload } = await readGroupJson(64 * 1024);
+    if (errorPayload) { sendJson(res, errorStatus, errorPayload, cors); return; }
+    const { status, payload } = await chatPublicSetEnabled(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
   if (pathname === '/api/admin/chat/unread' && method === 'GET') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await chatUnreadSummary(adminActor);
@@ -2258,6 +2315,7 @@ async function route(req, res) {
       '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
       '/api/admin/devices', '/api/admin/device-groups', '/api/device/groups',
       '/api/admin/chat/unread', '/api/device/chat/unread',
+      '/api/admin/chat/settings',
       '/api/admin/public', '/api/device/public',
       '/api/admin/dm', '/api/device/dm',
     ]);
@@ -2311,18 +2369,21 @@ server.on('upgrade', (req, socket, head) => {
     try { socket.destroy(); } catch { /* ignore */ }
   }
 });
-// Redeploy/startup: download chat data from Mongo into RAM before
-// serving; background queue syncs new data back. Bounded timeout.
-try {
-  const warmed = await Promise.race([
-    chatWarmCache(),
-    new Promise((resolve) => setTimeout(() => resolve(null), 15000)),
-  ]);
+// Redeploy/startup: download chat data (groups/messages/devices)
+// from Mongo into RAM in the BACKGROUND; background queue syncs
+// new data back. Do not block listen on it (was up to 15 s of
+// dead startup): every chat read/write awaits the same
+// single-flight cache load, so early chat calls just wait for
+// the load they need while health/other APIs serve at once.
+void Promise.race([
+  chatWarmCache(),
+  new Promise((resolve) => setTimeout(() => resolve(null), 15000)),
+]).then((warmed) => {
   console.log('[geminiweb] chat RAM cache warm:',
     warmed ? JSON.stringify(warmed.counts) : 'timeout/unavailable');
-} catch {
+}).catch(() => {
   console.log('[geminiweb] chat RAM cache warm failed; lazy load');
-}
+});
 server.listen(PORT, () => {
   console.log(`[geminiweb] listening on :${PORT} (backend ${BACKEND_VERSION})`);
   // Cold-load cookie + usage state from MongoDB into memory, and start

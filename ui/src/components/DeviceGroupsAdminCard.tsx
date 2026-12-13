@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { FormEvent } from 'react';
 import {
-  Check, CheckCheck, Download, FileText, Footprints, Globe,
-  Image as ImageIcon, MapPin, MessageCircle, Mic, MicOff, Navigation,
+  Bell, BellOff, Check, CheckCheck, Download, FileText, Footprints, Globe,
+  Image as ImageIcon, MapPin, Maximize2, MessageCircle, Mic, MicOff, Navigation,
   Paperclip, PhoneCall, PhoneOff, Play, Plus, RefreshCw, Reply, Send,
   Trash2, Users, X,
 } from 'lucide-react';
 
-// Admin device chat: groups, Public room (all active devices), and
+// Admin device chat: groups, Public room (all active devices;
+// Admin can turn it off with the Public room On/Off switch — the
+// Public tab/content then hides, groups/DMs keep working), and
 // personal DMs (Admin's own only — device-device DMs are private
 // and never shown here). Text, voice, photo/file attachment and
 // shared-location messages in every conversation, unread badges,
@@ -82,6 +85,9 @@ interface ChatMessage {
   senderKind: 'admin' | 'device';
   senderDeviceId: string | null;
   senderName: string;
+  sender?: { kind: string; deviceId: string | null; name: string };
+  preview?: string;
+  conversationName?: string;
   replyToId: string | null;
   text: string | null;
   mimeType: string | null;
@@ -277,23 +283,217 @@ function callKeyOf(roomType: string, roomId: string | null, conversationId: stri
   return null;
 }
 
+// Refresh flicker guard: refreshed data identical to what is on
+// screen keeps the previous object/array reference, so React does
+// not repaint the whole card/list (and keyed DOM, scroll, focus,
+// drafts and call UI stay exactly where they were). Changed items
+// swap in place; unchanged items keep their identity.
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function stableListById<T>(
+  prev: T[], next: T[], idOf: (item: T) => string,
+): T[] {
+  if (sameJson(prev, next)) return prev;
+  const byId = new Map(prev.map((item) => [idOf(item), item]));
+  const merged = next.map((item) => {
+    const old = byId.get(idOf(item));
+    return old && sameJson(old, item) ? old : item;
+  });
+  if (merged.length === prev.length
+    && merged.every((item, i) => item === prev[i])) return prev;
+  return merged;
+}
+
+function stableValue<T>(prev: T, next: T): T {
+  return sameJson(prev, next) ? prev : next;
+}
+
+function currentNotificationPermission(): string {
+  try {
+    return typeof Notification !== 'undefined'
+      ? Notification.permission : 'unsupported';
+  } catch {
+    return 'unsupported';
+  }
+}
+
+// Selected tab/conversation + text drafts survive a browser
+// refresh too (sessionStorage: this tab only, cleared on close).
+const CHAT_UI_STORAGE_KEY = 'gemini_admin_chat_ui';
+const CHAT_DRAFTS_STORAGE_KEY = 'gemini_admin_chat_drafts';
+
+interface StoredChatUi {
+  tab: Tab;
+  selectedId: string | null;
+  selectedDmPeer: string | null;
+}
+
+function readStoredChatUi(): StoredChatUi {
+  const fallback: StoredChatUi = {
+    tab: 'groups', selectedId: null, selectedDmPeer: null,
+  };
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_UI_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<StoredChatUi>;
+    return {
+      tab: parsed.tab === 'public' || parsed.tab === 'dms'
+        ? parsed.tab : 'groups',
+      selectedId: typeof parsed.selectedId === 'string'
+        ? parsed.selectedId : null,
+      selectedDmPeer: typeof parsed.selectedDmPeer === 'string'
+        ? parsed.selectedDmPeer : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function readStoredDraft(convKey: ConvKey | null): string {
+  if (!convKey) return '';
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return typeof parsed[convKey] === 'string' ? parsed[convKey] : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredDraft(convKey: ConvKey, text: string) {
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
+    const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, unknown>;
+    if (text) parsed[convKey] = text;
+    else delete parsed[convKey];
+    window.sessionStorage.setItem(
+      CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(parsed));
+  } catch { /* storage unavailable: draft still lives in state */ }
+}
+
+// Inline photo thumbnail: bytes auto-load lazily when the bubble
+// nears the viewport (IntersectionObserver), in a reserved
+// aspect-ratio box so the bubble never jumps when the image
+// arrives. Tap opens the full view; error tap retries.
+function PhotoPreview({
+  fileName, caption, url, state, onVisible, onOpen, onRetry, onImageError,
+}: {
+  fileName: string;
+  caption: string | null;
+  url: string | null;
+  state: 'loading' | 'error' | undefined;
+  onVisible: () => void;
+  onOpen: () => void;
+  onRetry: () => void;
+  onImageError: () => void;
+}) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const onVisibleRef = useRef(onVisible);
+  onVisibleRef.current = onVisible;
+  useEffect(() => {
+    if (url || state === 'error') return;
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      onVisibleRef.current();
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        onVisibleRef.current();
+      }
+    }, { rootMargin: '400px 0px' });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [url, state]);
+
+  return (
+    <div
+      ref={boxRef}
+      className="relative aspect-[4/3] w-full max-w-sm overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-[#090D16]"
+    >
+      {url ? (
+        <button
+          type="button"
+          onClick={onOpen}
+          aria-label={`Open full photo ${fileName}`}
+          title="Tap to view full photo"
+          className="block h-full w-full cursor-zoom-in"
+        >
+          <img
+            src={url}
+            alt={caption || fileName || 'Shared photo'}
+            loading="lazy"
+            decoding="async"
+            onError={onImageError}
+            className="h-full w-full object-contain"
+          />
+          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-lg bg-slate-900/70 px-2 py-1 text-[11px] font-semibold text-white">
+            <Maximize2 className="h-3.5 w-3.5" />
+            Full view
+          </span>
+        </button>
+      ) : state === 'error' ? (
+        <button
+          type="button"
+          onClick={onRetry}
+          aria-label={`Retry loading photo ${fileName}`}
+          className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-3 text-center text-sm font-semibold text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <ImageIcon className="h-6 w-6 text-slate-400" />
+          Photo could not load
+          <span className="text-xs font-medium text-slate-400">
+            Tap to retry
+          </span>
+        </button>
+      ) : (
+        <div
+          role="status"
+          aria-label={`Loading photo ${fileName}`}
+          className="flex h-full w-full animate-pulse flex-col items-center justify-center gap-1.5 px-3 text-center text-sm font-medium text-slate-500 dark:text-slate-400"
+        >
+          <ImageIcon className="h-6 w-6 text-slate-400" />
+          Loading photo…
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
-  const [tab, setTab] = useState<Tab>('groups');
+  const [initialUi] = useState<StoredChatUi>(() => readStoredChatUi());
+  const [tab, setTab] = useState<Tab>(initialUi.tab);
   const [groups, setGroups] = useState<DeviceGroup[]>([]);
   const [devices, setDevices] = useState<DeviceLite[]>([]);
   const [publicRoom, setPublicRoom] = useState<PublicRoom | null>(null);
+  const [publicEnabled, setPublicEnabled] = useState(true);
+  const [publicToggleBusy, setPublicToggleBusy] = useState(false);
+  const publicEnabledRef = useRef(true);
   const [dmConversations, setDmConversations] = useState<DmConversation[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [selectedDmPeer, setSelectedDmPeer] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialUi.selectedId);
+  const [selectedDmPeer, setSelectedDmPeer] = useState<string | null>(
+    initialUi.selectedDmPeer);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Subtle refresh indicator only (spinning icon, same label/size):
+  // lists/messages are never blanked while refreshing.
+  const [refreshing, setRefreshing] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [messagesLoadingKey, setMessagesLoadingKey] = useState<ConvKey | null>(null);
   const [newName, setNewName] = useState('');
   const [createMemberIds, setCreateMemberIds] = useState<Set<string>>(new Set());
   const [addDeviceId, setAddDeviceId] = useState('');
   const [rename, setRename] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
-  const [textDraft, setTextDraft] = useState('');
+  const [textDraft, setTextDraft] = useState(() => readStoredDraft(
+    initialUi.tab === 'public' ? 'public'
+      : initialUi.tab === 'dms'
+        ? (initialUi.selectedDmPeer ? `dm:${initialUi.selectedDmPeer}` : null)
+        : (initialUi.selectedId ? `group:${initialUi.selectedId}` : null)));
   const [sendingText, setSendingText] = useState(false);
   const [recordingMs, setRecordingMs] = useState<number | null>(null);
   const [sendingVoice, setSendingVoice] = useState(false);
@@ -305,13 +505,45 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
   const [attachmentState, setAttachmentState] = useState<
     Record<string, 'loading' | 'error'>>({});
+  const [fullPhoto, setFullPhoto] = useState<{
+    message: ChatMessage; url: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!fullPhoto) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFullPhoto(null);
+    };
+    document.addEventListener('keydown', onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [fullPhoto]);
   const [invite, setInvite] = useState<CallInvite | null>(null);
+  const inviteRef = useRef<CallInvite | null>(null);
+  inviteRef.current = invite;
+  // Sessions the server has ended (call_ended / inactive
+  // call_state): a stale HTTP snapshot or a late invite/join for
+  // one of these must never resurrect the call, its invite or
+  // ringing. A new call always carries a fresh sessionId.
+  const endedSessionsRef = useRef<Set<string>>(new Set());
+  // Join in flight (mic prompt / call_join sent, call_joined not
+  // yet back) with the session it intends to join, if any: an
+  // ended event for a different (older) session must not kill
+  // this fresh join, and this join must not resurrect its own
+  // session if that session ends while the mic prompt is open.
+  const pendingJoinRef = useRef<{
+    key: ConvKey; sessionId: string | null;
+  } | null>(null);
   const seenToastIdsRef = useRef<Set<string>>(new Set());
   const [toasts, setToasts] = useState<Array<{
     id: string; key: ConvKey; title: string; body: string;
   }>>([]);
   const [notifyPermission, setNotifyPermission] = useState<string>(
-    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+    () => currentNotificationPermission());
+  const [notifyRequesting, setNotifyRequesting] = useState(false);
   const [callStates, setCallStates] = useState<Record<string, CallState>>({});
 
   // Live call state.
@@ -345,16 +577,59 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   // Sessions Admin manually left / declined: never auto-rejoin.
   const suppressedSessionsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingPreviewUrlRef = useRef<string | null>(null);
   pendingPreviewUrlRef.current = pendingPreviewUrl;
   const attachmentUrlsRef = useRef<Record<string, string>>({});
   attachmentUrlsRef.current = attachmentUrls;
   const attachmentLoadingRef = useRef<Set<string>>(new Set());
+  const attachmentQueuedIdsRef = useRef<Set<string>>(new Set());
+  const attachmentQueueRef = useRef<ChatMessage[]>([]);
+  const attachmentActiveRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const joiningRef = useRef(false);
   const groupsRef = useRef<DeviceGroup[]>([]);
   groupsRef.current = groups;
   const dmConversationsRef = useRef<DmConversation[]>([]);
   dmConversationsRef.current = dmConversations;
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
+  const selectedDmPeerRef = useRef<string | null>(null);
+  selectedDmPeerRef.current = selectedDmPeer;
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
+  const textDraftRef = useRef('');
+  textDraftRef.current = textDraft;
+  const replyToRef = useRef<ChatMessage | null>(null);
+  replyToRef.current = replyTo;
+  const pendingFileRef = useRef<File | null>(null);
+  pendingFileRef.current = pendingFile;
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const memberPickerRef = useRef<HTMLDivElement | null>(null);
+  const hasLoadedOnceRef = useRef(false);
+  const loadAllInFlightRef = useRef<Promise<number> | null>(null);
+  const loadAllQueuedRef = useRef<Promise<number> | null>(null);
+  const loadMessagesInFlightRef = useRef<Map<ConvKey, Promise<void>>>(
+    new Map());
+  // Per-conversation caches: switching (or a notification tap)
+  // restores messages + composer exactly, with no blank flash.
+  const messagesCacheRef = useRef<Map<ConvKey, ChatMessage[]>>(new Map());
+  const composerSnapshotsRef = useRef<Map<ConvKey, {
+    text: string;
+    replyTo: ChatMessage | null;
+    pendingFile: File | null;
+    pendingPreviewUrl: string | null;
+  }>>(new Map());
+  const prevConvKeyRef = useRef<ConvKey | null>(null);
+  const renameDirtyRef = useRef(false);
+  const seenSystemNotificationIdsRef = useRef<Set<string>>(new Set());
+  const systemNotificationsRef = useRef<Map<string, {
+    note: Notification; key: ConvKey;
+  }>>(new Map());
   // Incoming-call ringing: oscillator after user interaction
   // (autoplay-safe), vibration where available, visual banner
   // always. Stops on join / leave / decline / call end, 30s cap.
@@ -368,7 +643,8 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const selected = groups.find((g) => g.id === selectedId) || null;
   const selectedDm = dmConversations.find(
     (c) => c.peer.deviceId === selectedDmPeer) || null;
-  const currentConvKey: ConvKey | null = tab === 'public' ? 'public'
+  const currentConvKey: ConvKey | null = tab === 'public'
+    ? (publicEnabled ? 'public' : null)
     : tab === 'dms' ? (selectedDmPeer ? `dm:${selectedDmPeer}` : null)
       : (selectedId ? `group:${selectedId}` : null);
   const currentConvKeyRef = useRef<ConvKey | null>(null);
@@ -385,6 +661,7 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
   const request = useCallback(async (
     path: string,
     init: RequestInit = {},
+    options: { silent?: boolean } = {},
   ): Promise<{ ok: boolean; body: Record<string, unknown> }> => {
     const res = await fetch(path, {
       ...init,
@@ -396,18 +673,90 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
     }
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      setFeedback({
-        type: 'err',
-        text: String(body.error || body.detail || `Request failed (HTTP ${res.status}).`),
-      });
+      // Silent (refresh) failures are reported once by the caller,
+      // never as a stack of layout-shifting banners.
+      if (!options.silent) {
+        setFeedback({
+          type: 'err',
+          text: String(body.error || body.detail || `Request failed (HTTP ${res.status}).`),
+        });
+      }
       return { ok: false, body };
     }
     return { ok: true, body };
   }, [headers, onUnauthorized]);
 
+  const rememberEndedSession = useCallback((sessionId?: string | null) => {
+    if (!sessionId) return;
+    const ended = endedSessionsRef.current;
+    ended.add(sessionId);
+    // Bounded: only recent ends can still race a stale snapshot.
+    while (ended.size > 200) {
+      const oldest = ended.values().next().value as string;
+      ended.delete(oldest);
+    }
+  }, []);
+
   const noteCallState = useCallback((key: ConvKey | null, call?: CallState | null) => {
     if (!key || !call) return;
-    setCallStates((prev) => ({ ...prev, [key]: call }));
+    // A stale HTTP snapshot (loadAll/loadMessages started before
+    // the call ended) must not flip an ended session back to
+    // active with its old participants.
+    if (call.active && call.sessionId
+      && endedSessionsRef.current.has(call.sessionId)) return;
+    const next: CallState = call.active
+      ? call : { ...call, participants: [] };
+    setCallStates((prev) => {
+      const current = prev[key];
+      if (current && !current.active && current.sessionId
+        && next.active && next.sessionId === current.sessionId) {
+        return prev;
+      }
+      return current && sameJson(current, next)
+        ? prev : { ...prev, [key]: next };
+    });
+  }, []);
+
+  // Scroll/focus snapshot taken just before refreshed data is
+  // applied and restored after paint, so a refresh never jumps
+  // the page, the member picker, or the composer caret.
+  const captureUiPosition = useCallback(() => {
+    const composer = composerRef.current;
+    return {
+      scrollY: window.scrollY,
+      pickerTop: memberPickerRef.current?.scrollTop ?? null,
+      composerTop: composer?.scrollTop ?? null,
+      composerFocused: Boolean(composer)
+        && document.activeElement === composer,
+      selectionStart: composer?.selectionStart ?? null,
+      selectionEnd: composer?.selectionEnd ?? null,
+    };
+  }, []);
+
+  const restoreUiPosition = useCallback((
+    snap: ReturnType<typeof captureUiPosition>,
+  ) => {
+    window.requestAnimationFrame(() => {
+      if (Math.abs(window.scrollY - snap.scrollY) > 1) {
+        window.scrollTo(0, snap.scrollY);
+      }
+      if (memberPickerRef.current && snap.pickerTop !== null
+        && memberPickerRef.current.scrollTop !== snap.pickerTop) {
+        memberPickerRef.current.scrollTop = snap.pickerTop;
+      }
+      const composer = composerRef.current;
+      if (composer && snap.composerFocused
+        && document.activeElement === composer) {
+        if (snap.composerTop !== null) composer.scrollTop = snap.composerTop;
+        if (snap.selectionStart !== null && snap.selectionEnd !== null
+          && (composer.selectionStart !== snap.selectionStart
+            || composer.selectionEnd !== snap.selectionEnd)) {
+          try {
+            composer.setSelectionRange(snap.selectionStart, snap.selectionEnd);
+          } catch { /* composer replaced meanwhile */ }
+        }
+      }
+    });
   }, []);
 
   const markConvRead = useCallback(async (convKey: ConvKey) => {
@@ -415,112 +764,313 @@ export function DeviceGroupsAdminCard({ adminToken, onUnauthorized }: Props) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
-    }).catch(() => null);
+    }, { silent: true }).catch(() => null);
     if (convKey === 'public') {
-      setPublicRoom((prev) => (prev ? { ...prev, unreadCount: 0 } : prev));
+      setPublicRoom((prev) => (prev && (prev.unreadCount || 0) > 0
+        ? { ...prev, unreadCount: 0 } : prev));
     } else if (convKey.startsWith('dm:')) {
       const peer = convKey.slice(3);
-      setDmConversations((prev) => prev.map(
-        (c) => (c.peer.deviceId === peer ? { ...c, unreadCount: 0 } : c)));
+      setDmConversations((prev) => {
+        const at = prev.findIndex((c) => c.peer.deviceId === peer);
+        if (at < 0 || (prev[at].unreadCount || 0) === 0) return prev;
+        const next = [...prev];
+        next[at] = { ...prev[at], unreadCount: 0 };
+        return next;
+      });
     } else {
       const id = convKey.slice(6);
-      setGroups((prev) => prev.map(
-        (g) => (g.id === id ? { ...g, unreadCount: 0 } : g)));
+      setGroups((prev) => {
+        const at = prev.findIndex((g) => g.id === id);
+        if (at < 0 || (prev[at].unreadCount || 0) === 0) return prev;
+        const next = [...prev];
+        next[at] = { ...prev[at], unreadCount: 0 };
+        return next;
+      });
     }
   }, [request]);
 
-  const loadMessages = useCallback(async (convKey: ConvKey) => {
-    const { ok, body } = await request(`${messagesPath(convKey)}?limit=100`);
-    if (ok && currentConvKeyRef.current === convKey) {
-      setMessages((body.messages as ChatMessage[]) || []);
-      const conv = body.conversation as { call?: CallState } | undefined;
-      if (conv?.call) noteCallState(convKey, conv.call);
-      if (Array.isArray(body.iceServers)) {
-        iceServersRef.current = body.iceServers as RTCIceServer[];
+  const loadMessages = useCallback((
+    convKey: ConvKey,
+    options: { silent?: boolean } = {},
+  ): Promise<void> => {
+    const inFlight = loadMessagesInFlightRef.current.get(convKey);
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      if (!(messagesCacheRef.current.get(convKey)?.length)) {
+        setMessagesLoadingKey(convKey);
       }
-      void markConvRead(convKey);
-    }
-  }, [request, markConvRead, noteCallState]);
+      try {
+        const { ok, body } = await request(
+          `${messagesPath(convKey)}?limit=100`, {},
+          { silent: options.silent });
+        if (!ok) return; // keep showing cached/current messages
+        const fetched = (body.messages as ChatMessage[]) || [];
+        messagesCacheRef.current.set(convKey, stableListById(
+          messagesCacheRef.current.get(convKey) || [], fetched,
+          (m) => m.id));
+        const conv = body.conversation as { call?: CallState } | undefined;
+        if (conv?.call) noteCallState(convKey, conv.call);
+        if (Array.isArray(body.iceServers)) {
+          iceServersRef.current = body.iceServers as RTCIceServer[];
+        }
+        if (currentConvKeyRef.current === convKey) {
+          const snap = hasLoadedOnceRef.current
+            ? captureUiPosition() : null;
+          setMessages((prev) => stableListById(prev, fetched, (m) => m.id));
+          if (snap) restoreUiPosition(snap);
+        }
+        // Only POST read when something is actually unread, so a
+        // refresh with nothing new causes no state churn at all.
+        if (currentConvKeyRef.current === convKey
+          && fetched.some((m) => !m.mine && !m.read)) {
+          void markConvRead(convKey);
+        }
+      } catch {
+        // Network error: current messages stay on screen.
+      } finally {
+        setMessagesLoadingKey((prev) => (prev === convKey ? null : prev));
+      }
+    })();
+    loadMessagesInFlightRef.current.set(convKey, run);
+    void run.then(() => {
+      if (loadMessagesInFlightRef.current.get(convKey) === run) {
+        loadMessagesInFlightRef.current.delete(convKey);
+      }
+    });
+    return run;
+  }, [request, markConvRead, noteCallState,
+    captureUiPosition, restoreUiPosition]);
 
-  const loadAll = useCallback(async (): Promise<number> => {
-    setLoading(true);
-    let unreadTotal = 0;
-    try {
-      const [groupsRes, devicesRes, publicRes, dmRes] = await Promise.all([
-        request('/api/admin/device-groups'),
-        request('/api/admin/devices'),
-        request('/api/admin/public'),
-        request('/api/admin/dm'),
-      ]);
-      if (groupsRes.ok) {
-        const next = (groupsRes.body.groups as DeviceGroup[]) || [];
-        unreadTotal += next.reduce((sum, g) => sum + (g.unreadCount || 0), 0);
-        setGroups(next);
-        for (const g of next) noteCallState(`group:${g.id}`, g.call);
-        if (Array.isArray(groupsRes.body.iceServers)) {
-          iceServersRef.current = groupsRes.body.iceServers as RTCIceServer[];
-        }
-        setSelectedId((prev) => (prev && next.some((g) => g.id === prev)
-          ? prev : (next[0]?.id ?? null)));
+  // Smooth refresh: never blanks lists/messages, never resets the
+  // selected tab/conversation, drafts, call or scroll. Concurrent
+  // refreshes (manual + socket + new message) coalesce into one
+  // fetch, with one trailing run for a manual click mid-flight,
+  // so results cannot land twice and flicker.
+  const loadAllRef = useRef<(
+    options?: { manual?: boolean; reloadMessages?: boolean },
+  ) => Promise<number>>(async () => 0);
+  const loadAll = useCallback((
+    options: { manual?: boolean; reloadMessages?: boolean } = {},
+  ): Promise<number> => {
+    if (loadAllInFlightRef.current) {
+      if (!options.manual) return loadAllInFlightRef.current;
+      setRefreshing(true);
+      if (!loadAllQueuedRef.current) {
+        loadAllQueuedRef.current = loadAllInFlightRef.current.then(() => {
+          loadAllQueuedRef.current = null;
+          return loadAllRef.current({ manual: true, reloadMessages: true });
+        });
       }
-      if (devicesRes.ok) {
-        setDevices(((devicesRes.body.devices as DeviceLite[]) || [])
-          .map((d) => ({ id: d.id, name: d.name, status: d.status, online: d.online })));
-      }
-      if (publicRes.ok) {
-        const room = publicRes.body.public as PublicRoom;
-        unreadTotal += room?.unreadCount || 0;
-        setPublicRoom(room);
-        noteCallState('public', room?.call);
-      }
-      if (dmRes.ok) {
-        const convs = (dmRes.body.conversations as DmConversation[]) || [];
-        unreadTotal += convs.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-        setDmConversations(convs);
-        for (const c of convs) {
-          if (c.peer.deviceId) noteCallState(`dm:${c.peer.deviceId}`, c.call);
-        }
-        setSelectedDmPeer((prev) => (
-          prev && convs.some((c) => c.peer.deviceId === prev)
-            ? prev : (convs[0]?.peer.deviceId ?? null)));
-      }
-    } catch {
-      setFeedback({ type: 'err', text: 'Network error while loading chat.' });
-    } finally {
-      setLoading(false);
+      return loadAllQueuedRef.current;
     }
-    return unreadTotal;
-  }, [request, noteCallState]);
+    const showIndicator = Boolean(options.manual)
+      || !hasLoadedOnceRef.current;
+    if (showIndicator) setRefreshing(true);
+    const run = (async (): Promise<number> => {
+      let unreadTotal = 0;
+      let failures = 0;
+      try {
+        const [groupsRes, devicesRes, publicRes, dmRes, settingsRes] =
+          await Promise.all([
+            request('/api/admin/device-groups', {}, { silent: true }),
+            request('/api/admin/devices', {}, { silent: true }),
+            request('/api/admin/public', {}, { silent: true }),
+            request('/api/admin/dm', {}, { silent: true }),
+            request('/api/admin/chat/settings', {}, { silent: true }),
+          ]);
+        failures = [groupsRes, devicesRes, publicRes, dmRes, settingsRes]
+          .filter((res) => !res.ok).length;
+        const snap = hasLoadedOnceRef.current
+          ? captureUiPosition() : null;
+        const nextPublicEnabled = typeof settingsRes.body.publicEnabled === 'boolean'
+          ? settingsRes.body.publicEnabled
+          : typeof publicRes.body.publicEnabled === 'boolean'
+            ? publicRes.body.publicEnabled : null;
+        if (nextPublicEnabled !== null) {
+          const wasEnabled = publicEnabledRef.current;
+          publicEnabledRef.current = nextPublicEnabled;
+          setPublicEnabled((prev) => (prev === nextPublicEnabled
+            ? prev : nextPublicEnabled));
+          if (!nextPublicEnabled && wasEnabled) {
+            setPublicRoom(null);
+            setTab((prev) => (prev === 'public' ? 'groups' : prev));
+            setInvite((prev) => (prev && prev.roomType === 'public'
+              ? null : prev));
+            setToasts((prev) => (prev.some((t) => t.key === 'public')
+              ? prev.filter((t) => t.key !== 'public') : prev));
+            noteCallState('public',
+              { active: false, participants: [], sessionId: null });
+            if (callKeyRef.current === 'public') leaveCall();
+          }
+        }
+        if (groupsRes.ok) {
+          const next = (groupsRes.body.groups as DeviceGroup[]) || [];
+          unreadTotal += next.reduce((sum, g) => sum + (g.unreadCount || 0), 0);
+          setGroups((prev) => stableListById(prev, next, (g) => g.id));
+          for (const g of next) noteCallState(`group:${g.id}`, g.call);
+          if (Array.isArray(groupsRes.body.iceServers)) {
+            iceServersRef.current = groupsRes.body.iceServers as RTCIceServer[];
+          }
+          // Preserve the open group (even mid-call); only fall
+          // back when it is truly gone and no call is live in it.
+          setSelectedId((prev) => {
+            if (prev && next.some((g) => g.id === prev)) return prev;
+            if (prev && callKeyRef.current === `group:${prev}`) return prev;
+            return next[0]?.id ?? null;
+          });
+          const selectedGroup = next.find(
+            (g) => g.id === selectedIdRef.current);
+          if (selectedGroup && !renameDirtyRef.current) {
+            setRename((prev) => (prev === selectedGroup.name
+              ? prev : selectedGroup.name));
+          }
+        }
+        if (devicesRes.ok) {
+          const nextDevices = ((devicesRes.body.devices as DeviceLite[]) || [])
+            .map((d) => ({
+              id: d.id, name: d.name, status: d.status, online: d.online,
+            }));
+          setDevices((prev) => stableListById(prev, nextDevices, (d) => d.id));
+        }
+        if (publicRes.ok) {
+          const room = (publicRes.body.public as PublicRoom | null) || null;
+          if (room && publicEnabledRef.current) {
+            unreadTotal += room.unreadCount || 0;
+            setPublicRoom((prev) => (prev
+              ? stableValue(prev, room) : room));
+            noteCallState('public', room.call);
+          } else {
+            setPublicRoom((prev) => (prev === null ? prev : null));
+          }
+        }
+        if (dmRes.ok) {
+          const convs = (dmRes.body.conversations as DmConversation[]) || [];
+          unreadTotal += convs.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+          setDmConversations((prev) => stableListById(
+            prev, convs, (c) => c.peer.deviceId || c.id));
+          for (const c of convs) {
+            if (c.peer.deviceId) noteCallState(`dm:${c.peer.deviceId}`, c.call);
+          }
+          setSelectedDmPeer((prev) => {
+            if (prev && convs.some((c) => c.peer.deviceId === prev)) return prev;
+            if (prev && callKeyRef.current === `dm:${prev}`) return prev;
+            return convs[0]?.peer.deviceId ?? null;
+          });
+        }
+        if (snap) restoreUiPosition(snap);
+        if (options.manual || options.reloadMessages
+          || !hasLoadedOnceRef.current) {
+          const key = currentConvKeyRef.current;
+          if (key) await loadMessages(key, { silent: true });
+        }
+      } catch {
+        failures = Math.max(failures, 1);
+      } finally {
+        hasLoadedOnceRef.current = true;
+        setHasLoadedOnce((prev) => (prev ? prev : true));
+        if (failures > 0 && (options.manual || showIndicator)) {
+          const text = 'Refresh failed — showing the previous data. '
+            + 'Check the connection and tap Refresh again.';
+          setFeedback((prev) => (prev?.text === text
+            ? prev : { type: 'err', text }));
+        } else if (failures === 0 && options.manual) {
+          setFeedback((prev) => (prev?.text.startsWith('Refresh failed')
+            ? null : prev));
+        }
+        if (!loadAllQueuedRef.current) setRefreshing(false);
+      }
+      return unreadTotal;
+    })();
+    loadAllInFlightRef.current = run;
+    void run.then(() => {
+      if (loadAllInFlightRef.current === run) {
+        loadAllInFlightRef.current = null;
+      }
+    });
+    return run;
+  }, [request, noteCallState, loadMessages,
+    captureUiPosition, restoreUiPosition]);
+  loadAllRef.current = loadAll;
 
   useEffect(() => { void loadAll(); }, [loadAll]);
 
+  // Persist tab/conversation + draft for a browser refresh.
   useEffect(() => {
+    try {
+      window.sessionStorage.setItem(CHAT_UI_STORAGE_KEY, JSON.stringify({
+        tab, selectedId, selectedDmPeer,
+      }));
+    } catch { /* storage unavailable */ }
+  }, [tab, selectedId, selectedDmPeer]);
+
+  useEffect(() => {
+    // Skip the switch render itself: textDraft still holds the
+    // outgoing conversation's draft until the switch effect below
+    // restores the incoming one.
+    if (currentConvKey && prevConvKeyRef.current === currentConvKey) {
+      writeStoredDraft(currentConvKey, textDraft);
+    }
+  }, [currentConvKey, textDraft]);
+
+  useEffect(() => {
+    renameDirtyRef.current = false;
     setRename(selected?.name || '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
+  // Conversation switch (tab, list tap, or notification tap):
+  // cache the outgoing messages + composer, restore the incoming
+  // ones instantly, then merge fresh messages in place. Photo /
+  // voice blob URLs stay cached, so nothing reloads or flashes.
   useEffect(() => {
-    setReplyTo(null);
-    setTextDraft('');
-    setMessages([]);
-    setPendingFile(null);
-    if (pendingPreviewUrlRef.current) {
-      URL.revokeObjectURL(pendingPreviewUrlRef.current);
-      setPendingPreviewUrl(null);
+    const prevKey = prevConvKeyRef.current;
+    if (prevKey && prevKey !== currentConvKey) {
+      messagesCacheRef.current.set(prevKey, messagesRef.current);
+      composerSnapshotsRef.current.set(prevKey, {
+        text: textDraftRef.current,
+        replyTo: replyToRef.current,
+        pendingFile: pendingFileRef.current,
+        pendingPreviewUrl: pendingPreviewUrlRef.current,
+      });
     }
-    setAttachmentState({});
-    attachmentLoadingRef.current.clear();
-    setAttachmentUrls((prev) => {
-      for (const url of Object.values(prev)) URL.revokeObjectURL(url);
-      return {};
+    prevConvKeyRef.current = currentConvKey;
+    if (!currentConvKey) return;
+    setMessages((prev) => {
+      const cached = messagesCacheRef.current.get(currentConvKey);
+      if (cached) return prev === cached ? prev : cached;
+      return prev.length === 0 ? prev : [];
     });
-    setAudioUrls((prev) => {
-      for (const url of Object.values(prev)) URL.revokeObjectURL(url);
-      return {};
-    });
-    if (currentConvKey) void loadMessages(currentConvKey);
+    if (prevKey && prevKey !== currentConvKey) {
+      const snap = composerSnapshotsRef.current.get(currentConvKey);
+      if (snap) {
+        composerSnapshotsRef.current.delete(currentConvKey);
+        setTextDraft(snap.text);
+        setReplyTo(snap.replyTo);
+        setPendingFile(snap.pendingFile);
+        setPendingPreviewUrl(snap.pendingPreviewUrl);
+      } else {
+        setTextDraft(readStoredDraft(currentConvKey));
+        setReplyTo(null);
+        setPendingFile(null);
+        setPendingPreviewUrl(null);
+      }
+    }
+    // Initial/restored load stays silent: loadAll reports once,
+    // and a restored Public/deleted conversation falls back
+    // without an error-banner flash.
+    void loadMessages(currentConvKey,
+      { silent: !hasLoadedOnceRef.current });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentConvKey]);
+
+  // Composer auto-grow: comfortable two-line start, grows with
+  // the draft up to a cap, then scrolls inside the textarea.
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
+  }, [textDraft, currentConvKey]);
 
   // ---- WebRTC mesh -------------------------------------------------------
 
@@ -635,8 +1185,79 @@ const ringBeep = useCallback(() => {
   // interaction (autoplay-safe), vibration where available,
   // browser Notification when granted and tab hidden. Unread
   // badges come from loadAll() server counts.
+  const closeSystemNotifications = useCallback((
+    match: (id: string, key: ConvKey) => boolean,
+  ) => {
+    for (const [id, entry] of [...systemNotificationsRef.current]) {
+      if (!match(id, entry.key)) continue;
+      try { entry.note.close(); } catch { /* already closed */ }
+      systemNotificationsRef.current.delete(id);
+    }
+  }, []);
+
+  // Clear the incoming-call invite + ringing + system alert for
+  // a room/session that has ended. Matching by room as well as
+  // session: an inactive state may carry no sessionId, and a
+  // stale invite for that room must not keep ringing. A newer
+  // invite for a different room/session is left alone.
+  const clearCallInviteFor = useCallback((
+    key: ConvKey | null,
+    sessionId?: string | null,
+  ) => {
+    const currentInvite = inviteRef.current;
+    const inviteKey = currentInvite
+      ? callKeyOf(currentInvite.roomType, currentInvite.roomId,
+        currentInvite.conversationId)
+      : null;
+    const inviteMatches = Boolean(currentInvite && (
+      (key && inviteKey === key)
+      || (sessionId && currentInvite.sessionId === sessionId)));
+    if (inviteMatches) {
+      inviteRef.current = null;
+      setInvite(null);
+    }
+    const ring = ringRef.current;
+    if (ring && ((sessionId && ring.sessionId === sessionId)
+      || (inviteMatches && currentInvite
+        && ring.sessionId === currentInvite.sessionId))) {
+      stopRinging();
+    }
+    const alertSession = sessionId
+      || (inviteMatches ? currentInvite?.sessionId : null);
+    if (alertSession) {
+      closeSystemNotifications((id) => id === `call-${alertSession}`);
+    }
+  }, [closeSystemNotifications, stopRinging]);
+
+  // Should an ended/inactive event for (key, sessionId) tear
+  // down the local call? Only when it is the call Admin is in
+  // or is joining. An older session ending must not kill a
+  // fresh call started in the same room right after leaving.
+  const endedStopsLocalCall = useCallback((
+    key: ConvKey | null,
+    sessionId?: string | null,
+  ): boolean => {
+    if (!key || callKeyRef.current !== key) return false;
+    const currentSession = callSessionRef.current;
+    if (sessionId && currentSession && sessionId !== currentSession) {
+      return false;
+    }
+    const pending = pendingJoinRef.current;
+    if (sessionId && pending && pending.key === key
+      && pending.sessionId !== sessionId
+      && currentSession !== sessionId) {
+      return false;
+    }
+    return true;
+  }, []);
+
   const openConversation = useCallback((key: ConvKey) => {
-    if (key === 'public') setTab('public');
+    // Opening the conversation makes its system alerts obsolete.
+    closeSystemNotifications((_id, noteKey) => noteKey === key);
+    if (key === 'public') {
+      if (publicEnabledRef.current) setTab('public');
+      else setTab('groups');
+    }
     else if (key.startsWith('dm:')) {
       setTab('dms');
       setSelectedDmPeer(key.slice(3));
@@ -644,29 +1265,69 @@ const ringBeep = useCallback(() => {
       setTab('groups');
       setSelectedId(key.slice(6));
     }
-  }, []);
+  }, [closeSystemNotifications]);
 
-  const showMessageToast = useCallback((chat: ChatMessage, key: ConvKey) => {
-    const room = key === 'public' ? 'Public'
-      : key.startsWith('dm:')
-        ? (dmConversationsRef.current.find(
-          (c) => c.peer.deviceId === key.slice(3))?.name
-          || chat.senderName || 'Direct message')
-        : (groupsRef.current.find((g) => g.id === key.slice(6))?.name
-          || 'Group');
+  // System (browser) notification: only when permission is
+  // granted AND this tab is hidden — the in-page toast covers
+  // the visible case, so the two never double-alert. Deduped by
+  // id against the toast, and by tag per conversation/call.
+  // Click focuses this tab and opens the conversation.
+  const showSystemNotification = useCallback((
+    id: string, title: string, body: string, key: ConvKey,
+    options: { tag?: string; requireInteraction?: boolean } = {},
+  ) => {
+    if (seenSystemNotificationIdsRef.current.has(id)) return;
+    try {
+      if (typeof Notification === 'undefined'
+        || Notification.permission !== 'granted'
+        || !document.hidden) return;
+      seenSystemNotificationIdsRef.current.add(id);
+      const note = new Notification(title, {
+        body,
+        tag: options.tag || `fc-chat-${key}`,
+        renotify: true,
+        requireInteraction: Boolean(options.requireInteraction),
+      } as NotificationOptions);
+      systemNotificationsRef.current.set(id, { note, key });
+      note.onclick = () => {
+        window.focus();
+        openConversation(key);
+        sectionRef.current?.scrollIntoView(
+          { behavior: 'smooth', block: 'start' });
+        try { note.close(); } catch { /* ignore */ }
+        systemNotificationsRef.current.delete(id);
+      };
+      note.onclose = () => {
+        systemNotificationsRef.current.delete(id);
+      };
+    } catch { /* system notification is best-effort */ }
+  }, [openConversation]);
+
+  const showMessageToast = useCallback((
+    chat: ChatMessage, key: ConvKey, durationMs = 6000,
+    options: { systemNotification?: boolean } = {},
+  ) => {
+    const room = chat.conversationName
+      || (key === 'public' ? 'Public'
+        : key.startsWith('dm:')
+          ? (dmConversationsRef.current.find(
+            (c) => c.peer.deviceId === key.slice(3))?.name
+            || chat.senderName || 'Direct message')
+          : (groupsRef.current.find((g) => g.id === key.slice(6))?.name
+            || 'Group'));
     const typeLabel = chat.kind === 'attachment'
       ? (isImageAttachment(chat) ? 'Photo' : 'Attachment')
       : chat.kind === 'location' ? 'Location'
         : chat.kind === 'voice' ? 'Voice message' : 'Message';
-    const preview = messagePreview(chat);
+    const preview = chat.preview || messagePreview(chat);
     const title = `${chat.senderName || 'Device'} · ${room}`;
     const body = `${typeLabel}${preview ? ` — ${preview}` : ''}`;
     const toast = { id: chat.id, key, title, body };
     setToasts((prev) => [...prev.filter((t) => t.id !== chat.id), toast]
-      .slice(-3));
+      .slice(-5));
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== chat.id));
-    }, 6000);
+    }, durationMs);
     try {
       if (ringUnlockedRef.current) {
         if (!ringAudioRef.current) ringAudioRef.current = new AudioContext();
@@ -689,26 +1350,162 @@ const ringBeep = useCallback(() => {
       }
     } catch { /* notification sound is best-effort */ }
     try { navigator.vibrate?.([80]); } catch { /* ignore */ }
+    if (options.systemNotification !== false) {
+      showSystemNotification(chat.id, title, body, key);
+    }
+  }, [showSystemNotification]);
+
+  // Keep the button state truthful if permission is changed in
+  // browser/site settings while this page stays open.
+  useEffect(() => {
+    const sync = () => setNotifyPermission((prev) => {
+      const next = currentNotificationPermission();
+      return prev === next ? prev : next;
+    });
+    sync();
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    let status: PermissionStatus | null = null;
+    let cancelled = false;
     try {
-      if (typeof Notification !== 'undefined'
-        && Notification.permission === 'granted' && document.hidden) {
-        const note = new Notification(title, { body, tag: `fc-chat-${key}` });
-        note.onclick = () => {
-          window.focus();
-          openConversation(key);
-          note.close();
-        };
-      }
-    } catch { /* ignore */ }
-  }, [openConversation]);
+      void navigator.permissions
+        ?.query({ name: 'notifications' as PermissionName })
+        .then((next) => {
+          if (cancelled) return;
+          status = next;
+          status.onchange = sync;
+        })
+        .catch(() => {});
+    } catch { /* permissions API unavailable */ }
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+      if (status) status.onchange = null;
+    };
+  }, []);
 
   const requestNotificationPermission = useCallback(async () => {
+    if (notifyRequesting) return;
+    const current = currentNotificationPermission();
+    setNotifyPermission(current);
+    if (current === 'unsupported') {
+      setFeedback({
+        type: 'err',
+        text: 'This browser cannot show system notifications here. '
+          + 'In-page popups still work.',
+      });
+      return;
+    }
+    if (current === 'granted') {
+      setFeedback({
+        type: 'ok',
+        text: 'Browser notifications are already enabled. New messages '
+          + 'and calls show a system alert when this tab is hidden.',
+      });
+      return;
+    }
+    if (current === 'denied') {
+      // The browser will not ask again while blocked; the user
+      // must allow this site in browser/site settings first.
+      setFeedback({
+        type: 'err',
+        text: 'Notifications are blocked for this site. Allow '
+          + 'notifications in your browser/site settings, then tap '
+          + '“Notifications blocked” again. In-page popups still work.',
+      });
+      return;
+    }
+    setNotifyRequesting(true);
     try {
-      if (typeof Notification === 'undefined') return;
       const result = await Notification.requestPermission();
       setNotifyPermission(result);
-    } catch { /* unsupported */ }
-  }, []);
+      if (result === 'granted') {
+        setFeedback({
+          type: 'ok',
+          text: 'Browser notifications enabled. New messages and calls '
+            + 'will show a system alert when this tab is hidden; tap '
+            + 'the alert to open the conversation.',
+        });
+      } else if (result === 'denied') {
+        setFeedback({
+          type: 'err',
+          text: 'Notifications were blocked. Allow notifications for '
+            + 'this site in your browser/site settings to get system '
+            + 'alerts. In-page popups still work.',
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: 'Notification permission was not granted yet. Tap '
+            + '“Enable notifications” and choose Allow in the browser '
+            + 'prompt.',
+        });
+      }
+    } catch {
+      setNotifyPermission(currentNotificationPermission());
+      setFeedback({
+        type: 'err',
+        text: 'Could not ask the browser for notification permission. '
+          + 'In-page popups still work.',
+      });
+    } finally {
+      setNotifyRequesting(false);
+    }
+  }, [notifyRequesting]);
+
+  // Offline -> online missed-message sync. Runs on EVERY socket
+  // auth (first connect and every reconnect): fetch the unread
+  // summary (counts + latest unread per conversation) and show
+  // one summary popup plus individual latest popups. Deduped by
+  // message id against live popups: own/read/already-seen and
+  // Public-off messages never popup, and a reconnect with no new
+  // unread stays silent.
+  const syncMissedPopups = useCallback(async () => {
+    let body: Record<string, unknown>;
+    try {
+      const res = await fetch('/api/admin/chat/unread', { headers: headers() });
+      if (!res.ok) return;
+      body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    } catch { return; }
+    const total = typeof body.total === 'number' ? body.total : 0;
+    if (total <= 0 || !Array.isArray(body.latest)) return;
+    const publicOff = body.publicEnabled === false || !publicEnabledRef.current;
+    const unseen: Array<{ chat: ChatMessage; key: ConvKey }> = [];
+    for (const raw of body.latest as ChatMessage[]) {
+      if (!raw || !raw.id || raw.senderKind === 'admin'
+        || raw.mine || raw.read) continue;
+      const key = convKeyOfMessage(raw);
+      if (!key || (key === 'public' && publicOff)) continue;
+      if (seenToastIdsRef.current.has(raw.id)) continue;
+      unseen.push({ chat: raw, key });
+    }
+    if (!unseen.length) return;
+    const convCount = [
+      ...Object.values((body.groups as Record<string, number>) || {}),
+      ...Object.values((body.dm as Record<string, number>) || {}),
+      publicOff ? 0 : (typeof body.public === 'number' ? body.public : 0),
+    ].filter((n) => n > 0).length;
+    const first = unseen[0];
+    const summaryId = `unread-sync-${first.chat.id}-${total}`;
+    if (!seenToastIdsRef.current.has(summaryId)) {
+      seenToastIdsRef.current.add(summaryId);
+      showMessageToast({
+        ...first.chat,
+        id: summaryId,
+        kind: 'text',
+        senderName: 'Missed messages',
+        conversationName: convCount > 1
+          ? `${convCount} conversations` : (first.chat.conversationName || 'Messages'),
+        preview: '',
+        text: `${total} unread message(s) — tap to open latest`,
+      }, first.key, 10000);
+    }
+    for (const { chat, key } of unseen.slice(0, 3)) {
+      seenToastIdsRef.current.add(chat.id);
+      showMessageToast(chat, key, 10000, { systemNotification: false });
+    }
+  }, [headers, showMessageToast]);
 
   const stopLocalCall = useCallback(() => {
     stopRinging();
@@ -726,7 +1523,10 @@ const ringBeep = useCallback(() => {
       audioContextRef.current = null;
     }
     setCallKey(null);
+    callKeyRef.current = null;
     setCallSessionId(null);
+    callSessionRef.current = null;
+    pendingJoinRef.current = null;
     setSelfId(null);
     setParticipants([]);
     setMuted(false);
@@ -810,9 +1610,27 @@ const ringBeep = useCallback(() => {
     return { conversationType: 'group', conversationId: key.slice(6), groupId: key.slice(6) };
   }
 
-  const joinCall = useCallback(async (key: ConvKey) => {
+  // expectedSessionId: the live session this join intends to
+  // enter (invite auto-accept / Join call), or null for a fresh
+  // Start call. If that session ends while the mic prompt is
+  // open, abort instead of resurrecting it as a new call that
+  // re-invites everyone.
+  const joinCall = useCallback(async (
+    key: ConvKey,
+    expectedSessionId?: string | null,
+  ) => {
+    if (key === 'public' && !publicEnabledRef.current) {
+      setFeedback({ type: 'err', text: 'Public room is turned off.' });
+      return;
+    }
+    if (expectedSessionId
+      && endedSessionsRef.current.has(expectedSessionId)) {
+      clearCallInviteFor(key, expectedSessionId);
+      return;
+    }
     if (joiningRef.current || callKeyRef.current === key) return;
     joiningRef.current = true;
+    pendingJoinRef.current = { key, sessionId: expectedSessionId || null };
     setJoining(true);
     setFeedback(null);
     try {
@@ -822,6 +1640,13 @@ const ringBeep = useCallback(() => {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      if (expectedSessionId
+        && endedSessionsRef.current.has(expectedSessionId)) {
+        for (const track of stream.getTracks()) track.stop();
+        clearCallInviteFor(key, expectedSessionId);
+        pendingJoinRef.current = null;
+        return;
+      }
       localStreamRef.current = stream;
       setCallKey(key);
       callKeyRef.current = key;
@@ -829,12 +1654,23 @@ const ringBeep = useCallback(() => {
       if (!sendSocket({ type: 'call_join', ...callJoinFields(key), muted: false })) {
         throw new Error('Live socket is not connected yet. Wait a moment and retry.');
       }
+      closeSystemNotifications(
+        (id, noteKey) => noteKey === key && id.startsWith('call-'));
       stopRinging(true);
+      const joiningInviteSession = inviteRef.current?.sessionId || null;
       const ringRemain = ringRef.current
         ? 1200 - (Date.now() - ringRef.current.startedAt) : 0;
       if (ringRemain > 0) {
-        window.setTimeout(() => setInvite(null), ringRemain);
+        window.setTimeout(() => {
+          // Only the invite being joined; never a newer one.
+          if (!joiningInviteSession
+            || inviteRef.current?.sessionId === joiningInviteSession) {
+            inviteRef.current = null;
+            setInvite(null);
+          }
+        }, ringRemain);
       } else {
+        inviteRef.current = null;
         setInvite(null);
       }
       startSpeakingDetection(stream);
@@ -848,7 +1684,8 @@ const ringBeep = useCallback(() => {
       joiningRef.current = false;
       setJoining(false);
     }
-  }, [sendSocket, startSpeakingDetection, stopLocalCall, stopRinging]);
+  }, [clearCallInviteFor, closeSystemNotifications, sendSocket,
+    startSpeakingDetection, stopLocalCall, stopRinging]);
 
   function leaveCall() {
     const key = callKeyRef.current;
@@ -857,10 +1694,57 @@ const ringBeep = useCallback(() => {
       suppressedSessionsRef.current.add(callSessionRef.current);
     }
     if (key) sendSocket({ type: 'call_leave', ...callJoinFields(key) });
+    if (key) {
+      closeSystemNotifications(
+        (id, noteKey) => noteKey === key && id.startsWith('call-'));
+    }
     stopRinging();
+    inviteRef.current = null;
     setInvite(null);
     stopLocalCall();
   }
+
+  // Public room on/off (Admin switch + public_room_updated socket
+  // event). Off: hide Public tab/content, leave a Public call,
+  // drop a Public invite/toasts, switch to Groups. The switch
+  // itself stays visible so Admin can turn it back on.
+  const applyPublicEnabled = useCallback((enabled: boolean) => {
+    publicEnabledRef.current = enabled;
+    setPublicEnabled(enabled);
+    if (enabled) return;
+    setPublicRoom(null);
+    setTab((prev) => (prev === 'public' ? 'groups' : prev));
+    setToasts((prev) => (prev.some((t) => t.key === 'public')
+      ? prev.filter((t) => t.key !== 'public') : prev));
+    closeSystemNotifications((_id, noteKey) => noteKey === 'public');
+    noteCallState('public', { active: false, participants: [], sessionId: null });
+    if (callKeyRef.current === 'public') leaveCall();
+    else clearCallInviteFor('public');
+  }, [clearCallInviteFor, closeSystemNotifications, noteCallState]);
+
+  const togglePublicRoom = useCallback(async (next: boolean) => {
+    if (publicToggleBusy) return;
+    setPublicToggleBusy(true);
+    try {
+      const { ok, body } = await request('/api/admin/chat/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ publicEnabled: next }),
+      });
+      if (ok) {
+        const enabled = typeof body.publicEnabled === 'boolean'
+          ? body.publicEnabled : next;
+        applyPublicEnabled(enabled);
+        setFeedback({
+          type: 'ok',
+          text: enabled ? 'Public room turned on.' : 'Public room turned off.',
+        });
+        if (enabled) void loadAll();
+      }
+    } finally {
+      setPublicToggleBusy(false);
+    }
+  }, [applyPublicEnabled, loadAll, publicToggleBusy, request]);
 
   function toggleMute() {
     const next = !muted;
@@ -877,12 +1761,23 @@ const ringBeep = useCallback(() => {
   // granted; otherwise surface the one-tap invite banner.
   const handleInvite = useCallback(async (incoming: CallInvite) => {
     if (!incoming.sessionId
-      || suppressedSessionsRef.current.has(incoming.sessionId)) return;
+      || suppressedSessionsRef.current.has(incoming.sessionId)
+      || endedSessionsRef.current.has(incoming.sessionId)) return;
     const key = callKeyOf(incoming.roomType, incoming.roomId, incoming.conversationId);
     if (!key) return;
+    if (key === 'public' && !publicEnabledRef.current) return;
     if (callKeyRef.current === key) return; // already in this call
     startRinging(incoming.sessionId);
-    setInvite(incoming); // visual incoming banner always
+    setInvite((prev) => (prev?.sessionId === incoming.sessionId
+      ? prev : incoming)); // visual incoming banner always
+    inviteRef.current = incoming;
+    showSystemNotification(
+      `call-${incoming.sessionId}`,
+      `Incoming call — ${incoming.name || 'chat'}`,
+      `${incoming.caller?.name || 'A device'} is calling. `
+        + 'Tap to open the conversation and join.',
+      key,
+      { tag: `fc-call-${key}`, requireInteraction: true });
     if (callKeyRef.current || joiningRef.current) {
       return; // busy in another call: show/ring, don't switch
     }
@@ -894,6 +1789,13 @@ const ringBeep = useCallback(() => {
     } catch {
       permission = 'prompt';
     }
+    if (endedSessionsRef.current.has(incoming.sessionId)) {
+      // Ended while the permission check was in flight: the
+      // call_ended handler already cleared invite/ringing; do
+      // not auto-join and resurrect it as a fresh call.
+      clearCallInviteFor(key, incoming.sessionId);
+      return;
+    }
     if (suppressedSessionsRef.current.has(incoming.sessionId)
       || callKeyRef.current) {
       if (!callKeyRef.current) stopRinging();
@@ -904,11 +1806,12 @@ const ringBeep = useCallback(() => {
         type: 'ok',
         text: `Incoming call in ${incoming.name || 'chat'} — joining automatically.`,
       });
-      await joinCall(key);
+      await joinCall(key, incoming.sessionId);
     }
     // Not auto-accepted: invite banner + ringing stay until
     // Join / Decline / call end.
-  }, [joinCall, startRinging, stopRinging]);
+  }, [clearCallInviteFor, joinCall, showSystemNotification,
+    startRinging, stopRinging]);
 
   // ---- Live socket ---------------------------------------------------------
 
@@ -917,7 +1820,6 @@ const ringBeep = useCallback(() => {
     let reconnectTimer: number | null = null;
     let backoffMs = 1000;
     let stopped = false;
-    let authedOnce = false;
     let authTimer: number | null = null;
     const connect = () => {
       if (stopped) return;
@@ -950,46 +1852,48 @@ const ringBeep = useCallback(() => {
           backoffMs = 1000;
           if (authTimer !== null) window.clearTimeout(authTimer);
           setSocketReady(true);
-          const reconnected = authedOnce;
-          authedOnce = true;
-          void loadAll().then((total) => {
-            // Offline sync summary popup after reconnect.
-            if (reconnected && total > 0) {
-              showMessageToast({
-                id: `unread-sync-${Date.now()}`,
-                kind: 'text', conversationType: 'public',
-                conversationId: 'public', groupId: null,
-                senderKind: 'device', senderDeviceId: null,
-                senderName: 'Messages', replyToId: null,
-                text: `${total} unread message(s) — tap to open`,
-                mimeType: null, durationMs: null, sizeBytes: null,
-                readBy: [], playedBy: [], readCount: 0,
-                createdAt: new Date().toISOString(), expiresAt: '',
-              }, 'public');
-            }
-          });
+          // First auth and every reconnect: refresh lists, then
+          // missed-message summary + latest popups (deduped).
+          void loadAll({ reloadMessages: true })
+            .then(() => syncMissedPopups());
         } else if (type === 'auth_error') {
           stopped = true;
           try { socket?.close(); } catch { /* ignore */ }
           onUnauthorized?.();
+        } else if (type === 'public_room_updated') {
+          const enabled = typeof message.publicEnabled === 'boolean'
+            ? message.publicEnabled : message.enabled !== false;
+          applyPublicEnabled(enabled);
+          if (enabled) void loadAll();
         } else if (type === 'group_updated' && message.group) {
           const group = message.group as DeviceGroup;
           setGroups((prev) => {
             const at = prev.findIndex((g) => g.id === group.id);
             if (at < 0) return [...prev, group];
+            const merged = {
+              ...group,
+              unreadCount: prev[at].unreadCount, call: prev[at].call,
+            };
+            if (sameJson(prev[at], merged)) return prev;
             const next = [...prev];
-            next[at] = { ...group, unreadCount: prev[at].unreadCount, call: prev[at].call };
+            next[at] = merged;
             return next;
           });
         } else if (type === 'group_deleted') {
           const groupId = String(message.groupId || '');
           setGroups((prev) => prev.filter((g) => g.id !== groupId));
+          // The group's call ended with it: clear state, invite
+          // and ringing even if call_ended was somehow missed.
+          noteCallState(`group:${groupId}`,
+            { active: false, participants: [], sessionId: null });
+          clearCallInviteFor(`group:${groupId}`);
           if (callKeyRef.current === `group:${groupId}`) stopLocalCall();
         } else if (type === 'chat_message_created' || type === 'voice_message_created'
           || type === 'attachment_message_created' || type === 'location_message_created') {
           const chat = message.message as ChatMessage;
-          if (!chat) return;
+          if (!chat || !chat.id) return;
           const key = convKeyOfMessage(chat);
+          if (key === 'public' && !publicEnabledRef.current) return;
           // Own = sender is Admin. Never trust chat.mine on a
           // socket broadcast: older servers sent the sender-relative
           // view (mine:true) to every recipient, suppressing popups.
@@ -999,8 +1903,14 @@ const ringBeep = useCallback(() => {
             setMessages((prev) => (prev.some((m) => m.id === chat.id)
               ? prev : [...prev, normalized]));
             if (!own) void markConvRead(key);
+          } else if (key) {
+            const cached = messagesCacheRef.current.get(key);
+            if (cached && !cached.some((m) => m.id === chat.id)) {
+              messagesCacheRef.current.set(key, [...cached, normalized]);
+            }
           }
-          if (!own && key && !seenToastIdsRef.current.has(chat.id)) {
+          if (!own && !chat.read && key
+            && !seenToastIdsRef.current.has(chat.id)) {
             // Popup even for the selected conversation: the Admin
             // card auto-selects the first group/DM and may be
             // scrolled out of view, so selected != seen.
@@ -1040,23 +1950,65 @@ const ringBeep = useCallback(() => {
             participants: (message.participants as CallParticipant[]) || [],
             sessionId: (message.sessionId as string) || null,
           };
-          noteCallState(key, call);
-          if (key && callKeyRef.current === key) {
-            setParticipants(call.participants);
-            if (call.sessionId) setCallSessionId(call.sessionId);
-          }
-          if (!call.active) {
-            if (ringRef.current?.sessionId === call.sessionId) stopRinging();
-            setInvite((prev) => (prev && prev.sessionId === call.sessionId
-              ? null : prev));
+          if (call.active && call.sessionId
+            && endedSessionsRef.current.has(call.sessionId)) {
+            // Stale active state for an ended session: ignore.
+          } else if (!call.active) {
+            // Everyone left: the call is over for Admin too.
+            // Clear state/participants, invite and ringing, and
+            // tear down the local call so Start call re-enables.
+            rememberEndedSession(call.sessionId);
+            noteCallState(key, { ...call, participants: [] });
+            clearCallInviteFor(key, call.sessionId);
+            if (endedStopsLocalCall(key, call.sessionId)) {
+              stopLocalCall();
+            }
+          } else {
+            noteCallState(key, call);
+            if (key && callKeyRef.current === key
+              && (!callSessionRef.current || !call.sessionId
+                || callSessionRef.current === call.sessionId
+                || pendingJoinRef.current?.key === key)) {
+              setParticipants((prev) => stableListById(
+                prev, call.participants, (participant) => participant.id));
+              if (call.sessionId) {
+                setCallSessionId(call.sessionId);
+                callSessionRef.current = call.sessionId;
+              }
+            }
           }
         } else if (type === 'call_joined') {
+          if (!callKeyRef.current) {
+            // Local call was already torn down (manual leave, or
+            // the session ended while this join was in flight and
+            // the server started a fresh one): leave at once so
+            // Admin does not linger as a zombie participant in a
+            // call the UI shows as ended. The resulting
+            // call_ended/inactive clears the audience invite.
+            const roomType = String(
+              message.roomType || message.conversationType || 'group');
+            sendSocket({
+              type: 'call_leave',
+              conversationType: roomType,
+              conversationId: (message.conversationId as string)
+                || (message.roomId as string) || null,
+              groupId: (message.groupId as string) || null,
+            });
+            setParticipants([]);
+            setSelfId(null);
+            setCallSessionId(null);
+            callSessionRef.current = null;
+            return;
+          }
           if (Array.isArray(message.iceServers)) {
             iceServersRef.current = message.iceServers as RTCIceServer[];
           }
           const self = String(message.selfId || '');
           setSelfId(self);
           setCallSessionId(String(message.sessionId || '') || null);
+          callSessionRef.current = String(message.sessionId || '') || null;
+          pendingJoinRef.current = null;
+          inviteRef.current = null;
           setInvite(null);
           const roster = (message.participants as CallParticipant[]) || [];
           setParticipants(roster);
@@ -1081,18 +2033,45 @@ const ringBeep = useCallback(() => {
             })();
           }
         } else if (type === 'call_participant_joined' && message.participant) {
-          const participant = message.participant as CallParticipant;
-          setParticipants((prev) => (prev.some((p) => p.id === participant.id)
-            ? prev : [...prev, participant]));
+          // Ignore roster events for an older session / after
+          // leaving: they must not repopulate a cleared call.
+          if (!callKeyRef.current
+            || (message.sessionId && callSessionRef.current
+              && String(message.sessionId) !== callSessionRef.current)) {
+            // stale
+          } else {
+            const participant = message.participant as CallParticipant;
+            setParticipants((prev) => (prev.some((p) => p.id === participant.id)
+              ? prev : [...prev, participant]));
+          }
         } else if (type === 'call_participant_left') {
-          const participantId = String(message.participantId || '');
-          closePeer(participantId);
-          setParticipants((prev) => prev.filter((p) => p.id !== participantId));
+          if (message.sessionId && callSessionRef.current
+            && String(message.sessionId) !== callSessionRef.current) {
+            // stale session: a same-id peer in the new call stays
+          } else {
+            const participantId = String(message.participantId || '');
+            closePeer(participantId);
+            setParticipants((prev) => prev.filter((p) => p.id !== participantId));
+          }
         } else if (type === 'call_participant_state') {
           const participantId = String(message.participantId || '');
-          setParticipants((prev) => prev.map((p) => (p.id === participantId
-            ? { ...p, muted: Boolean(message.muted), speaking: Boolean(message.speaking) }
-            : p)));
+          if (message.sessionId && callSessionRef.current
+            && String(message.sessionId) !== callSessionRef.current) {
+            // stale session
+          } else {
+            setParticipants((prev) => {
+              const at = prev.findIndex((participant) =>
+                participant.id === participantId);
+              if (at < 0) return prev;
+              const muted = Boolean(message.muted);
+              const speaking = Boolean(message.speaking);
+              if (prev[at].muted === muted
+                && prev[at].speaking === speaking) return prev;
+              const next = [...prev];
+              next[at] = { ...prev[at], muted, speaking };
+              return next;
+            });
+          }
         } else if (type === 'call_signal') {
           const from = String(message.from || '');
           const signal = message.signal as {
@@ -1100,6 +2079,8 @@ const ringBeep = useCallback(() => {
           } | undefined;
           const key = callKeyRef.current;
           if (!from || !signal || !key) return;
+          if (message.sessionId && callSessionRef.current
+            && String(message.sessionId) !== callSessionRef.current) return;
           void (async () => {
             try {
               const pc = ensurePeer(from);
@@ -1141,25 +2122,61 @@ const ringBeep = useCallback(() => {
             type: 'err',
             text: String(message.error || 'Call error.'),
           });
-          if (callKeyRef.current) stopLocalCall();
+          // Only tear down the local call when the error is for
+          // the call Admin is in/joining. A bad signal or an
+          // error for another room/session must not end it.
+          const key = callKeyOf(
+            String(message.roomType || message.conversationType || 'group'),
+            (message.roomId as string) || (message.groupId as string) || null,
+            (message.conversationId as string) || null,
+          );
+          const code = String(message.code || '');
+          if (code !== 'bad_signal' && key
+            && (callKeyRef.current === key
+              || pendingJoinRef.current?.key === key)
+            && endedStopsLocalCall(key,
+              String(message.sessionId || '') || null)) {
+            stopLocalCall();
+          } else if (code !== 'bad_signal' && !key
+            && pendingJoinRef.current) {
+            stopLocalCall();
+          }
         } else if (type === 'call_ended') {
           const key = callKeyOf(
             String(message.roomType || message.conversationType || 'group'),
             (message.roomId as string) || (message.groupId as string) || null,
             (message.conversationId as string) || null,
           );
-          if (key) noteCallState(key, { active: false, participants: [], sessionId: String(message.sessionId || '') || null });
-          if (ringRef.current?.sessionId === message.sessionId) stopRinging();
-          setInvite((prev) => (prev && prev.sessionId === message.sessionId
-            ? null : prev));
-          if (key && callKeyRef.current === key) stopLocalCall();
+          const sessionId = String(message.sessionId || '') || null;
+          rememberEndedSession(sessionId);
+          if (key) {
+            noteCallState(key, {
+              active: false, participants: [], sessionId,
+            });
+          }
+          clearCallInviteFor(key, sessionId);
+          if (endedStopsLocalCall(key, sessionId)) stopLocalCall();
         }
       };
       socket.onclose = () => {
         if (authTimer !== null) window.clearTimeout(authTimer);
+        // A stale socket closing after a newer one connected
+        // must not clear the new socket's call/invite state.
+        if (socketRef.current && socketRef.current !== socket) return;
         setSocketReady(false);
         if (socketRef.current === socket) socketRef.current = null;
         socket = null;
+        // Disconnected Admin is out of the call: clear local
+        // call, invite and ringing. On reconnect loadAll
+        // refreshes call states; a still-live call can be
+        // joined again from its panel (Start/Join call).
+        clearCallInviteFor(
+          inviteRef.current
+            ? callKeyOf(inviteRef.current.roomType,
+              inviteRef.current.roomId, inviteRef.current.conversationId)
+            : null,
+          inviteRef.current?.sessionId || ringRef.current?.sessionId || null);
+        stopRinging();
         if (callKeyRef.current) stopLocalCall();
         scheduleReconnect();
       };
@@ -1198,14 +2215,26 @@ const ringBeep = useCallback(() => {
       if (authTimer !== null) window.clearTimeout(authTimer);
       try { socket?.close(); } catch { /* ignore */ }
     };
-  }, [adminToken, closePeer, ensurePeer, handleInvite, loadAll, markConvRead,
-    noteCallState, onUnauthorized, sendSocket, showMessageToast,
-    stopLocalCall, stopRinging]);
+  }, [adminToken, applyPublicEnabled, clearCallInviteFor, closePeer,
+    endedStopsLocalCall, ensurePeer, handleInvite,
+    loadAll, markConvRead, noteCallState, onUnauthorized,
+    rememberEndedSession, sendSocket,
+    closeSystemNotifications, showMessageToast, stopLocalCall,
+    stopRinging, syncMissedPopups]);
 
   useEffect(() => () => {
     if (pendingPreviewUrlRef.current) {
       URL.revokeObjectURL(pendingPreviewUrlRef.current);
     }
+    for (const snap of composerSnapshotsRef.current.values()) {
+      if (snap.pendingPreviewUrl) {
+        URL.revokeObjectURL(snap.pendingPreviewUrl);
+      }
+    }
+    for (const entry of systemNotificationsRef.current.values()) {
+      try { entry.note.close(); } catch { /* ignore */ }
+    }
+    systemNotificationsRef.current.clear();
     for (const url of Object.values(attachmentUrlsRef.current)) {
       URL.revokeObjectURL(url);
     }
@@ -1466,11 +2495,14 @@ const ringBeep = useCallback(() => {
   }
 
   // Authenticated attachment blob: GET <messages base>/:id/attachment
-  // with the Admin bearer header, shown/downloaded via object URL.
+  // with the Admin bearer token, shown/downloaded via object URL.
+  // The message's own conversation path is used, so a photo still
+  // loads/caches correctly after switching conversations.
   async function fetchAttachmentBlob(
     message: ChatMessage,
+    options: { silent?: boolean } = {},
   ): Promise<Blob | null> {
-    const key = currentConvKeyRef.current;
+    const key = convKeyOfMessage(message) || currentConvKeyRef.current;
     if (!key) return null;
     const res = await fetch(
       `${messagesPath(key)}/${encodeURIComponent(message.id)}/attachment`,
@@ -1481,42 +2513,89 @@ const ringBeep = useCallback(() => {
       return null;
     }
     if (!res.ok) {
-      setFeedback({
-        type: 'err',
-        text: `Could not load attachment (HTTP ${res.status}).`,
-      });
+      if (!options.silent) {
+        setFeedback({
+          type: 'err',
+          text: `Could not load attachment (HTTP ${res.status}).`,
+        });
+      }
       return null;
     }
     return res.blob();
   }
 
-  async function loadAttachmentImage(message: ChatMessage) {
-    if (attachmentUrlsRef.current[message.id]
-      || attachmentLoadingRef.current.has(message.id)) return;
-    const key = currentConvKeyRef.current;
+  // Photo thumbnails auto-load when visible, at most 3 at a
+  // time, deduped by message id. Failures stay in the bubble
+  // (tap to retry) instead of stacking feedback banners.
+  async function loadAttachmentImageNow(message: ChatMessage) {
     attachmentLoadingRef.current.add(message.id);
-    setAttachmentState((prev) => ({ ...prev, [message.id]: 'loading' }));
     try {
-      const blob = await fetchAttachmentBlob(message);
+      const blob = await fetchAttachmentBlob(message, { silent: true });
       if (!blob) throw new Error('attachment load failed');
       const url = URL.createObjectURL(blob);
-      if (currentConvKeyRef.current !== key) {
+      if (!mountedRef.current) {
         URL.revokeObjectURL(url);
         return;
       }
-      setAttachmentUrls((prev) => ({ ...prev, [message.id]: url }));
+      setAttachmentUrls((prev) => {
+        if (prev[message.id]) {
+          URL.revokeObjectURL(url);
+          return prev;
+        }
+        return { ...prev, [message.id]: url };
+      });
       setAttachmentState((prev) => {
+        if (!(message.id in prev)) return prev;
         const next = { ...prev };
         delete next[message.id];
         return next;
       });
     } catch {
-      if (currentConvKeyRef.current === key) {
-        setAttachmentState((prev) => ({ ...prev, [message.id]: 'error' }));
+      if (mountedRef.current) {
+        setAttachmentState((prev) => (prev[message.id] === 'error'
+          ? prev : { ...prev, [message.id]: 'error' }));
       }
     } finally {
       attachmentLoadingRef.current.delete(message.id);
     }
+  }
+
+  function pumpAttachmentQueue() {
+    while (attachmentActiveRef.current < 3
+      && attachmentQueueRef.current.length > 0) {
+      const next = attachmentQueueRef.current.shift();
+      if (!next) break;
+      attachmentQueuedIdsRef.current.delete(next.id);
+      attachmentActiveRef.current += 1;
+      void loadAttachmentImageNow(next).finally(() => {
+        attachmentActiveRef.current -= 1;
+        pumpAttachmentQueue();
+      });
+    }
+  }
+
+  function loadAttachmentImage(message: ChatMessage) {
+    if (attachmentUrlsRef.current[message.id]
+      || attachmentLoadingRef.current.has(message.id)
+      || attachmentQueuedIdsRef.current.has(message.id)) return;
+    attachmentQueuedIdsRef.current.add(message.id);
+    attachmentQueueRef.current.push(message);
+    setAttachmentState((prev) => (prev[message.id] === 'loading'
+      ? prev : { ...prev, [message.id]: 'loading' }));
+    pumpAttachmentQueue();
+  }
+
+  function handlePhotoImageError(message: ChatMessage) {
+    const url = attachmentUrlsRef.current[message.id];
+    if (url) URL.revokeObjectURL(url);
+    setAttachmentUrls((prev) => {
+      if (!(message.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[message.id];
+      return next;
+    });
+    setAttachmentState((prev) => ({ ...prev, [message.id]: 'error' }));
+    setFullPhoto((prev) => (prev?.message.id === message.id ? null : prev));
   }
 
   async function downloadAttachment(message: ChatMessage) {
@@ -1543,8 +2622,6 @@ const ringBeep = useCallback(() => {
       setFeedback({ type: 'err', text: 'Network error while downloading attachment.' });
     }
   }
-
-  // Lazy photo: metadata only in list; bytes load on tap.
 
   async function startRecording() {
     if (!currentConvKeyRef.current || recordingMs !== null || sendingVoice) return;
@@ -1725,7 +2802,8 @@ const ringBeep = useCallback(() => {
           {!inCall ? (
             <button
               type="button"
-              onClick={() => void joinCall(key)}
+              onClick={() => void joinCall(
+                key, callActive ? state?.sessionId : null)}
               disabled={joining || Boolean(callKey) || !socketReady}
               className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
             >
@@ -1812,64 +2890,70 @@ const ringBeep = useCallback(() => {
   function renderAttachment(message: ChatMessage) {
     const meta = attachmentOf(message);
     const caption = meta.caption || message.text;
-    const url = attachmentUrls[message.id];
+    const url = attachmentUrls[message.id] || null;
     const state = attachmentState[message.id];
     const sizeLabel = formatBytes(meta.size);
+    const fileLine = `${meta.fileName}${sizeLabel ? ` · ${sizeLabel}` : ''}`;
     return (
       <div className="mt-2">
         {isImageAttachment(message) ? (
-          url ? (
-            <a
-              href={url}
-              target="_blank"
-              rel="noreferrer"
-              aria-label={`Open photo ${meta.fileName}`}
-              className="block max-w-sm overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700"
-            >
-              <img
-                src={url}
-                alt={caption || meta.fileName || 'Shared photo'}
-                className="max-h-80 w-full object-cover"
-                loading="lazy"
-              />
-            </a>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void loadAttachmentImage(message)}
-              disabled={state === 'loading'}
-              className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-            >
-              <ImageIcon className="h-4 w-4" />
-              {state === 'loading'
-                ? 'Loading photo…'
-                : state === 'error' ? 'Retry photo' : 'View photo'}
-            </button>
-          )
+          <>
+            <PhotoPreview
+              fileName={meta.fileName || 'photo'}
+              caption={caption}
+              url={url}
+              state={state}
+              onVisible={() => loadAttachmentImage(message)}
+              onOpen={() => {
+                if (url) setFullPhoto({ message, url });
+              }}
+              onRetry={() => loadAttachmentImage(message)}
+              onImageError={() => handlePhotoImageError(message)}
+            />
+            <div className="mt-1.5 flex max-w-sm items-center gap-2">
+              <p
+                className="min-w-0 flex-1 truncate text-xs text-slate-400"
+                title={fileLine}
+              >
+                {fileLine}
+              </p>
+              <button
+                type="button"
+                onClick={() => void downloadAttachment(message)}
+                aria-label={`Download photo ${meta.fileName}`}
+                className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800"
+              >
+                <Download className="h-4 w-4" />
+                Download
+              </button>
+            </div>
+          </>
         ) : (
-          <div className="flex max-w-md flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
-            <FileText className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">
-                {meta.fileName}
+          <>
+            <div className="flex max-w-md flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-[#090D16]">
+              <FileText className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  {meta.fileName}
+                </span>
+                <span className="block text-xs text-slate-400">
+                  {[sizeLabel, meta.mimeType].filter(Boolean).join(' · ')}
+                </span>
               </span>
-              <span className="block text-xs text-slate-400">
-                {[sizeLabel, meta.mimeType].filter(Boolean).join(' · ')}
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={() => void downloadAttachment(message)}
-              className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
-            >
-              <Download className="h-4 w-4" />
-              Download
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => void downloadAttachment(message)}
+                className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+              >
+                <Download className="h-4 w-4" />
+                Download
+              </button>
+            </div>
+            <p className="mt-1.5 truncate text-xs text-slate-400">
+              {fileLine}
+            </p>
+          </>
         )}
-        <p className="mt-1.5 truncate text-xs text-slate-400">
-          {meta.fileName}{sizeLabel ? ` · ${sizeLabel}` : ''}
-        </p>
         {caption && (
           <p className="mt-1 text-sm whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
             {caption}
@@ -1932,7 +3016,7 @@ const ringBeep = useCallback(() => {
             Walk
           </a>
           <a href={mapsUrl} target="_blank" rel="noreferrer" className={linkBtn}>
-            <MapPin className="h-4 w-4" />
+            <MapPin className="h-4 w-4 shrink-0" />
             Open Maps
           </a>
         </div>
@@ -1948,9 +3032,12 @@ const ringBeep = useCallback(() => {
         </h3>
         {messages.length === 0 ? (
           <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">
-            No messages yet. Send text, a voice message, a photo/file or
-            your location below — offline devices can read, play and reply
-            later. Messages keep 30 days.
+            {messagesLoadingKey !== null
+              && messagesLoadingKey === currentConvKey
+              ? 'Loading messages…'
+              : 'No messages yet. Send text, a voice message, a photo/file '
+                + 'or your location below — offline devices can read, play '
+                + 'and reply later. Messages keep 30 days.'}
           </p>
         ) : (
           <ul className="mb-3 space-y-2">
@@ -2100,22 +3187,32 @@ const ringBeep = useCallback(() => {
           </div>
         )}
 
-        <form onSubmit={handleSendText} className="mb-2 flex flex-col gap-2 sm:flex-row">
-          <input
+        <form onSubmit={handleSendText} className="mb-2 flex items-end gap-2">
+          <textarea
+            ref={composerRef}
             value={textDraft}
             onChange={(e) => setTextDraft(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter sends; Shift+Enter keeps a new line.
+              if (e.key === 'Enter' && !e.shiftKey
+                && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
             placeholder={pendingFile ? 'Add a caption (optional)…' : 'Type a message…'}
             maxLength={MAX_TEXT_CHARS}
-            className={input}
+            rows={2}
+            className="max-h-44 min-h-[64px] w-full min-w-0 flex-1 resize-none overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-base leading-relaxed text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 sm:min-h-[72px] sm:text-[15px] dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
             aria-label={pendingFile ? 'Attachment caption' : 'Text message'}
           />
           <button
             type="submit"
             disabled={sendingText || sendingAttachment
               || (!pendingFile && !textDraft.trim())}
-            className={`${btn} shrink-0 bg-emerald-700 text-white hover:bg-emerald-800`}
+            className={`${btn} min-h-[52px] shrink-0 self-end bg-emerald-700 px-4 text-white hover:bg-emerald-800`}
           >
-            <Send className="h-4 w-4" />
+            <Send className="h-4 w-4 shrink-0" />
             {sendingText || sendingAttachment
               ? 'Sending…'
               : pendingFile ? 'Send attachment' : 'Send'}
@@ -2139,7 +3236,7 @@ const ringBeep = useCallback(() => {
             disabled={sendingAttachment || recordingMs !== null}
             className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
           >
-            <Paperclip className="h-4 w-4" />
+            <Paperclip className="h-4 w-4 shrink-0" />
             Attach photo/file
           </button>
           <button
@@ -2160,7 +3257,7 @@ const ringBeep = useCallback(() => {
             disabled={sendingVoice}
             className={`${btn} mt-2 w-full border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 sm:w-auto`}
           >
-            <Mic className="h-4 w-4" />
+            <Mic className="h-4 w-4 shrink-0" />
             {sendingVoice ? 'Sending…' : replyTo ? 'Record reply' : 'Record voice message'}
           </button>
         ) : (
@@ -2192,8 +3289,55 @@ const ringBeep = useCallback(() => {
   const inviteKey = invite
     ? callKeyOf(invite.roomType, invite.roomId, invite.conversationId) : null;
 
+  // Notification button always shows its real state, with help
+  // text saying what happens next in each state.
+  const notifyUi = notifyRequesting
+    ? {
+      label: 'Asking browser…',
+      help: 'Choose Allow in the browser permission prompt.',
+      className: 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400',
+      disabled: true,
+    }
+    : notifyPermission === 'granted'
+      ? {
+        label: 'Notifications enabled',
+        help: 'On: new messages and calls show a system alert when '
+          + 'this tab is hidden. Tap an alert to open the conversation.',
+        className: 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
+        disabled: false,
+      }
+      : notifyPermission === 'denied'
+        ? {
+          label: 'Notifications blocked',
+          help: 'Blocked by the browser: allow notifications for this '
+            + 'site in browser/site settings, then tap this button '
+            + 'again. In-page popups still work.',
+          className: 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300',
+          disabled: false,
+        }
+        : notifyPermission === 'unsupported'
+          ? {
+            label: 'Notifications unavailable',
+            help: 'This browser cannot show system notifications here. '
+              + 'In-page popups still work.',
+            className: 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400',
+            disabled: true,
+          }
+          : {
+            label: 'Enable notifications',
+            help: 'Tap to let your browser ask permission. Then new '
+              + 'messages and calls show a system alert when this tab '
+              + 'is hidden.',
+            className: 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200',
+            disabled: false,
+          };
+
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
+    <section
+      ref={sectionRef}
+      aria-busy={refreshing}
+      className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]"
+    >
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
         <div className="flex items-start gap-2.5">
           <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
@@ -2211,27 +3355,56 @@ const ringBeep = useCallback(() => {
             </p>
           </div>
         </div>
-        {notifyPermission === 'default' && (
-          <button
-            type="button"
-            onClick={() => void requestNotificationPermission()}
-            className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
+        <div className="flex min-w-0 flex-col items-stretch gap-1.5 sm:items-end">
+          <div className="flex flex-wrap gap-2 sm:justify-end">
+            <button
+              type="button"
+              onClick={() => void requestNotificationPermission()}
+              disabled={notifyUi.disabled}
+              aria-pressed={notifyPermission === 'granted'}
+              aria-label={`${notifyUi.label}. ${notifyUi.help}`}
+              title={notifyUi.help}
+              className={`${btn} border ${notifyUi.className}`}
+            >
+              {notifyPermission === 'granted'
+                ? <Bell className="h-4 w-4 shrink-0" />
+                : notifyPermission === 'denied'
+                  || notifyPermission === 'unsupported'
+                  ? <BellOff className="h-4 w-4 shrink-0" />
+                  : <Bell className="h-4 w-4 shrink-0" />}
+              {notifyUi.label}
+              {notifyPermission === 'granted' && (
+                <Check className="h-4 w-4 shrink-0" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadAll(
+                { manual: true, reloadMessages: true })}
+              aria-busy={refreshing}
+              aria-label={refreshing
+                ? 'Refreshing chat — current data stays on screen'
+                : 'Refresh chat'}
+              title={'Refresh in place — tab, conversation, drafts, '
+                + 'call and scroll stay where they are'}
+              className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 ${refreshing ? 'cursor-progress' : ''}`}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 shrink-0 ${refreshing ? 'animate-spin' : ''}`}
+              />
+              Refresh
+            </button>
+          </div>
+          <p
+            aria-live="polite"
+            className="min-h-[30px] max-w-[360px] text-xs leading-snug text-slate-500 sm:text-right dark:text-slate-400"
           >
-            Enable notifications
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => void loadAll()}
-          disabled={loading}
-          className={`${btn} border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200`}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+            {notifyUi.help}
+          </p>
+        </div>
       </div>
 
-      {toasts.length > 0 && (
+      {toasts.length > 0 && createPortal(
         <div className="fixed right-3 top-3 z-[2147483000] flex w-[min(360px,calc(100vw-24px))] flex-col gap-2">
           {toasts.map((toast) => (
             <div
@@ -2260,8 +3433,67 @@ const ringBeep = useCallback(() => {
               </button>
             </div>
           ))}
-        </div>
-      )}
+        </div>, document.body)}
+
+      {fullPhoto && createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Full photo ${attachmentOf(fullPhoto.message).fileName}`}
+          onClick={() => setFullPhoto(null)}
+          className="fixed inset-0 z-[2147483001] flex flex-col bg-slate-950/95 p-3 sm:p-5"
+        >
+          <div
+            className="mx-auto flex w-full max-w-5xl items-center gap-2 pb-3"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <p className="min-w-0 flex-1 truncate text-sm font-semibold text-white">
+              {attachmentOf(fullPhoto.message).fileName}
+              {formatBytes(attachmentOf(fullPhoto.message).size)
+                ? ` · ${formatBytes(attachmentOf(fullPhoto.message).size)}`
+                : ''}
+            </p>
+            <button
+              type="button"
+              onClick={() => void downloadAttachment(fullPhoto.message)}
+              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-sm font-semibold text-white hover:bg-emerald-800"
+            >
+              <Download className="h-4 w-4" />
+              Download
+            </button>
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setFullPhoto(null)}
+              aria-label="Close full photo"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-white/30 text-white hover:bg-white/10"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+          <div
+            className="flex min-h-0 flex-1 items-center justify-center"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <img
+              src={fullPhoto.url}
+              alt={attachmentOf(fullPhoto.message).caption
+                || attachmentOf(fullPhoto.message).fileName
+                || 'Shared photo'}
+              className="max-h-full max-w-full rounded-xl object-contain"
+            />
+          </div>
+          {(attachmentOf(fullPhoto.message).caption
+            || fullPhoto.message.text) && (
+            <p
+              className="mx-auto w-full max-w-5xl pt-3 text-sm break-words whitespace-pre-wrap text-slate-200"
+              onClick={(event) => event.stopPropagation()}
+            >
+              {attachmentOf(fullPhoto.message).caption
+                || fullPhoto.message.text}
+            </p>
+          )}
+        </div>, document.body)}
 
       {feedback && (
         <div
@@ -2276,7 +3508,7 @@ const ringBeep = useCallback(() => {
         </div>
       )}
 
-      {invite && inviteKey && (
+      {invite && inviteKey && (publicEnabled || inviteKey !== 'public') && (
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-3 dark:border-red-900/70 dark:bg-red-950/60">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
           <p className="min-w-0 flex-1 text-sm font-semibold text-red-800 dark:text-red-200">
@@ -2285,7 +3517,7 @@ const ringBeep = useCallback(() => {
           </p>
           <button
             type="button"
-            onClick={() => void joinCall(inviteKey)}
+            onClick={() => void joinCall(inviteKey, invite.sessionId)}
             disabled={joining || Boolean(callKey)}
             className={`${btn} bg-emerald-700 text-white hover:bg-emerald-800`}
           >
@@ -2296,7 +3528,10 @@ const ringBeep = useCallback(() => {
             type="button"
             onClick={() => {
               suppressedSessionsRef.current.add(invite.sessionId);
+              closeSystemNotifications(
+                (id) => id === `call-${invite.sessionId}`);
               stopRinging();
+              inviteRef.current = null;
               setInvite(null);
             }}
             className={`${btn} border border-red-200 bg-white text-red-700 dark:border-red-900 dark:bg-transparent dark:text-red-300`}
@@ -2333,8 +3568,9 @@ const ringBeep = useCallback(() => {
         </div>
       )}
 
-      {/* Tabs */}
-      <div className="mb-5 flex flex-wrap gap-2" role="tablist" aria-label="Chat sections">
+      {/* Tabs + Public room on/off switch (switch stays visible
+          while Public is off so Admin can turn it back on) */}
+      <div className="mb-5 flex flex-wrap items-center gap-2" role="tablist" aria-label="Chat sections">
         <button
           type="button" role="tab" aria-selected={tab === 'groups'}
           onClick={() => setTab('groups')}
@@ -2344,18 +3580,20 @@ const ringBeep = useCallback(() => {
         >
           <Users className="h-4 w-4" /> Groups {badge(groupUnread)}
         </button>
-        <button
-          type="button" role="tab" aria-selected={tab === 'public'}
-          onClick={() => setTab('public')}
-          className={`${btn} border ${tab === 'public'
-            ? 'border-emerald-600 bg-emerald-700 text-white'
-            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}
-        >
-          <Globe className="h-4 w-4" /> Public {badge(publicRoom?.unreadCount)}
-          {callStates.public?.active && (
-            <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
-          )}
-        </button>
+        {publicEnabled && (
+          <button
+            type="button" role="tab" aria-selected={tab === 'public'}
+            onClick={() => setTab('public')}
+            className={`${btn} border ${tab === 'public'
+              ? 'border-emerald-600 bg-emerald-700 text-white'
+              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}
+          >
+            <Globe className="h-4 w-4" /> Public {badge(publicRoom?.unreadCount)}
+            {callStates.public?.active && (
+              <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
+            )}
+          </button>
+        )}
         <button
           type="button" role="tab" aria-selected={tab === 'dms'}
           onClick={() => setTab('dms')}
@@ -2365,6 +3603,34 @@ const ringBeep = useCallback(() => {
         >
           <MessageCircle className="h-4 w-4" /> DMs {badge(dmUnread)}
         </button>
+        <div className="ml-auto flex items-center gap-2">
+          <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+            Public room
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={publicEnabled}
+            aria-label={`Public room ${publicEnabled ? 'On' : 'Off'}`}
+            disabled={publicToggleBusy}
+            onClick={() => void togglePublicRoom(!publicEnabled)}
+            className={`${btn} border ${publicEnabled
+              ? 'border-emerald-600 bg-emerald-700 text-white hover:bg-emerald-800'
+              : 'border-slate-300 bg-slate-100 text-slate-600 hover:bg-slate-200 dark:border-slate-600 dark:bg-[#090D16] dark:text-slate-300'}`}
+          >
+            <span
+              aria-hidden="true"
+              className={`relative h-5 w-9 shrink-0 rounded-full ${publicEnabled
+                ? 'bg-white/30' : 'bg-slate-300 dark:bg-slate-600'}`}
+            >
+              <span
+                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${publicEnabled
+                  ? 'left-[18px]' : 'left-0.5'}`}
+              />
+            </span>
+            {publicToggleBusy ? 'Saving…' : publicEnabled ? 'On' : 'Off'}
+          </button>
+        </div>
       </div>
 
       {tab === 'groups' && (
@@ -2389,7 +3655,7 @@ const ringBeep = useCallback(() => {
               </button>
             </div>
             {devices.length > 0 && (
-              <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-2 dark:border-slate-700">
+              <div ref={memberPickerRef} className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-2 dark:border-slate-700">
                 {devices.map((device) => (
                   <label
                     key={device.id}
@@ -2417,7 +3683,9 @@ const ringBeep = useCallback(() => {
 
           {groups.length === 0 ? (
             <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-sm text-slate-500 dark:bg-[#090D16] dark:text-slate-400">
-              No groups yet. Create one above and add devices.
+              {hasLoadedOnce
+                ? 'No groups yet. Create one above and add devices.'
+                : 'Loading groups…'}
             </p>
           ) : (
             <div className="mb-5 flex flex-wrap gap-2">
@@ -2436,7 +3704,13 @@ const ringBeep = useCallback(() => {
                   {group.name}
                   <span className="text-xs opacity-80">({group.memberCount})</span>
                   {badge(group.unreadCount)}
-                  {(callStates[`group:${group.id}`]?.active || group.call?.active) && (
+                  {/* Socket call state wins over the HTTP list
+                      snapshot: after everyone leaves, group.call
+                      can still say active until the next refresh,
+                      but the Live badge must clear at once. */}
+                  {(callStates[`group:${group.id}`]
+                    ? callStates[`group:${group.id}`].active
+                    : group.call?.active) && (
                     <span className="inline-flex items-center gap-1 text-xs font-bold">
                       <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
                       Live
@@ -2452,7 +3726,10 @@ const ringBeep = useCallback(() => {
               <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   value={rename}
-                  onChange={(e) => setRename(e.target.value)}
+                  onChange={(e) => {
+                    renameDirtyRef.current = true;
+                    setRename(e.target.value);
+                  }}
                   maxLength={80}
                   className={input}
                   aria-label="Group name"
@@ -2544,11 +3821,12 @@ const ringBeep = useCallback(() => {
         </>
       )}
 
-      {tab === 'public' && (
+      {tab === 'public' && publicEnabled && (
         <div className="space-y-5">
           <div>
             <h3 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              Public room — all active devices ({publicRoom?.memberCount ?? 0})
+              Public room — all active devices ({publicRoom?.memberCount
+              ?? (hasLoadedOnce ? 0 : '…')})
             </h3>
             <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
               Every active device and Admin can read, send text, voice,
@@ -2583,7 +3861,9 @@ const ringBeep = useCallback(() => {
         <div className="space-y-5">
           {dmConversations.length === 0 ? (
             <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-sm text-slate-500 dark:bg-[#090D16] dark:text-slate-400">
-              No devices yet. DMs with each device will appear here.
+              {hasLoadedOnce
+                ? 'No devices yet. DMs with each device will appear here.'
+                : 'Loading devices…'}
             </p>
           ) : (
             <ul className="space-y-1.5">

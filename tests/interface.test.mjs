@@ -557,7 +557,7 @@ test('Admin Device Groups card: photo/file attachments and shared location', () 
     'Attach photo/file', 'Send attachment', 'Add a caption (optional)',
     'Remove attachment', 'Share current location', 'Getting location',
     'Shared location', 'Directions', 'Walk', 'Open Maps', 'Download',
-    'View photo', 'Loading photo',
+    'Open full photo', 'Full view', 'Loading photo',
   ]) {
     assert.ok(card.includes(label), label);
   }
@@ -628,8 +628,53 @@ test('Admin Device Groups card: incoming call ringtone/vibration/banner', () => 
   }
   // Ring/show incoming before auto-accept join; stop on
   // decline / leave / call end.
-  assert.match(card, /startRinging\(incoming\.sessionId\);\s+setInvite\(incoming\)/);
-  assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);\s+stopRinging\(\);/);
+  assert.match(card, /startRinging\(incoming\.sessionId\);\s+setInvite\(\(prev\) => \(prev\?\.sessionId === incoming\.sessionId/);
+  assert.match(card, /suppressedSessionsRef\.current\.add\(invite\.sessionId\);[\s\S]{0,160}stopRinging\(\);/);
+});
+
+test('Admin Device Groups card: everyone leaves ends call, clears invite/ringing, Start re-enabled', () => {
+  const card = read('ui', 'src', 'components', 'DeviceGroupsAdminCard.tsx');
+  for (const label of [
+    'endedSessionsRef', 'rememberEndedSession', 'clearCallInviteFor',
+    'endedStopsLocalCall', 'pendingJoinRef', 'expectedSessionId',
+    "type === 'call_ended'", "type === 'call_state'",
+  ]) {
+    assert.ok(card.includes(label), label);
+  }
+  // Inactive call_state (last participant left/disconnected/
+  // removed) clears invite+ringing and tears down the local
+  // call (participants/callKey/joining), so Start call
+  // re-enables instead of a stuck Join/Leave panel.
+  assert.match(card, /rememberEndedSession\(call\.sessionId\);[\s\S]{0,200}clearCallInviteFor\(key, call\.sessionId\);[\s\S]{0,160}endedStopsLocalCall\(key, call\.sessionId\)[\s\S]{0,80}stopLocalCall\(\)/);
+  assert.match(card, /rememberEndedSession\(sessionId\);[\s\S]{0,240}clearCallInviteFor\(key, sessionId\);[\s\S]{0,120}endedStopsLocalCall\(key, sessionId\)\) stopLocalCall\(\)/);
+  // stopLocalCall clears every local call field incl. refs.
+  assert.match(card, /setCallKey\(null\);[\s\S]{0,200}pendingJoinRef\.current = null;[\s\S]{0,200}setParticipants\(\[\]\);[\s\S]{0,120}setJoining\(false\)/);
+  // Start/Join button is disabled only by joining/in-call/
+  // socket, all cleared above; label falls back to Start call.
+  assert.match(card, /disabled=\{joining \|\| Boolean\(callKey\) \|\| !socketReady\}/);
+  assert.match(card, /callActive \? 'Join call' : 'Start call'/);
+  // Stale HTTP snapshot cannot resurrect an ended session, and
+  // the group Live badge prefers socket state over group.call.
+  assert.match(card, /call\.active && call\.sessionId[\s\S]{0,80}endedSessionsRef\.current\.has\(call\.sessionId\)\) return;/);
+  assert.match(card, /callStates\[`group:\$\{group\.id\}`\][\s\S]{0,120}callStates\[`group:\$\{group\.id\}`\]\.active[\s\S]{0,80}group\.call\?\.active/);
+  assert.ok(!card.includes(
+    'callStates[`group:${group.id}`]?.active || group.call?.active'));
+  // Invite/auto-accept join carries its session and aborts if
+  // that session ended during the mic/permission prompt, so a
+  // finished call is never resurrected as a fresh invite.
+  assert.match(card, /joinCall\(key, incoming\.sessionId\)/);
+  assert.match(card, /joinCall\(inviteKey, invite\.sessionId\)/);
+  assert.match(card, /endedSessionsRef\.current\.has\(expectedSessionId\)[\s\S]{0,200}clearCallInviteFor\(key, expectedSessionId\)/);
+  assert.match(card, /endedSessionsRef\.current\.has\(incoming\.sessionId\)/);
+  // Socket drop clears invite/ringing/local call; a stale
+  // socket closing after reconnect clears nothing.
+  assert.match(card, /socketRef\.current && socketRef\.current !== socket\) return;/);
+  assert.match(card, /clearCallInviteFor\([\s\S]{0,320}stopRinging\(\);[\s\S]{0,80}if \(callKeyRef\.current\) stopLocalCall\(\);/);
+  // A bad signal / other-room error does not end the local call.
+  assert.match(card, /code !== 'bad_signal'/);
+  // call_joined after local teardown leaves at once instead of
+  // lingering as a zombie participant in an ended-looking call.
+  assert.match(card, /type === 'call_joined'\) \{\s+if \(!callKeyRef\.current\) \{[\s\S]{0,600}type: 'call_leave'/);
 });
 
 test('Admin Device Groups card: new-message popup notifications', () => {
