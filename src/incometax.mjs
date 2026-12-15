@@ -1083,7 +1083,8 @@ async function attemptLogin(mobile, password, options = {}) {
 
 async function attemptRefresh(state, options = {}) {
   const { status, payload } = await upstreamPost(
-    INCOMETAX_PATHS.refresh, { refreshToken: state.refreshToken }, options, '', 'refresh');
+    INCOMETAX_PATHS.refresh, { refreshToken: state.refreshToken }, options,
+    state.accessToken || '', 'refresh');
   const bundle = tokenBundle(payload);
   if (bundle) return bundle;
   const serverMessage = upstreamMessage(payload, 'no server message');

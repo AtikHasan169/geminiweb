@@ -120,7 +120,7 @@ test('refresh rotates tokens and persists before expiry', async () => {
     { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
   const calls = [];
   fetchImpl = async (url, init) => {
-    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    calls.push({ url: String(url), body: JSON.parse(init.body), headers: init.headers });
     return jsonRes(200, bundle('access-new', 'refresh-new',
       new Date(Date.now() + 90 * 60_000).toISOString()));
   };
@@ -128,6 +128,7 @@ test('refresh rotates tokens and persists before expiry', async () => {
   assert.equal(token, 'access-new');
   assert.ok(calls[0].url.endsWith('/api/auth-service/refresh-token'));
   assert.deepEqual(calls[0].body, { refreshToken: 'refresh-old' });
+  assert.equal(calls[0].headers.Authorization, 'Bearer access-old');
   // Next call uses the fresh token without another refresh.
   const token2 = await tax.incometaxAccessToken({
     store, env: ENV,
