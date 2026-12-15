@@ -24,9 +24,9 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import http from 'node:http';
-import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { SocksClient } from 'socks';
 import { TIN_BASE_URL } from './config.mjs';
 import { normalizeBanglaDigits } from './digits.mjs';
@@ -619,6 +619,200 @@ async function resolveTargetIpv4(hostname, options = {}) {
   return first;
 }
 
+// Raw HTTP/1.1 over an already-connected TLS socket. https.request with
+// createConnection over a pre-connected socket is avoided deliberately:
+// with no ALPN offer the Income Tax edge can negotiate/select HTTP/2
+// (browser path) and then wait forever for an HTTP/2 client preface while
+// Node writes HTTP/1.1 — TLS succeeds, no HTTP byte ever returns. We
+// offer only http/1.1 in ALPN (below) and write/parse HTTP/1.1 ourselves
+// so first-byte timing and the exact request bytes are under our control.
+const MAX_PROXY_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+export function decodeChunkedBody(buf) {
+  const chunks = [];
+  let offset = 0;
+  for (;;) {
+    const lineEnd = buf.indexOf('\r\n', offset);
+    if (lineEnd < 0) return null; // incomplete
+    const sizeText = buf.subarray(offset, lineEnd).toString('latin1').split(';')[0].trim();
+    const size = Number.parseInt(sizeText, 16);
+    if (!Number.isFinite(size) || size < 0) {
+      throw proxyError('PROXY_PROTOCOL', `Invalid chunked response size "${sizeText}"`);
+    }
+    offset = lineEnd + 2;
+    if (size === 0) return Buffer.concat(chunks);
+    if (buf.length < offset + size + 2) return null; // incomplete
+    chunks.push(buf.subarray(offset, offset + size));
+    offset += size + 2; // chunk + CRLF
+  }
+}
+
+// Parse a possibly-incomplete HTTP/1.1 response buffer. Returns null when
+// more bytes are needed (unless `closed`, meaning the peer closed and a
+// close-delimited body is complete), else {status, headers, body}.
+export function parseHttp11Response(buf, { method = 'GET', closed = false } = {}) {
+  const headEnd = buf.indexOf('\r\n\r\n');
+  if (headEnd < 0) {
+    if (closed && buf.length) {
+      throw proxyError('PROXY_PROTOCOL',
+        'Connection closed before a complete HTTP response head was received');
+    }
+    return null;
+  }
+  const head = buf.subarray(0, headEnd).toString('latin1');
+  const lines = head.split('\r\n');
+  const statusMatch = lines[0].match(/^HTTP\/1\.[01] (\d{3})\b[^\r\n]*$/);
+  if (!statusMatch) {
+    throw proxyError('PROXY_PROTOCOL',
+      `Invalid HTTP response status line: ${lines[0].slice(0, 120)}`);
+  }
+  const status = Number(statusMatch[1]);
+  const headers = {};
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
+  }
+  const rest = buf.subarray(headEnd + 4);
+  if (method === 'HEAD' || status === 204 || status === 304
+    || (status >= 100 && status < 200)) {
+    return { status, headers, body: Buffer.alloc(0) };
+  }
+  if (/chunked/i.test(headers['transfer-encoding'] || '')) {
+    const body = decodeChunkedBody(rest);
+    if (body == null) {
+      if (closed) {
+        throw proxyError('PROXY_PROTOCOL', 'Connection closed inside a chunked HTTP response body');
+      }
+      return null;
+    }
+    return { status, headers, body };
+  }
+  const length = Number(headers['content-length']);
+  if (Number.isFinite(length) && length >= 0 && headers['content-length'] != null) {
+    if (rest.length < length) {
+      if (closed) {
+        throw proxyError('PROXY_PROTOCOL',
+          `Connection closed after ${rest.length} of ${length} HTTP body bytes`);
+      }
+      return null;
+    }
+    return { status, headers, body: rest.subarray(0, length) };
+  }
+  // Close-delimited body (Connection: close was requested).
+  if (!closed) return null;
+  return { status, headers, body: rest };
+}
+
+function decodeResponseBody(body, headers) {
+  const encoding = String(headers['content-encoding'] || '').toLowerCase();
+  try {
+    if (encoding.includes('gzip')) return zlib.gunzipSync(body);
+    if (encoding.includes('deflate')) return zlib.inflateSync(body);
+    if (encoding.includes('br')) return zlib.brotliDecompressSync(body);
+  } catch { /* identity was requested; return raw bytes on decode failure */ }
+  return body;
+}
+
+function browserHeaders(headers, bodyText) {
+  const out = {};
+  const seen = new Set();
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (value == null) continue;
+    out[name] = value;
+    seen.add(name.toLowerCase());
+  }
+  const defaults = {
+    'User-Agent': USER_AGENT,
+    Accept: 'text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
+    'Accept-Encoding': 'identity',
+    'sec-ch-ua': '"Chromium";v="159", "Google Chrome";v="159", "Not-A.Brand";v="24"',
+    'sec-ch-ua-mobile': '?1',
+    'sec-ch-ua-platform': '"Android"',
+    Connection: 'close',
+  };
+  for (const [name, value] of Object.entries(defaults)) {
+    if (!seen.has(name.toLowerCase())) out[name] = value;
+  }
+  if (bodyText && !seen.has('content-length')) {
+    out['Content-Length'] = String(Buffer.byteLength(bodyText));
+  }
+  return out;
+}
+
+export function rawHttp11Request(socket, target, {
+  method, path, bodyText, headers, timeoutMs, stages, httpStarted,
+}) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      socket.setTimeout(0);
+      socket.destroy();
+      fn(value);
+    };
+    const tryParse = (closed) => {
+      let parsed;
+      try {
+        parsed = parseHttp11Response(buf, { method, closed });
+      } catch (err) {
+        finish(reject, err);
+        return;
+      }
+      if (!parsed) {
+        if (closed) {
+          finish(reject, proxyError('PROXY_PROTOCOL',
+            stages.http_first_byte_ms == null
+              ? 'Connection closed with no HTTP response byte after TLS succeeded'
+              : 'Connection closed before the HTTP response completed'));
+        }
+        return;
+      }
+      finish(resolve, {
+        status: parsed.status,
+        text: decodeResponseBody(parsed.body, parsed.headers).toString('utf8'),
+        headers: parsed.headers,
+      });
+    };
+    socket.setTimeout(timeoutMs, () => finish(reject, proxyError(
+      'PROXY_TIMEOUT',
+      stages.http_first_byte_ms == null
+        ? `No HTTP response byte through proxy within ${timeoutMs} ms after TLS succeeded`
+        : `Request through proxy timed out after ${timeoutMs} ms`)));
+    socket.on('data', (chunk) => {
+      if (stages.http_first_byte_ms == null) {
+        stages.http_first_byte_ms = Date.now() - httpStarted;
+      }
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > MAX_PROXY_RESPONSE_BYTES) {
+        finish(reject, proxyError('PROXY_PROTOCOL',
+          `HTTP response through proxy exceeded ${MAX_PROXY_RESPONSE_BYTES} bytes`));
+        return;
+      }
+      tryParse(false);
+    });
+    socket.once('end', () => tryParse(true));
+    socket.once('close', () => tryParse(true));
+    socket.once('error', (err) => finish(reject, err));
+    const allHeaders = browserHeaders(headers, bodyText);
+    if (!Object.keys(allHeaders).some((n) => n.toLowerCase() === 'host')) {
+      allHeaders.Host = target.port && Number(target.port) !== 443
+        ? `${target.hostname}:${target.port}` : target.hostname;
+    }
+    const head = [
+      `${method} ${path || '/'} HTTP/1.1`,
+      ...Object.entries(allHeaders).map(([n, v]) => `${n}: ${v}`),
+      '', '',
+    ].join('\r\n');
+    socket.write(bodyText ? Buffer.concat([Buffer.from(head), Buffer.from(bodyText)]) : head);
+  });
+}
+
 // One HTTPS request through the proxy. For SOCKS with a domain target the
 // domain form (proxy-side DNS) is tried first; if the tunnel itself is
 // rejected, the locally resolved IPv4 form is tried once — some proxies
@@ -640,6 +834,7 @@ async function proxyRequest(proxy, target, {
     const stages = {
       tcp_connect_ms: null, socks_auth_connect_ms: null,
       tunnel_ms: null, tls_ms: null, http_first_byte_ms: null,
+      alpn_protocol: null,
     };
     let raw;
     try {
@@ -686,7 +881,12 @@ async function proxyRequest(proxy, target, {
     };
     if (attempts) attempts.push(attempt);
     const tlsStarted = Date.now();
-    const socket = tls.connect({ socket: raw, servername: target.hostname });
+    // Offer ONLY http/1.1: the raw writer below speaks HTTP/1.1. Without
+    // an ALPN offer the Income Tax edge can select HTTP/2 (its browser
+    // path) and wait for a client preface that never comes.
+    const socket = tls.connect({
+      socket: raw, servername: target.hostname, ALPNProtocols: ['http/1.1'],
+    });
     try {
       await new Promise((resolve, reject) => {
         socket.once('secureConnect', resolve);
@@ -702,32 +902,19 @@ async function proxyRequest(proxy, target, {
       throw err;
     }
     stages.tls_ms = Date.now() - tlsStarted;
+    stages.alpn_protocol = socket.alpnProtocol || null;
+    attempt.alpn_protocol = stages.alpn_protocol;
     socket.setTimeout(0);
     const httpStarted = Date.now();
-    return new Promise((resolve, reject) => {
-      const req = https.request({
-        host: target.hostname, port: targetPort, path, method,
-        headers: {
-          Host: target.hostname,
-          ...headers,
-          ...(bodyText ? { 'Content-Length': Buffer.byteLength(bodyText) } : {}),
-        },
-        agent: false, createConnection: () => socket, timeout: timeoutMs,
-      }, (res) => {
-        stages.http_first_byte_ms = Date.now() - httpStarted;
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({
-          status: res.statusCode || 0,
-          text: Buffer.concat(chunks).toString('utf8'),
-          headers: res.headers || {},
-        }));
+    try {
+      return await rawHttp11Request(socket, target, {
+        method, path, bodyText, headers, timeoutMs, stages, httpStarted,
       });
-      req.once('timeout', () => req.destroy(proxyError(
-        'PROXY_TIMEOUT', `Request through proxy timed out after ${timeoutMs} ms`)));
-      req.once('error', reject);
-      req.end(bodyText || undefined);
-    });
+    } catch (err) {
+      attempt.http_error_code = err.code || null;
+      attempt.cause = networkCause(err);
+      throw err;
+    }
   }
   throw lastError || proxyError('PROXY_CONNECT_FAILED', 'Proxy tunnel failed');
 }
@@ -1218,14 +1405,28 @@ export async function incometaxAdminClearProxy(options = {}) {
 
 async function proxyTestRequest(proxy, urlText, options = {}) {
   const target = new URL(urlText);
+  const method = options.method || 'GET';
   const headers = {
-    Accept: 'text/html,application/json,text/plain,*/*',
+    Accept: 'text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8',
     'User-Agent': USER_AGENT,
+    ...(options.navigation ? {
+      'Upgrade-Insecure-Requests': '1',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-User': '?1',
+    } : {
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-origin',
+    }),
+    ...(options.headers || {}),
   };
   const timeoutMs = proxyTimeoutMs(options);
   if (options.fetchImpl) {
     const res = await options.fetchImpl(urlText, {
-      method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs),
+      method, headers, body: options.bodyText || undefined,
+      signal: AbortSignal.timeout(timeoutMs),
     }, proxy);
     return {
       status: res.status,
@@ -1235,8 +1436,9 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
   }
   if (proxy.configured) {
     return proxyRequest(proxy, target, {
-      method: 'GET',
+      method,
       path: `${target.pathname || '/'}${target.search || ''}`,
+      bodyText: options.bodyText || '',
       headers,
       timeoutMs,
       attempts: options.attempts || null,
@@ -1244,7 +1446,8 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
     });
   }
   const res = await fetch(urlText, {
-    method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs),
+    method, headers, body: options.bodyText || undefined,
+    signal: AbortSignal.timeout(timeoutMs),
   });
   return { status: res.status, text: await res.text().catch(() => ''), headers: {} };
 }
@@ -1290,13 +1493,28 @@ export function diagnoseProxyTest(generic, target, exit, transport = null) {
       summary: 'Income Tax is reachable through the proxy; only the generic exit-IP check failed, so the exit country is unknown. The proxy itself works for Income Tax.',
     };
   }
-  if (!target?.ok && generic?.ok) {
+  // Tunnel + TLS to Income Tax succeeded but no HTTP byte returned:
+  // the proxy is NOT dead — the target edge accepted TLS and then did
+  // not answer HTTP (ALPN/HTTP2 mismatch, WAF hold, or exit-IP hold).
+  const targetStages = target?.attempts?.[target.attempts.length - 1]?.stages;
+  const genericHttpAnswered = Number(generic?.http_status) > 0
+    || generic?.attempts?.some((a) => a?.stages?.http_first_byte_ms != null);
+  if (!target?.ok && targetStages?.tls_ms != null
+    && targetStages?.http_first_byte_ms == null) {
+    return {
+      diagnosis: 'target_no_http_response',
+      summary: 'Proxy tunnel and TLS to Income Tax succeeded, but Income Tax sent no HTTP response byte. The proxy is not dead; the Income Tax edge is holding/refusing HTTP for this exit IP or request shape. Try a different Bangladesh exit if this repeats.',
+    };
+  }
+  if (!target?.ok && (generic?.ok || genericHttpAnswered)) {
     const where = exit?.country
       ? `exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}`
       : 'exit country unknown';
     const geo = exit?.country_code && exit.country_code !== 'BD'
       ? ' The exit is not Bangladesh, so Income Tax is most likely geo-blocking this exit IP; use a Bangladesh exit.'
-      : ' The exit looks Bangladeshi, so Income Tax is rejecting this proxy exit IP itself; use a different Bangladesh proxy/IP.';
+      : exit?.country_code === 'BD'
+        ? ' The exit looks Bangladeshi, so Income Tax is rejecting this proxy exit IP itself; use a different Bangladesh proxy/IP.'
+        : ' Exit country could not be confirmed (exit-IP services failed), so geo-blocking cannot be proven from this test.';
     return {
       diagnosis: 'proxy_works_target_blocked',
       summary: `Proxy works for generic HTTPS (${where}) but Income Tax refused the connection through it.${geo}`,
@@ -1324,48 +1542,75 @@ function proxyTestLegResult(ok, extra) {
 // proxy config are used transiently and never copied into the result.
 async function runProxyTest(proxy, transport, options = {}) {
   const targetUrl = `${baseUrl(options)}/`;
-  const exitUrl = 'https://ipwho.is/';
   const route = proxy.configured
     ? `${proxy.protocol} proxy ${proxy.host}:${proxy.port} (${proxy.source})`
     : 'direct egress';
 
   // Leg 1: generic HTTPS exit IP/country through the same route.
+  // Exit services rate-limit shared proxy exits (HTTP 429 seen live), so
+  // fall through ipwho.is -> ipapi.co -> ipify on HTTP-level failure.
+  // A tunnel/network error is not retried against other services: that
+  // failure is about the proxy, not the exit service.
+  const exitServices = [
+    { name: 'ipwho.is', url: 'https://ipwho.is/' },
+    { name: 'ipapi.co', url: 'https://ipapi.co/json/' },
+    { name: 'api.ipify.org', url: 'https://api.ipify.org?format=json' },
+  ];
   const genericAttempts = [];
   const genericStarted = Date.now();
-  let generic;
+  let generic = null;
   let exit = null;
-  try {
-    const geo = await proxyTestRequest(proxy, exitUrl, {
-      ...options, attempts: genericAttempts,
-    });
-    let parsed = null;
-    try { parsed = JSON.parse(geo.text || '{}'); } catch { parsed = null; }
-    if (parsed && parsed.success !== false && (parsed.ip || parsed.country)) {
-      exit = {
-        ip: typeof parsed.ip === 'string' ? parsed.ip : null,
-        country: typeof parsed.country === 'string' ? parsed.country : null,
-        country_code: typeof parsed.country_code === 'string' ? parsed.country_code : null,
-        city: typeof parsed.city === 'string' ? parsed.city : null,
-      };
+  const exitFailures = [];
+  for (const service of exitServices) {
+    try {
+      const geo = await proxyTestRequest(proxy, service.url, {
+        ...options, attempts: genericAttempts,
+      });
+      let parsed = null;
+      try { parsed = JSON.parse(geo.text || '{}'); } catch { parsed = null; }
+      const candidate = parsed && parsed.success !== false && !parsed.error
+        && (parsed.ip || parsed.country || parsed.country_name) ? {
+          ip: typeof parsed.ip === 'string' ? parsed.ip : null,
+          country: typeof (parsed.country || parsed.country_name) === 'string'
+            ? (parsed.country || parsed.country_name) : null,
+          country_code: typeof parsed.country_code === 'string' ? parsed.country_code : null,
+          city: typeof parsed.city === 'string' ? parsed.city : null,
+        } : null;
+      if (geo.status >= 200 && geo.status < 400 && candidate) {
+        exit = candidate;
+        generic = proxyTestLegResult(true, {
+          url: service.url, exit_service: service.name,
+          http_status: geo.status,
+          latency_ms: Date.now() - genericStarted,
+          attempts: genericAttempts, exit,
+          error_code: null, cause: null,
+          exit_failures: exitFailures,
+        });
+        break;
+      }
+      exitFailures.push(
+        `${service.name} HTTP ${geo.status}${parsed ? `: ${upstreamMessage(parsed, parsed.reason || 'no exit data')}` : ' with no JSON exit data'}`);
+      generic = proxyTestLegResult(false, {
+        url: service.url, exit_service: service.name,
+        http_status: geo.status,
+        latency_ms: Date.now() - genericStarted,
+        attempts: genericAttempts, exit: null,
+        error_code: 'EXIT_CHECK_FAILED',
+        cause: `exit-IP services failed (${exitFailures.join('; ')})`,
+        exit_failures: exitFailures,
+      });
+    } catch (err) {
+      generic = proxyTestLegResult(false, {
+        url: service.url, exit_service: service.name, http_status: 0,
+        latency_ms: Date.now() - genericStarted,
+        attempts: genericAttempts, exit: null,
+        error_code: err.code || null,
+        socks_reply: err.socks_reply ?? null,
+        cause: networkCause(err),
+        exit_failures: exitFailures,
+      });
+      break;
     }
-    const ok = geo.status >= 200 && geo.status < 400 && Boolean(exit);
-    generic = proxyTestLegResult(ok, {
-      url: exitUrl, http_status: geo.status,
-      latency_ms: Date.now() - genericStarted,
-      attempts: genericAttempts, exit,
-      error_code: ok ? null : 'EXIT_CHECK_FAILED',
-      cause: ok ? null
-        : `exit-IP service answered HTTP ${geo.status}${parsed ? `: ${upstreamMessage(parsed, 'no exit data')}` : ' with no JSON exit data'}`,
-    });
-  } catch (err) {
-    generic = proxyTestLegResult(false, {
-      url: exitUrl, http_status: 0,
-      latency_ms: Date.now() - genericStarted,
-      attempts: genericAttempts, exit: null,
-      error_code: err.code || null,
-      socks_reply: err.socks_reply ?? null,
-      cause: networkCause(err),
-    });
   }
 
   // Leg 2: Income Tax homepage through the same route.
@@ -1374,7 +1619,7 @@ async function runProxyTest(proxy, transport, options = {}) {
   let target;
   try {
     const res = await proxyTestRequest(proxy, targetUrl, {
-      ...options, attempts: targetAttempts,
+      ...options, attempts: targetAttempts, navigation: true,
     });
     const reachable = res.status >= 200 && res.status < 500;
     target = proxyTestLegResult(reachable, {
@@ -1405,7 +1650,8 @@ async function runProxyTest(proxy, transport, options = {}) {
       ['TCP', st.tcp_connect_ms], ['auth+CONNECT', st.socks_auth_connect_ms],
       ['TLS', st.tls_ms], ['HTTP first byte', st.http_first_byte_ms],
     ].filter(([, v]) => v != null).map(([k, v]) => `${k} ${v} ms`);
-    return parts.length ? ` Stages: ${parts.join(', ')}.` : '';
+    const alpn = st.alpn_protocol ? ` ALPN ${st.alpn_protocol}.` : '';
+    return parts.length ? ` Stages: ${parts.join(', ')}.${alpn}` : alpn;
   };
   const genericLine = generic.ok
     ? `Generic HTTPS exit: OK via ${route}, HTTP ${generic.http_status} in ${generic.latency_ms} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}${exit.city ? `, ${exit.city}` : ''}` : ''}.${stageText(generic)}`

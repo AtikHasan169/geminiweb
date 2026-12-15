@@ -882,3 +882,89 @@ test('proxy timeout: 60s default, env configurable, clamped', () => {
   assert.equal(tax.proxyTimeoutMs({ env: { INCOMETAX_PROXY_TIMEOUT_MS: '999999' } }), 120_000);
   assert.equal(tax.proxyTimeoutMs({ timeoutMs: 300 }), 300);
 });
+
+test('raw HTTP/1.1 parser: chunked, content-length, close-delimited, incomplete', () => {
+  const chunked = Buffer.from(
+    'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n'
+    + '5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n');
+  const parsed = tax.parseHttp11Response(chunked);
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.body.toString(), 'hello world');
+  assert.equal(tax.parseHttp11Response(chunked.subarray(0, chunked.length - 3)), null);
+  const length = Buffer.from('HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n');
+  assert.equal(tax.parseHttp11Response(length).status, 204);
+  const close = Buffer.from('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody-bytes');
+  assert.equal(tax.parseHttp11Response(close), null);
+  assert.equal(tax.parseHttp11Response(close, { closed: true }).body.toString(), 'body-bytes');
+});
+
+test('raw HTTP/1.1 writer: browser headers, identity encoding, POST body, first byte', async () => {
+  const { EventEmitter } = await import('node:events');
+  const socket = new EventEmitter();
+  let written = '';
+  socket.setTimeout = () => {};
+  socket.destroy = () => {};
+  socket.write = (data) => {
+    written += data.toString();
+    setImmediate(() => socket.emit('data', Buffer.from(
+      'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{"ok":true}')));
+  };
+  const stages = { http_first_byte_ms: null };
+  const out = await tax.rawHttp11Request(
+    socket, new URL('https://secure.incometax.gov.bd'), {
+      method: 'POST', path: '/api/auth-service/refresh-token',
+      bodyText: '{"refreshToken":"synthetic"}',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://secure.incometax.gov.bd' },
+      timeoutMs: 3000, stages, httpStarted: Date.now(),
+    });
+  assert.equal(out.status, 200);
+  assert.equal(out.text, '{"ok":true}');
+  assert.equal(typeof stages.http_first_byte_ms, 'number');
+  assert.match(written, /^POST \/api\/auth-service\/refresh-token HTTP\/1\.1\r\n/);
+  assert.match(written, /Host: secure\.incometax\.gov\.bd\r\n/);
+  assert.match(written, /Accept-Encoding: identity\r\n/);
+  assert.match(written, /Connection: close\r\n/);
+  assert.match(written, /User-Agent: Mozilla\/5\.0 \(Linux; Android/);
+  assert.match(written, /Content-Length: 28\r\n/);
+  assert.ok(written.endsWith('{"refreshToken":"synthetic"}'));
+});
+
+test('proxy diagnosis: TLS succeeded, no HTTP byte = not dead proxy', () => {
+  const out = tax.diagnoseProxyTest(
+    { ok: false, http_status: 429, error_code: 'EXIT_CHECK_FAILED' },
+    {
+      ok: false, error_code: 'PROXY_TIMEOUT',
+      attempts: [{ stages: { tls_ms: 488, http_first_byte_ms: null, alpn_protocol: 'http/1.1' } }],
+    }, null);
+  assert.equal(out.diagnosis, 'target_no_http_response');
+  assert.match(out.summary, /proxy is not dead/);
+  assert.doesNotMatch(out.summary, /could not connect to either/);
+});
+
+test('proxy test: exit service 429 falls back to ipapi.co', async () => {
+  const calls = [];
+  const out = await tax.incometaxAdminTestProxy(
+    { proxy_url: 'socks5://proxy.example:1088' },
+    {
+      store: memStore(), env: ENV,
+      fetchImpl: async (url) => {
+        calls.push(String(url));
+        if (String(url).includes('ipwho.is')) {
+          return jsonRes(429, { success: false, message: 'Rate limit exceeded' });
+        }
+        if (String(url).includes('ipapi.co')) {
+          return jsonRes(200, {
+            ip: '203.0.113.30', country_name: 'Bangladesh',
+            country_code: 'BD', city: 'Dhaka',
+          });
+        }
+        return new Response('<html>eTIN</html>', { status: 200 });
+      },
+    });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.proxy_test.generic.ok, true);
+  assert.equal(out.payload.proxy_test.generic.exit_service, 'ipapi.co');
+  assert.equal(out.payload.proxy_test.exit.country_code, 'BD');
+  assert.match(out.payload.proxy_test.generic.exit_failures[0], /ipwho\.is HTTP 429/);
+  assert.equal(calls.length, 3);
+});
