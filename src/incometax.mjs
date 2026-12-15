@@ -987,6 +987,20 @@ function upstreamMessage(payload, fallback) {
   return typeof msg === 'string' && msg.trim() ? msg.trim().slice(0, 300) : fallback;
 }
 
+// Raw upstream error fields for Admin diagnosis, with any credential/token
+// shaped values removed before the payload can reach a response or log.
+function safeUpstreamPayload(payload) {
+  if (!payload || typeof payload !== 'object') return payload ?? null;
+  const clean = (value) => {
+    if (Array.isArray(value)) return value.map(clean);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !/password|token|secret|otp/i.test(key))
+      .map(([key, item]) => [key, clean(item)]));
+  };
+  return clean(payload);
+}
+
 // Token bundle from a login / OTP / refresh response, or null.
 function tokenBundle(payload) {
   const data = payload && typeof payload === 'object'
@@ -1036,17 +1050,19 @@ function accessUsable(state, options = {}) {
 // No captcha endpoint is known, so none is guessed: if the site demands
 // a captcha the error says so and the caller marks needs-admin-login.
 async function attemptLogin(mobile, password, options = {}) {
-  const body = { mobile, countryCode: '+88', password };
-  if (options.captchaAnswer) {
-    body.captcha = String(options.captchaAnswer);
-    body.captchaAnswer = String(options.captchaAnswer);
-  }
+  // Exact captured public-login structure: identifier-type booleans plus
+  // value; mobile is a boolean flag here, not the number itself.
+  const body = {
+    mobile: true, tin: false, userId: false,
+    value: mobile, password, countryCode: '+88',
+  };
   const { status, payload } = await upstreamPost(INCOMETAX_PATHS.login, body, options, '', 'login');
   const bundle = tokenBundle(payload);
   if (bundle) return { kind: 'tokens', bundle };
   const data = payload && typeof payload.data === 'object' && payload.data ? payload.data : {};
-  const userName = (typeof data.userName === 'string' && data.userName)
-    || (typeof payload?.userName === 'string' && payload.userName) || '';
+  const userName = [data.userName, data.username, data.user_name,
+    payload?.userName, payload?.username, payload?.user_name]
+    .find((item) => typeof item === 'string' && item) || '';
   const otpMessage = (typeof data.otpMessage === 'string' && data.otpMessage)
     || (typeof payload?.otpMessage === 'string' && payload.otpMessage) || '';
   if (userName || otpMessage) {
@@ -1062,7 +1078,7 @@ async function attemptLogin(mobile, password, options = {}) {
     code === 'captcha_required'
       ? `Income Tax login needs a captcha (HTTP ${status}: ${serverMessage}). Log in in the browser and save the refresh token seed in Admin.`
       : `Income Tax login failed (HTTP ${status}: ${serverMessage}).`),
-  { upstream: { step: 'login', status, message: serverMessage } });
+  { upstream: { step: 'login', status, message: serverMessage, payload: safeUpstreamPayload(payload) } });
 }
 
 async function attemptRefresh(state, options = {}) {
@@ -1073,7 +1089,7 @@ async function attemptRefresh(state, options = {}) {
   const serverMessage = upstreamMessage(payload, 'no server message');
   throw Object.assign(codedError(502, 'refresh_failed',
     `Income Tax token refresh failed (HTTP ${status}: ${serverMessage}).`),
-  { upstream: { step: 'refresh', status, message: serverMessage } });
+  { upstream: { step: 'refresh', status, message: serverMessage, payload: safeUpstreamPayload(payload) } });
 }
 
 // Refresh (or re-login) under the Mongo lease. Returns fresh state.

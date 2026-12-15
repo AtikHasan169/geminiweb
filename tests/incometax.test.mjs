@@ -69,8 +69,10 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
   assert.equal(out.status, 200);
   assert.equal(out.payload.login_ok, true);
   assert.ok(calls[0].url.endsWith('/api/auth-service/open-api/public-login'));
-  assert.deepEqual(calls[0].body,
-    { mobile: '01712345678', countryCode: '+88', password: 'synthetic-pass' });
+  assert.deepEqual(calls[0].body, {
+    mobile: true, tin: false, userId: false,
+    value: '01712345678', password: 'synthetic-pass', countryCode: '+88',
+  });
   const expires = Date.parse(out.payload.access_expires_at);
   assert.ok(expires - before >= 89 * 60_000 && expires - before <= 91 * 60_000);
   assert.equal(out.payload.token_lifetime_minutes, 90);
