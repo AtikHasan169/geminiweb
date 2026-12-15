@@ -168,8 +168,8 @@ export function parseEpassportInput(body) {
   const rawNid = (typeof body.nid === 'string' || typeof body.nid === 'number')
     ? normalizeBanglaDigits(body.nid).replace(/\s+/g, '')
     : '';
-  if (!/^\d+$/.test(rawNid) || ![10, 13, 17].includes(rawNid.length)) {
-    throw codedError(400, 'bad_request', 'NID must be 10, 13 or 17 digits.');
+  if (!/^\d+$/.test(rawNid) || ![10, 12, 13, 17].includes(rawNid.length)) {
+    throw codedError(400, 'bad_request', 'NID must be 10, 12, 13 or 17 digits.');
   }
   const dob = parseDob(body);
   if (!dob) {

@@ -223,7 +223,7 @@ test('NID validate rejects missing fields and bad sessions', async () => {
     (err) => err.code === 'bad_request',
   );
   await assert.rejects(
-    () => identity.nidValidate({ session_id: 'bogus', nid: '1', day: 1, month: 1, year: 1990, captcha: 'x' }),
+    () => identity.nidValidate({ session_id: 'bogus', nid: '123456789012', day: 1, month: 1, year: 1990, captcha: 'x' }),
     (err) => err.code === 'bad_session',
   );
 });
@@ -295,7 +295,7 @@ test('BRN start never returns the placeholder captcha as success', async () => {
 test('BRN validate rejects non-numeric dates', async () => {
   const start = await identity.brnStart();
   await assert.rejects(
-    () => identity.brnValidate({ session_id: start.session_id, brn: '1', day: 'x', month: 1, year: 1990, captcha: '1' }),
+    () => identity.brnValidate({ session_id: start.session_id, brn: '20001234567890123', day: 'x', month: 1, year: 1990, captcha: '1' }),
     (err) => err.code === 'bad_request',
   );
 });
@@ -503,6 +503,64 @@ test('Bangla/mixed digits normalize to English before every upstream NID/BRN pay
   await assert.rejects(
     () => identity.benefitCheck(
       { type: 'nid', id: '১২৩৪৫৬৭৮৯X', dob: '1990-01-15' }, countingFetch),
+    (err) => err.code === 'bad_request' && err.status === 400);
+  assert.equal(upstreamHits, 0);
+});
+
+test('12-digit NID passes unchanged on captcha, mobile and benefit; BRN stays 17 only', async () => {
+  const nid12 = '123456789012';
+  // NID captcha: Bangla 12 digits normalize, separators preserved.
+  const nidStartRes = await identity.nidStart();
+  await identity.nidValidate({
+    session_id: nidStartRes.session_id, nid: '১২৩৪ ৫৬৭৮-৯০১২',
+    day: 15, month: 1, year: 1990, captcha: 'AB12',
+  });
+  assert.equal(new URLSearchParams(nidValidateBody).get('nid'), '1234 5678-9012');
+  // Invalid NID lengths rejected before upstream/session use.
+  await assert.rejects(
+    () => identity.nidValidate({
+      session_id: nidStartRes.session_id, nid: '12345678901',
+      day: 15, month: 1, year: 1990, captcha: 'AB12',
+    }),
+    (err) => err.code === 'bad_request' && /10, 12, 13 or 17/.test(err.message));
+  // BRN 12 digits rejected.
+  const brnStartRes = await identity.brnStart();
+  await assert.rejects(
+    () => identity.brnValidate({
+      session_id: brnStartRes.session_id, brn: nid12,
+      day: 15, month: 1, year: 1990, captcha: '55',
+    }),
+    (err) => err.code === 'bad_request' && /17 digits/.test(err.message));
+  // Mobile: Bangla 12 digits reach Income Tax unchanged (English form).
+  let mobileForm = null;
+  await identity.mobileNidCheck(
+    { nid: '১২৩৪৫৬৭৮৯০১২', dob: '1990-01-15', mobile: '01712345678' },
+    async (url, init) => {
+      if (String(url).endsWith('/TinApplication/VerifyMobileAgainstNid')) {
+        mobileForm = new URLSearchParams(init.body);
+      }
+      return new Response(JSON.stringify({ success: true, name: 'SYNTHETIC PERSON' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+  assert.equal(mobileForm.get('NID'), nid12);
+  // Benefit: 12-digit NID unchanged; 12-digit BRN rejected, no upstream.
+  const benefitBodies = [];
+  await identity.benefitCheck(
+    { type: 'nid', id: '১২৩৪৫৬৭৮৯০১২', dob: '1990-01-15' },
+    async (url, init) => {
+      benefitBodies.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({
+        beneficiary_id: null, application_id: null, current_program: null,
+        errors: [{ code: 'application_missing' }],
+      }), { status: 422, headers: { 'Content-Type': 'application/json' } });
+    });
+  assert.equal(benefitBodies[0].verification_number, nid12);
+  assert.equal(benefitBodies[0].verification_type, 1);
+  let upstreamHits = 0;
+  await assert.rejects(
+    () => identity.benefitCheck(
+      { type: 'brn', id: nid12, dob: '1990-01-15' },
+      async () => { upstreamHits += 1; throw new Error('must not be called'); }),
     (err) => err.code === 'bad_request' && err.status === 400);
   assert.equal(upstreamHits, 0);
 });

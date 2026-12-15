@@ -209,6 +209,11 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   assert.match(card, /function cleanIdentityNumber/);
   assert.match(card, /\[০-৯\]/);
   assert.equal(card.match(/cleanIdentityNumber\((nid|number|id)\)/g).length, 4);
+  // 12-digit NID accepted in every method; BRN stays 17 digits.
+  assert.match(card, /10, 12, 13 or 17 digits/);
+  assert.doesNotMatch(card, /10, 13 or 17 digits/);
+  assert.equal(card.match(/\\d\{12\}/g).length, 4);
+  assert.match(card, /BRN number must be 17 digits/);
   // e-Passport NID: no captcha, {nid, dob} to the epassport route.
   assert.match(card, /\/api\/nid\/epassport/);
   assert.match(card, /fatherFullName/);

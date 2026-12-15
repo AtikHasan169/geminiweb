@@ -24,6 +24,9 @@ import { binaryChat } from './generate.mjs';
 import { binaryModelFor, selectModel } from './models.mjs';
 import { estimateTokens, usage } from './usage.mjs';
 
+const NID_NUMBER_RE = /^(?:\d{10}|\d{12}|\d{13}|\d{17})$/;
+const BRN_NUMBER_RE = /^\d{17}$/;
+
 const CAPTCHA_PROMPT =
   'Read the exact captcha characters shown in this image.\n' +
   'Return ONLY JSON in this format: {"captcha": "..."} with no markdown or extra text.';
@@ -297,6 +300,11 @@ export async function nidValidate(body) {
     if (body[f] === undefined || body[f] === null || body[f] === '') {
       throw Object.assign(new Error(`missing field: ${f}`), { status: 400, code: 'bad_request' });
     }
+  }
+  const nidDigits = normalizeBanglaDigits(body.nid).replace(/\D+/g, '');
+  if (!NID_NUMBER_RE.test(nidDigits)) {
+    throw Object.assign(new Error('NID number must be 10, 12, 13 or 17 digits.'),
+      { status: 400, code: 'bad_request' });
   }
   const payload = verifySessionBlob(body.session_id, 'nid');
   const form = new URLSearchParams({
@@ -635,6 +643,11 @@ export async function brnValidate(body) {
   if (!Number.isInteger(day) || !Number.isInteger(month) || !Number.isInteger(year)) {
     throw Object.assign(new Error('day, month and year must be numbers.'), { status: 400, code: 'bad_request' });
   }
+  const brnDigits = normalizeBanglaDigits(body.brn).replace(/\D+/g, '');
+  if (!BRN_NUMBER_RE.test(brnDigits)) {
+    throw Object.assign(new Error('BRN number must be 17 digits.'),
+      { status: 400, code: 'bad_request' });
+  }
   const payload = verifySessionBlob(body.session_id, 'brn');
   const birthDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   const form = new FormData();
@@ -686,7 +699,7 @@ export async function mobileNidCheck(body, fetchImpl = fetch) {
   const nid = normalizeBanglaDigits((body && body.nid) || '').replace(/\D+/g, '');
   const dob = String((body && body.dob) || '').trim();
   const mobileNumber = normalizeTinMobile(body && (body.mobile ?? body.mobileNumber));
-  if (!/^(?:\d{10}|\d{13}|\d{17})$/.test(nid)
+  if (!NID_NUMBER_RE.test(nid)
       || !/^\d{4}-\d{2}-\d{2}$/.test(dob) || !mobileNumber) {
     throw Object.assign(
       new Error('nid, dob (YYYY-MM-DD) and a valid mobile number are required.'),
@@ -802,7 +815,7 @@ export async function benefitCheck(body, fetchImpl = fetch) {
   const id = normalizeBanglaDigits((body && (body.id ?? body.nid ?? body.brn ?? body.verification_number)) || '')
     .replace(/\D+/g, '');
   const dob = String((body && body.dob) || '').trim();
-  const idOk = isBrn ? /^\d{17}$/.test(id) : /^(?:\d{10}|\d{13}|\d{17})$/.test(id);
+  const idOk = isBrn ? BRN_NUMBER_RE.test(id) : NID_NUMBER_RE.test(id);
   if (!idOk || !/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
     throw Object.assign(
       new Error('id, type (nid/brn) and dob (YYYY-MM-DD) are required.'),

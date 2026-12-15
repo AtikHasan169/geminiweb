@@ -168,8 +168,8 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
     setError(null);
     setData(null);
     const cleanNid = cleanIdentityNumber(nid);
-    if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) {
-      setError({ message: 'NID number must be 10, 13 or 17 digits.' });
+    if (!/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanNid)) {
+      setError({ message: 'NID number must be 10, 12, 13 or 17 digits.' });
       return;
     }
     if (!parseDob(dob)) {
@@ -201,7 +201,7 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
             autoComplete="off"
             value={nid}
             onChange={(e) => setNid(e.target.value)}
-            placeholder="10, 13 or 17 digits"
+            placeholder="10, 12, 13 or 17 digits"
             className={inputClass}
           />
         </div>
@@ -296,8 +296,8 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
     setError(null);
     setData(null);
     const cleanNumber = cleanIdentityNumber(number);
-    if (!/^\d+$/.test(cleanNumber)) {
-      setError({ message: `${numberLabel} must be digits only.` });
+    if (isNid ? !/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanNumber) : !/^\d{17}$/.test(cleanNumber)) {
+      setError({ message: isNid ? 'NID number must be 10, 12, 13 or 17 digits.' : 'BRN number must be 17 digits.' });
       return;
     }
     const parsedDob = parseDob(dob);
@@ -367,7 +367,7 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
             autoComplete="off"
             value={number}
             onChange={(e) => setNumber(e.target.value)}
-            placeholder={isNid ? '10, 13 or 17 digits' : '17 digits'}
+            placeholder={isNid ? '10, 12, 13 or 17 digits' : '17 digits'}
             className={inputClass}
           />
         </div>
@@ -462,7 +462,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
     if (running) return;
     setError(null); setData(null); setStage('');
     const cleanNid = cleanIdentityNumber(nid);
-    if (!/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanNid)) { setError({ message: 'NID number must be 10, 13 or 17 digits.' }); return; }
+    if (!/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanNid)) { setError({ message: 'NID number must be 10, 12, 13 or 17 digits.' }); return; }
     if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
     const cleanMobile = mobile.replace(/[\s-]/g, '');
     if (!/^01[3-9]\d{8}$/.test(cleanMobile)) { setError({ message: 'Mobile number must be 11 digits starting 01.' }); return; }
@@ -479,7 +479,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div><label htmlFor="identity-mobile-nid" className={labelClass}>NID number</label>
-          <input id="identity-mobile-nid" type="text" inputMode="numeric" autoComplete="off" value={nid} onChange={(e) => setNid(e.target.value)} placeholder="10, 13 or 17 digits" className={inputClass} /></div>
+          <input id="identity-mobile-nid" type="text" inputMode="numeric" autoComplete="off" value={nid} onChange={(e) => setNid(e.target.value)} placeholder="10, 12, 13 or 17 digits" className={inputClass} /></div>
         <div><label htmlFor="identity-mobile-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
           <input id="identity-mobile-dob" type="text" inputMode="numeric" autoComplete="off" value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} /></div>
         <div><label htmlFor="identity-mobile-number" className={labelClass}>Mobile number</label>
@@ -511,8 +511,8 @@ function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
     if (running) return;
     setError(null); setData(null);
     const cleanId = cleanIdentityNumber(id);
-    if (kind === 'brn' ? !/^\d{17}$/.test(cleanId) : !/^\d{10}$|^\d{13}$|^\d{17}$/.test(cleanId)) {
-      setError({ message: kind === 'brn' ? 'BRN number must be 17 digits.' : 'NID number must be 10, 13 or 17 digits.' }); return;
+    if (kind === 'brn' ? !/^\d{17}$/.test(cleanId) : !/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanId)) {
+      setError({ message: kind === 'brn' ? 'BRN number must be 17 digits.' : 'NID number must be 10, 12, 13 or 17 digits.' }); return;
     }
     if (!parseDob(dob)) { setError({ message: 'Date of birth must be DD/MM/YYYY.' }); return; }
     setRunning(true);
@@ -533,7 +533,7 @@ function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div><label htmlFor="identity-benefit-id" className={labelClass}>{kind === 'brn' ? 'BRN number' : 'NID number'}</label>
-          <input id="identity-benefit-id" type="text" inputMode="numeric" autoComplete="off" value={id} onChange={(e) => setId(e.target.value)} placeholder={kind === 'brn' ? '17 digits' : '10, 13 or 17 digits'} className={inputClass} /></div>
+          <input id="identity-benefit-id" type="text" inputMode="numeric" autoComplete="off" value={id} onChange={(e) => setId(e.target.value)} placeholder={kind === 'brn' ? '17 digits' : '10, 12, 13 or 17 digits'} className={inputClass} /></div>
         <div><label htmlFor="identity-benefit-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
           <input id="identity-benefit-dob" type="text" inputMode="numeric" autoComplete="off" value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} /></div>
       </div>

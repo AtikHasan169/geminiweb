@@ -621,6 +621,16 @@ test('Bangla/mixed-digit NID normalizes to English before the portal check', asy
     assert.equal(bad.payload.code, 'bad_request');
   }
   assert.equal(h2.calls.length, 0);
+  // 12-digit NID (Bangla digits) passes unchanged to the portal.
+  const h3 = makeHarness({ doc: validAccessDoc() });
+  const r12 = await epassportNidCheck(
+    { nid: '১২৩৪৫৬৭৮৯০১২', dob: FAKE_DOB }, h3.options,
+  );
+  assert.equal(r12.status, 200);
+  assert.equal(
+    h3.portalCalls().find((c) => c.path.endsWith('/nid')).search,
+    '?NID=123456789012',
+  );
 });
 
 test('not configured: missing Mongo URI / phone, and no seed with empty store', async () => {
