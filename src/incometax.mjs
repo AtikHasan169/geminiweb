@@ -185,41 +185,158 @@ function statusPayload(state, options = {}) {
 }
 
 
-export function normalizeProxyUrl(rawInput) {
-  let raw = String(rawInput || '').trim();
-  if (!raw) return '';
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-    // Accept common pasted forms and normalize to a SOCKS5 URL:
-    // host:port@user:pass, user:pass@host:port, or host:port.
-    const hostPortAtAuth = raw.match(/^([^/@\s:]+):(\d{1,5})@([^/@\s:]+):(.+)$/);
-    const authAtHostPort = raw.match(/^([^/@\s:]+):([^/@\s]+)@([^/@\s:]+):(\d{1,5})$/);
-    const hostPort = raw.match(/^([^/@\s:]+):(\d{1,5})$/);
-    if (hostPortAtAuth) {
-      const [, host, port, user, pass] = hostPortAtAuth;
-      raw = `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
-    } else if (authAtHostPort) {
-      const [, user, pass, host, port] = authAtHostPort;
-      raw = `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
-    } else if (hostPort) {
-      raw = `socks5://${hostPort[1]}:${hostPort[2]}`;
+const PROXY_FORMAT_HINT =
+  'Use socks5://user:pass@host:port or host:port@user:pass (host must be an IP address or domain name).';
+
+function isValidProxyHost(hostInput) {
+  const host = String(hostInput || '').trim().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (net.isIP(host)) return true;
+  // A bare word (for example a username mistaken for the host) is never a
+  // proxy host: require a dotted domain with valid labels and a real TLD.
+  if (!host.includes('.') || host.length > 253) return false;
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return false;
+  return /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i.test(labels[labels.length - 1]);
+}
+
+function proxyHostForUrl(host) {
+  const clean = String(host).trim().replace(/^\[|\]$/g, '');
+  return net.isIP(clean) === 6 ? `[${clean}]` : clean;
+}
+
+function encodeProxyCredential(value) {
+  let decoded = String(value);
+  try { decoded = decodeURIComponent(decoded); } catch { /* keep raw */ }
+  return encodeURIComponent(decoded);
+}
+
+function proxyParseFail(error) {
+  return { url: null, error };
+}
+
+// Parse every accepted proxy form without ever guessing which side is the
+// host when both sides could be one:
+//   socks5://user:pass@host:port   (standard URL form)
+//   host:port@user:pass            (common pasted form)
+//   socks5://host:port@user:pass   (scheme added to the pasted form; the
+//                                   URL parser alone would read the host
+//                                   as the username and the username as
+//                                   the host, causing ENOTFOUND <user>)
+//   user:pass@host:port, host:port
+export function parseProxyUrl(rawInput) {
+  const raw = String(rawInput || '').trim();
+  if (!raw) return { url: '', error: '' };
+  if (/\s/.test(raw)) {
+    return proxyParseFail(`Proxy contains spaces. ${PROXY_FORMAT_HINT}`);
+  }
+
+  const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\/(.+)$/i);
+  let candidate = raw;
+
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    const rest = schemeMatch[2];
+    if (!['http', 'https', 'socks5', 'socks5h'].includes(scheme)) {
+      return proxyParseFail(`Unsupported proxy scheme "${scheme}://". ${PROXY_FORMAT_HINT}`);
+    }
+    // scheme://A:B@C:D — swapped form when A is a real host, B is its port,
+    // and C is not a real host (it is the username). Ambiguous when both
+    // A and C look like hosts and both B and D look like ports.
+    const swapped = rest.match(/^(\[[^\]]+\]|[^/@\s:]+):(\d{1,5})@([^/@\s:]+):([^/@\s]+)$/);
+    if (swapped) {
+      const [, leftHost, leftPort, user, pass] = swapped;
+      const leftIsHost = isValidProxyHost(leftHost);
+      const rightIsHost = isValidProxyHost(user);
+      const passIsPort = /^\d{1,5}$/.test(pass);
+      if (leftIsHost && !rightIsHost) {
+        candidate = `${scheme}://${encodeProxyCredential(user)}:${encodeProxyCredential(pass)}@${proxyHostForUrl(leftHost)}:${leftPort}`;
+      } else if (leftIsHost && rightIsHost && passIsPort) {
+        return proxyParseFail(
+          `Proxy format is ambiguous: both sides look like host:port. ${PROXY_FORMAT_HINT}`);
+      }
     } else {
-      return null;
+      // scheme://host:port@user with the password missing: URL parsing
+      // would treat the username as the host. Say exactly what is missing.
+      const missingPass = rest.match(/^(\[[^\]]+\]|[^/@\s:]+):(\d{1,5})@([^/@\s:]+)$/);
+      if (missingPass && isValidProxyHost(missingPass[1]) && !isValidProxyHost(missingPass[3])) {
+        return proxyParseFail(
+          `Proxy password is missing. ${PROXY_FORMAT_HINT}`);
+      }
+    }
+  } else {
+    // No scheme: A:B@C:D is host:port@user:pass when A is a real host and
+    // B is a port; user:pass@host:port when C is a real host and D is a
+    // port. Both at once is ambiguous and must not be guessed.
+    const atForm = raw.match(/^(\[[^\]]+\]|[^/@\s:]+):([^/@\s]+)@([^/@\s:]+):([^/@\s]+)$/);
+    const missingPass = raw.match(/^(\[[^\]]+\]|[^/@\s:]+):(\d{1,5})@([^/@\s:]+)$/);
+    const hostPort = raw.match(/^(\[[^\]]+\]|[^/@\s:]+):(\d{1,5})$/);
+    if (atForm) {
+      const [, left, leftSecond, right, rightSecond] = atForm;
+      const hostFirst = isValidProxyHost(left) && /^\d{1,5}$/.test(leftSecond);
+      const authFirst = isValidProxyHost(right) && /^\d{1,5}$/.test(rightSecond);
+      if (hostFirst && authFirst) {
+        return proxyParseFail(
+          `Proxy format is ambiguous: both sides look like host:port. ${PROXY_FORMAT_HINT}`);
+      }
+      if (hostFirst) {
+        candidate = `socks5://${encodeProxyCredential(right)}:${encodeProxyCredential(rightSecond)}@${proxyHostForUrl(left)}:${leftSecond}`;
+      } else if (authFirst) {
+        candidate = `socks5://${encodeProxyCredential(left)}:${encodeProxyCredential(leftSecond)}@${proxyHostForUrl(right)}:${rightSecond}`;
+      } else if (/^\d{1,5}$/.test(leftSecond) && !isValidProxyHost(left)) {
+        return proxyParseFail(
+          'Proxy host is not an IP address or domain name. ' + PROXY_FORMAT_HINT);
+      } else if (/^\d{1,5}$/.test(rightSecond) && !isValidProxyHost(right)) {
+        return proxyParseFail(
+          'Proxy host is not an IP address or domain name. ' + PROXY_FORMAT_HINT);
+      } else {
+        return proxyParseFail(`Proxy format not recognized. ${PROXY_FORMAT_HINT}`);
+      }
+    } else if (missingPass && isValidProxyHost(missingPass[1]) && !isValidProxyHost(missingPass[3])) {
+      return proxyParseFail(`Proxy password is missing. ${PROXY_FORMAT_HINT}`);
+    } else if (hostPort) {
+      if (!isValidProxyHost(hostPort[1])) {
+        return proxyParseFail(
+          'Proxy host is not an IP address or domain name. ' + PROXY_FORMAT_HINT);
+      }
+      candidate = `socks5://${proxyHostForUrl(hostPort[1])}:${hostPort[2]}`;
+    } else {
+      return proxyParseFail(`Proxy format not recognized. ${PROXY_FORMAT_HINT}`);
     }
   }
+
+  let url;
   try {
-    const url = new URL(raw);
-    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol)
-      || !url.hostname || url.search || url.hash
-      || (url.pathname && url.pathname !== '/')) return null;
-    const port = Number(url.port
-      || (url.protocol === 'https:' ? 443 : url.protocol.startsWith('socks') ? 1080 : 8080));
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    url.port = String(port);
-    url.pathname = '';
-    return url.toString().replace(/\/$/, '');
+    url = new URL(candidate);
   } catch {
-    return null;
+    return proxyParseFail(`Proxy format not recognized. ${PROXY_FORMAT_HINT}`);
   }
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol)
+    || url.search || url.hash
+    || (url.pathname && url.pathname !== '/')) {
+    return proxyParseFail(`Proxy format not recognized. ${PROXY_FORMAT_HINT}`);
+  }
+  if (!isValidProxyHost(url.hostname)) {
+    // Covers a previously stored malformed proxy (username saved as host):
+    // report it exactly instead of attempting DNS on a bare word.
+    return proxyParseFail(
+      'Saved proxy host is not an IP address or domain name; re-enter the proxy. '
+      + PROXY_FORMAT_HINT);
+  }
+  const port = Number(url.port
+    || (url.protocol === 'https:' ? 443 : url.protocol.startsWith('socks') ? 1080 : 8080));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return proxyParseFail(`Proxy port must be between 1 and 65535. ${PROXY_FORMAT_HINT}`);
+  }
+  url.port = String(port);
+  url.pathname = '';
+  return { url: url.toString().replace(/\/$/, ''), error: '' };
+}
+
+export function normalizeProxyUrl(rawInput) {
+  const parsed = parseProxyUrl(rawInput);
+  return parsed.error ? null : parsed.url;
 }
 
 function proxyConfigFromRaw(raw, source) {
@@ -229,16 +346,17 @@ function proxyConfigFromRaw(raw, source) {
       protocol: null, host: null, port: null, valid: true,
     };
   }
-  const normalized = normalizeProxyUrl(raw);
-  if (!normalized) {
+  const parsed = parseProxyUrl(raw);
+  if (parsed.error || !parsed.url) {
     return {
       configured: true, mode: 'proxy', source,
       protocol: null, host: null, port: null, valid: false,
+      error: parsed.error || `Proxy format not recognized. ${PROXY_FORMAT_HINT}`,
     };
   }
-  const url = new URL(normalized);
+  const url = new URL(parsed.url);
   return {
-    configured: true, mode: 'proxy', source, valid: true,
+    configured: true, mode: 'proxy', source, valid: true, error: '',
     protocol: url.protocol.replace(':', ''), host: url.hostname,
     port: Number(url.port), url,
   };
@@ -262,12 +380,13 @@ function proxyStatus(options = {}, state = null) {
   return {
     mode: p.mode, configured: p.configured, valid: p.valid, source: p.source,
     protocol: p.protocol, host: p.host, port: p.port,
+    error: p.error || null,
     has_stored_proxy: Boolean(state?.proxyUrl),
     env: 'INCOMETAX_PROXY_URL',
     hint: p.configured
       ? (p.valid
         ? `Income Tax requests route through the ${p.source === 'admin' ? 'Admin-saved' : 'environment'} proxy.`
-        : 'Proxy is invalid; use http://, https://, or socks5:// proxy URL.')
+        : (p.error || 'Proxy is invalid.'))
       : 'Direct Railway egress. Save a Bangladesh-reachable proxy in Admin, or set INCOMETAX_PROXY_URL.',
   };
 }
@@ -431,7 +550,7 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
   let status; let text;
   try {
     if (proxy.configured && !proxy.valid) {
-      throw Object.assign(new Error('Income Tax proxy is invalid; use http://, https://, or socks5:// proxy URL'), { code: 'PROXY_CONFIG_INVALID' });
+      throw Object.assign(new Error(`Income Tax proxy is invalid: ${proxy.error || PROXY_FORMAT_HINT}`), { code: 'PROXY_CONFIG_INVALID' });
     }
     if (proxy.configured) {
       ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers));
@@ -837,13 +956,14 @@ export async function incometaxAdminSeedRefreshToken(body, options = {}) {
 export async function incometaxAdminSaveProxy(body, options = {}) {
   try {
     const raw = body?.proxy_url ?? body?.proxyUrl ?? body?.proxy ?? '';
-    const normalized = normalizeProxyUrl(raw);
-    if (!normalized) {
+    const parsed = parseProxyUrl(raw);
+    if (parsed.error || !parsed.url) {
       return adminResult(400, {
         ok: false, code: 'bad_request',
-        error: 'Enter a valid proxy URL: socks5://user:pass@host:port, http://host:port, or host:port@user:pass.',
+        error: parsed.error || `Proxy format not recognized. ${PROXY_FORMAT_HINT}`,
       });
     }
+    const normalized = parsed.url;
     const { store, state } = await loadState(options);
     requireStore(store);
     const saved = await saveState(store, normalizeState({
@@ -927,13 +1047,14 @@ export async function incometaxAdminTestProxy(body, options = {}) {
   const transport = {
     mode: proxy.mode, configured: proxy.configured, valid: proxy.valid,
     source: proxy.source, protocol: proxy.protocol, host: proxy.host, port: proxy.port,
+    error: proxy.error || null,
     has_stored_proxy: Boolean(state.proxyUrl),
   };
   if (proxy.configured && !proxy.valid) {
     return adminResult(400, {
       ...statusPayload(state, options),
       ok: false, code: 'bad_request', transport,
-      error: 'Enter a valid proxy URL: socks5://user:pass@host:port, http://host:port, or host:port@user:pass.',
+      error: proxy.error || `Proxy format not recognized. ${PROXY_FORMAT_HINT}`,
       proxy_test: { ok: false, reachable: false, transport },
     });
   }

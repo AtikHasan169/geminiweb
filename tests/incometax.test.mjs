@@ -424,3 +424,63 @@ test('proxy test shows exact target result and exit country, entered proxy not s
   assert.match(failed.payload.error, /proxy test failed via socks5 proxy proxy\.example:1088 \(entered\), attempted secure\.incometax\.gov\.bd:443 \(UND_ERR_CONNECT_TIMEOUT: connect timeout\)/);
   assert.equal(failed.payload.proxy_test.reachable, false);
 });
+
+test('proxy parser: host:port@user:pass and socks5://user:pass@host:port both normalize', () => {
+  const expected = 'socks5://alice:secret@203.0.113.9:1088';
+  assert.equal(tax.normalizeProxyUrl('203.0.113.9:1088@alice:secret'), expected);
+  assert.equal(tax.normalizeProxyUrl('socks5://alice:secret@203.0.113.9:1088'), expected);
+  // Scheme added to the pasted form must not swap host and username
+  // (previously produced host=<username>, ENOTFOUND).
+  assert.equal(tax.normalizeProxyUrl('socks5://203.0.113.9:1088@alice:secret'), expected);
+  assert.equal(
+    tax.normalizeProxyUrl('proxy.example:1088@alice:secret'),
+    'socks5://alice:secret@proxy.example:1088');
+  assert.equal(
+    tax.normalizeProxyUrl('socks5://proxy.example:1088@alice:secret'),
+    'socks5://alice:secret@proxy.example:1088');
+  const cfg = tax.incometaxProxyConfig(
+    { env: { ...ENV, INCOMETAX_PROXY_URL: '203.0.113.9:1088@alice:secret' } });
+  assert.equal(cfg.valid, true);
+  assert.equal(cfg.host, '203.0.113.9');
+  assert.equal(cfg.port, 1088);
+});
+
+test('proxy parser: bare-word host, missing password, ambiguous form give exact errors', async () => {
+  for (const bad of [
+    'socks5://alice:secret@test:1080',
+    'test:1080',
+    'test:1088@alice:secret',
+  ]) {
+    const parsed = tax.parseProxyUrl(bad);
+    assert.equal(parsed.url, null, bad);
+    assert.match(parsed.error, /not an IP address or domain name/);
+    assert.equal(tax.normalizeProxyUrl(bad), null);
+  }
+  for (const missing of ['203.0.113.9:1088@alice', 'socks5://203.0.113.9:1088@alice']) {
+    assert.match(tax.parseProxyUrl(missing).error, /Proxy password is missing/);
+  }
+  for (const ambiguous of [
+    'proxy.example:1088@other.example:9999',
+    'socks5://proxy.example:1088@other.example:9999',
+  ]) {
+    assert.match(tax.parseProxyUrl(ambiguous).error, /ambiguous/);
+  }
+  // Save/test surface the exact reason, never ENOTFOUND on a username.
+  const store = memStore();
+  const saved = await tax.incometaxAdminSaveProxy(
+    { proxy_url: 'socks5://alice:secret@test:1080' }, { store, env: ENV });
+  assert.equal(saved.status, 400);
+  assert.match(saved.payload.error, /not an IP address or domain name/);
+  assert.equal(JSON.stringify(saved.payload).includes('secret'), false);
+  const tested = await tax.incometaxAdminTestProxy(
+    { proxy_url: '203.0.113.9:1088@alice' }, { store, env: ENV });
+  assert.equal(tested.status, 400);
+  assert.match(tested.payload.error, /Proxy password is missing/);
+  // A previously stored malformed proxy reports invalid with exact reason.
+  const status = await tax.incometaxAdminStatus({
+    store, env: { ...ENV, INCOMETAX_PROXY_URL: 'socks5://alice:secret@test:1080' },
+  });
+  assert.equal(status.payload.transport.valid, false);
+  assert.match(status.payload.transport.error, /not an IP address or domain name/);
+  assert.match(status.payload.transport.hint, /not an IP address or domain name/);
+});
