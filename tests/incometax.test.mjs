@@ -406,7 +406,12 @@ test('proxy test shows exact target result and exit country, entered proxy not s
   assert.equal(out.payload.proxy_test.transport.source, 'entered');
   assert.equal(out.payload.proxy_test.exit.country, 'Bangladesh');
   assert.equal(out.payload.proxy_test.exit.country_code, 'BD');
-  assert.match(out.payload.message, /Income Tax reachable via socks5 proxy proxy\.example:1088 \(entered\): HTTP 200/);
+  assert.match(out.payload.message, /Proxy works and Income Tax is reachable/);
+  assert.match(out.payload.message, /Generic HTTPS exit: OK, HTTP 200 .*exit Bangladesh \(BD\)/);
+  assert.match(out.payload.message, /Income Tax: reachable via socks5 proxy proxy\.example:1088 \(entered\), HTTP 200/);
+  assert.equal(out.payload.proxy_test.diagnosis, 'ok');
+  assert.equal(out.payload.proxy_test.generic.ok, true);
+  assert.equal(out.payload.proxy_test.incometax.ok, true);
   assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
   const status = await tax.incometaxAdminStatus({ store, env: ENV });
   assert.equal(status.payload.transport.has_stored_proxy, false);
@@ -421,8 +426,13 @@ test('proxy test shows exact target result and exit country, entered proxy not s
       },
     });
   assert.equal(failed.status, 502);
-  assert.match(failed.payload.error, /proxy test failed via socks5 proxy proxy\.example:1088 \(entered\), attempted secure\.incometax\.gov\.bd:443 \(UND_ERR_CONNECT_TIMEOUT: connect timeout\)/);
+  assert.match(failed.payload.error, /Proxy could not connect to either test target/);
+  assert.match(failed.payload.error, /Generic HTTPS exit: FAILED .*UND_ERR_CONNECT_TIMEOUT: connect timeout/);
+  assert.match(failed.payload.error, /Income Tax: FAILED via socks5 proxy proxy\.example:1088 \(entered\).*attempted secure\.incometax\.gov\.bd:443 \(UND_ERR_CONNECT_TIMEOUT: connect timeout\)/);
   assert.equal(failed.payload.proxy_test.reachable, false);
+  assert.equal(failed.payload.proxy_test.diagnosis, 'proxy_unreachable');
+  assert.equal(failed.payload.proxy_test.generic.ok, false);
+  assert.equal(failed.payload.proxy_test.incometax.ok, false);
 });
 
 test('proxy parser: host:port@user:pass and socks5://user:pass@host:port both normalize', () => {
@@ -483,4 +493,166 @@ test('proxy parser: bare-word host, missing password, ambiguous form give exact 
   assert.equal(status.payload.transport.valid, false);
   assert.match(status.payload.transport.error, /not an IP address or domain name/);
   assert.match(status.payload.transport.hint, /not an IP address or domain name/);
+});
+
+import net from 'node:net';
+
+// Minimal fake SOCKS5 server. handler(socket, stage, buf) drives replies;
+// stages: greeting -> auth -> connect. Records CONNECT address types.
+function fakeSocks(handler) {
+  const seen = [];
+  const server = net.createServer((socket) => {
+    let stage = 'greeting';
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const need = stage === 'greeting' ? 2 + (buf[1] || 0)
+        : stage === 'auth' ? 2 + (buf[1] || 0) + 1 + (buf[2 + (buf[1] || 0)] || 0)
+        : buf.length < 4 ? 4
+        : buf[3] === 3 ? 5 + (buf[4] || 0) + 2 : 10;
+      if (buf.length < need) return;
+      const msg = buf.subarray(0, need);
+      buf = buf.subarray(need);
+      if (stage === 'connect') {
+        seen.push({ atyp: msg[3], host: msg[3] === 3
+          ? msg.subarray(5, 5 + msg[4]).toString()
+          : [...msg.subarray(4, 8)].join('.') });
+      }
+      stage = handler(socket, stage, msg, seen) || stage;
+    });
+    socket.on('error', () => {});
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({
+      port: server.address().port, seen,
+      close: () => new Promise((r) => server.close(r)),
+    }));
+  });
+}
+
+test('proxy diagnosis: auth / wrong protocol / target blocked / dead', () => {
+  assert.equal(tax.diagnoseProxyTest(
+    { ok: false, error_code: 'PROXY_AUTH_FAILED' },
+    { ok: false, error_code: 'PROXY_AUTH_FAILED' }, null).diagnosis,
+  'proxy_auth_failed');
+  assert.equal(tax.diagnoseProxyTest(
+    { ok: false, error_code: 'PROXY_PROTOCOL' },
+    { ok: false, error_code: 'PROXY_PROTOCOL' }, null).diagnosis,
+  'wrong_protocol');
+  const blocked = tax.diagnoseProxyTest(
+    { ok: true }, { ok: false, error_code: 'PROXY_CONNECT_FAILED' },
+    { ip: '203.0.113.5', country: 'Singapore', country_code: 'SG' });
+  assert.equal(blocked.diagnosis, 'proxy_works_target_blocked');
+  assert.match(blocked.summary, /not Bangladesh/);
+  const bdBlocked = tax.diagnoseProxyTest(
+    { ok: true }, { ok: false, error_code: 'PROXY_CONNECT_FAILED' },
+    { ip: '203.0.113.6', country: 'Bangladesh', country_code: 'BD' });
+  assert.match(bdBlocked.summary, /rejecting this proxy exit IP/);
+  assert.equal(tax.diagnoseProxyTest(
+    { ok: false, error_code: 'PROXY_CONNECT_FAILED' },
+    { ok: false, error_code: 'PROXY_CONNECT_FAILED' }, null).diagnosis,
+  'proxy_unreachable');
+  assert.equal(tax.SOCKS_REPLY_MEANINGS[1],
+    'general failure (proxy could not connect to the target)');
+});
+
+test('proxy test: SOCKS auth rejection is exact, both legs attempted', async () => {
+  const fake = await fakeSocks((socket, stage) => {
+    if (stage === 'greeting') { socket.write(Buffer.from([5, 2])); return 'auth'; }
+    if (stage === 'auth') { socket.write(Buffer.from([1, 1])); socket.end(); return 'done'; }
+    return stage;
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://alice:secret@127.0.0.1:${fake.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 3000 });
+    assert.equal(out.status, 502);
+    assert.equal(out.payload.proxy_test.diagnosis, 'proxy_auth_failed');
+    assert.match(out.payload.error, /Generic HTTPS exit: FAILED .*PROXY_AUTH_FAILED: SOCKS proxy authentication failed/);
+    assert.match(out.payload.error, /Income Tax: FAILED .*PROXY_AUTH_FAILED/);
+    assert.equal(JSON.stringify(out.payload).includes('secret'), false);
+  } finally { await fake.close(); }
+});
+
+test('proxy test: non-SOCKS port reported as wrong protocol', async () => {
+  const fake = await fakeSocks((socket, stage) => {
+    if (stage === 'greeting') {
+      socket.write(Buffer.from('HTTP/1.1 400 Bad Request\r\n\r\n'));
+      socket.end();
+      return 'done';
+    }
+    return stage;
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://127.0.0.1:${fake.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 3000 });
+    assert.equal(out.payload.proxy_test.diagnosis, 'wrong_protocol');
+    assert.match(out.payload.error, /Not a SOCKS5 proxy/);
+    assert.match(out.payload.error, /try http:\/\//);
+  } finally { await fake.close(); }
+});
+
+test('proxy test: SOCKS code 1 on domain falls back to resolved IPv4', async () => {
+  const fake = await fakeSocks((socket, stage, msg) => {
+    if (stage === 'greeting') { socket.write(Buffer.from([5, 0])); return 'connect'; }
+    if (stage === 'connect') {
+      if (msg[3] === 3) {
+        // Domain-form CONNECT rejected with code 1 (general failure).
+        socket.write(Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]));
+        socket.end();
+      } else {
+        // IPv4-form CONNECT accepted; then close so TLS fails fast and
+        // the attempts list proves the fallback tunnel was opened.
+        socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+        socket.end();
+      }
+      return 'done';
+    }
+    return stage;
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://127.0.0.1:${fake.port}` },
+      {
+        store: memStore(), env: ENV, timeoutMs: 3000,
+        resolve4: async () => ['203.0.113.77'],
+      });
+    const target = out.payload.proxy_test.incometax;
+    assert.equal(target.attempts.length, 2);
+    assert.equal(target.attempts[0].address_type, 'domain');
+    assert.equal(target.attempts[0].socks_reply, 1);
+    assert.match(target.attempts[0].cause, /code 1: general failure/);
+    assert.equal(target.attempts[1].address_type, 'ipv4');
+    assert.equal(target.attempts[1].connect_host, '203.0.113.77');
+    assert.equal(target.attempts[1].ok, true);
+    assert.ok(fake.seen.some((s) => s.atyp === 3 && s.host === 'secure.incometax.gov.bd'));
+    assert.ok(fake.seen.some((s) => s.atyp === 1 && s.host === '203.0.113.77'));
+  } finally { await fake.close(); }
+});
+
+test('proxy test: generic OK but Income Tax code 1 = target blocked', async () => {
+  const store = memStore();
+  const out = await tax.incometaxAdminTestProxy(
+    { proxy_url: 'socks5://proxy.example:1088' },
+    {
+      store, env: ENV,
+      fetchImpl: async (url) => {
+        if (String(url).includes('ipwho.is')) {
+          return jsonRes(200, {
+            success: true, ip: '203.0.113.10', country: 'Bangladesh',
+            country_code: 'BD', city: 'Dhaka',
+          });
+        }
+        throw Object.assign(new Error(
+          'SOCKS proxy CONNECT rejected (code 1: general failure (proxy could not connect to the target)) for secure.incometax.gov.bd:443'),
+        { code: 'PROXY_CONNECT_FAILED', socks_reply: 1 });
+      },
+    });
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.proxy_test.diagnosis, 'proxy_works_target_blocked');
+  assert.equal(out.payload.proxy_test.generic.ok, true);
+  assert.equal(out.payload.proxy_test.incometax.ok, false);
+  assert.match(out.payload.error, /Proxy works for generic HTTPS \(exit Bangladesh \(BD\)/);
+  assert.match(out.payload.error, /Income Tax: FAILED .*code 1: general failure/);
 });

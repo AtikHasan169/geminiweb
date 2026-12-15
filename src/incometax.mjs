@@ -22,6 +22,7 @@
 // refresh tokens are persisted immediately, and a failed refresh falls
 // back to re-login with the stored number/password before giving up.
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -391,14 +392,51 @@ function proxyStatus(options = {}, state = null) {
   };
 }
 
-function tunnelSocket(proxy, targetHost, targetPort) {
+// RFC 1928 SOCKS5 CONNECT reply codes. Code 1 is deliberately vague
+// ("general failure"): the proxy accepted auth but could not open the
+// target connection — target blocked from the exit, proxy DNS failure,
+// or the proxy's own egress is dead. The generic exit test below is what
+// separates those cases.
+export const SOCKS_REPLY_MEANINGS = {
+  1: 'general failure (proxy could not connect to the target)',
+  2: 'connection not allowed by proxy rules',
+  3: 'network unreachable from the proxy',
+  4: 'host unreachable from the proxy',
+  5: 'connection refused by the target',
+  6: 'TTL expired',
+  7: 'command not supported by the proxy',
+  8: 'address type not supported by the proxy',
+};
+
+function proxyError(code, message, extra = {}) {
+  return Object.assign(new Error(message), { code, ...extra });
+}
+
+// Tunnel one TCP connection through the proxy to targetHost:targetPort.
+// targetHost may be a domain (SOCKS atyp 3, proxy resolves) or an IPv4
+// literal (atyp 1). Errors carry a machine code + phase so the Admin
+// test can distinguish auth / wrong-protocol / target-blocked exactly:
+//   PROXY_AUTH_FAILED, PROXY_PROTOCOL, PROXY_CONNECT_FAILED (+socks_reply),
+//   PROXY_TIMEOUT, or the raw socket code (ECONNREFUSED, ENOTFOUND, ...).
+function tunnelSocket(proxy, targetHost, targetPort, timeoutMs = UPSTREAM_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const fail = (e) => reject(Object.assign(e, { code: e.code || 'PROXY_CONNECT_FAILED' }));
+    let settled = false;
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(e, { code: e.code || 'PROXY_CONNECT_FAILED' }));
+    };
+    const done = (socket) => {
+      if (settled) { socket.destroy(); return; }
+      settled = true;
+      resolve(socket);
+    };
     const auth = proxy.url.username
       ? Buffer.from(`${decodeURIComponent(proxy.url.username)}:${decodeURIComponent(proxy.url.password || '')}`).toString('base64') : '';
     if (proxy.protocol.startsWith('socks')) {
       const socket = net.connect(proxy.port, proxy.host);
-      socket.setTimeout(UPSTREAM_TIMEOUT_MS, () => socket.destroy(Object.assign(new Error('SOCKS proxy connect timeout'), { code: 'PROXY_TIMEOUT' })));
+      socket.setTimeout(timeoutMs, () => socket.destroy(proxyError(
+        'PROXY_TIMEOUT', `SOCKS proxy timed out after ${timeoutMs} ms`)));
       socket.once('error', fail);
       socket.once('connect', () => {
         socket.write(Buffer.from(auth ? [5, 2, 0, 2] : [5, 1, 0]));
@@ -409,60 +447,131 @@ function tunnelSocket(proxy, targetHost, targetPort) {
         try {
           if (stage === 0) {
             if (buf.length < 2) return;
+            if (buf[0] !== 5) {
+              throw proxyError('PROXY_PROTOCOL',
+                `Not a SOCKS5 proxy: greeting reply version byte is ${buf[0]}, expected 5. The port may be an HTTP proxy — try http:// instead of socks5://.`);
+            }
+            if (buf[1] === 0xff) {
+              throw proxyError('PROXY_AUTH_FAILED',
+                'SOCKS proxy rejected every authentication method offered (no-auth and username/password). Check the proxy username/password, or the proxy may require IP whitelisting.');
+            }
             if (buf[1] === 2) {
+              if (!auth) {
+                throw proxyError('PROXY_AUTH_FAILED',
+                  'SOCKS proxy requires username/password authentication, but none was supplied.');
+              }
               const u = Buffer.from(decodeURIComponent(proxy.url.username));
               const pw = Buffer.from(decodeURIComponent(proxy.url.password || ''));
               socket.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([pw.length]), pw]));
               stage = 1; buf = buf.subarray(2); return;
             }
-            if (buf[1] !== 0) throw new Error('SOCKS proxy rejected authentication method');
+            if (buf[1] !== 0) {
+              throw proxyError('PROXY_PROTOCOL',
+                `SOCKS proxy selected unsupported authentication method ${buf[1]}.`);
+            }
             stage = 2; buf = buf.subarray(2);
           }
           if (stage === 1) {
             if (buf.length < 2) return;
-            if (buf[1] !== 0) throw new Error('SOCKS proxy authentication failed');
+            if (buf[1] !== 0) {
+              throw proxyError('PROXY_AUTH_FAILED',
+                'SOCKS proxy authentication failed: username/password rejected.');
+            }
             stage = 2; buf = buf.subarray(2);
           }
           if (stage === 2) {
-            const host = Buffer.from(targetHost);
             const port = Buffer.alloc(2); port.writeUInt16BE(targetPort);
-            socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, port]));
+            let request;
+            if (net.isIP(targetHost) === 4) {
+              request = Buffer.concat([
+                Buffer.from([5, 1, 0, 1]),
+                Buffer.from(targetHost.split('.').map(Number)),
+                port,
+              ]);
+            } else if (net.isIP(targetHost) === 6) {
+              throw proxyError('PROXY_PROTOCOL',
+                'SOCKS IPv6 target is not supported by this client.');
+            } else {
+              const host = Buffer.from(targetHost);
+              request = Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, port]);
+            }
+            socket.write(request);
             stage = 3; buf = Buffer.alloc(0); return;
           }
           if (stage === 3) {
             if (buf.length < 4) return;
-            if (buf[1] !== 0) throw new Error(`SOCKS proxy CONNECT rejected (code ${buf[1]})`);
+            if (buf[0] !== 5) {
+              throw proxyError('PROXY_PROTOCOL',
+                `Not a SOCKS5 proxy: CONNECT reply version byte is ${buf[0]}, expected 5.`);
+            }
+            if (buf[1] !== 0) {
+              throw proxyError('PROXY_CONNECT_FAILED',
+                `SOCKS proxy CONNECT rejected (code ${buf[1]}: ${SOCKS_REPLY_MEANINGS[buf[1]] || 'unknown reply'}) for ${targetHost}:${targetPort}`,
+                { socks_reply: buf[1] });
+            }
             const atyp = buf[3];
             const need = atyp === 1 ? 10 : atyp === 3 ? 5 + buf[4] + 2 : atyp === 4 ? 22 : 0;
             if (!need || buf.length < need) return;
             socket.removeAllListeners('data'); socket.setTimeout(0);
+            socket.removeAllListeners('error');
             const rest = buf.subarray(need);
             if (rest.length) socket.unshift(rest);
-            resolve(socket);
+            done(socket);
           }
         } catch (e) { socket.destroy(); fail(e); }
       });
       return;
     }
+    const connectHeaders = {
+      Host: `${targetHost}:${targetPort}`,
+      ...(auth ? { 'Proxy-Authorization': `Basic ${auth}` } : {}),
+    };
+    const httpConnectError = (statusCode, statusLine) => (statusCode === 407
+      ? proxyError('PROXY_AUTH_FAILED',
+        `HTTP proxy authentication failed (HTTP 407): username/password rejected or IP not whitelisted.`)
+      : proxyError('PROXY_CONNECT_FAILED',
+        `HTTP proxy CONNECT failed with HTTP ${statusCode}${statusLine ? ` (${statusLine})` : ''} for ${targetHost}:${targetPort}`,
+        { http_status: statusCode }));
     const connect = () => {
       const req = http.request({
         host: proxy.host, port: proxy.port, method: 'CONNECT',
         path: `${targetHost}:${targetPort}`,
-        headers: { Host: `${targetHost}:${targetPort}`, ...(auth ? { 'Proxy-Authorization': `Basic ${auth}` } : {}) },
-        timeout: UPSTREAM_TIMEOUT_MS,
+        headers: connectHeaders,
+        timeout: timeoutMs,
       });
       req.once('connect', (res, socket, head) => {
-        if (res.statusCode !== 200) { socket.destroy(); fail(Object.assign(new Error(`HTTP proxy CONNECT failed with HTTP ${res.statusCode}`), { code: 'PROXY_CONNECT_FAILED' })); return; }
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          fail(httpConnectError(res.statusCode, res.statusMessage));
+          return;
+        }
         if (head?.length) socket.unshift(head);
-        resolve(socket);
+        done(socket);
       });
-      req.once('timeout', () => req.destroy(Object.assign(new Error('HTTP proxy CONNECT timeout'), { code: 'PROXY_TIMEOUT' })));
-      req.once('error', fail);
+      // A plain HTTP response (not CONNECT) means this port is not an
+      // HTTP CONNECT proxy — commonly a SOCKS port used as http://.
+      req.once('response', (res) => {
+        res.resume();
+        fail(proxyError('PROXY_PROTOCOL',
+          `Not an HTTP CONNECT proxy: it answered CONNECT with a plain HTTP ${res.statusCode} response. The port may be a SOCKS5 proxy — try socks5:// instead of http://.`));
+      });
+      req.once('timeout', () => req.destroy(proxyError(
+        'PROXY_TIMEOUT', `HTTP proxy CONNECT timed out after ${timeoutMs} ms`)));
+      req.once('error', (err) => {
+        if (/Parse Error|Invalid method|HPE_/i.test(String(err?.message || err?.code || ''))) {
+          fail(proxyError('PROXY_PROTOCOL',
+            'Not an HTTP proxy: the reply was not valid HTTP. The port may be a SOCKS5 proxy — try socks5:// instead of http://.'));
+          return;
+        }
+        fail(err);
+      });
       req.end();
     };
     if (proxy.protocol === 'https') {
       // HTTPS proxy: TLS to proxy, then CONNECT over it via raw write.
-      const socket = tls.connect({ host: proxy.host, port: proxy.port, servername: proxy.host, timeout: UPSTREAM_TIMEOUT_MS });
+      const socket = tls.connect({
+        host: proxy.host, port: proxy.port, servername: proxy.host, timeout: timeoutMs,
+      });
       socket.once('error', fail);
       socket.once('secureConnect', () => {
         socket.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth ? `Proxy-Authorization: Basic ${auth}\r\n` : ''}\r\n`);
@@ -472,54 +581,148 @@ function tunnelSocket(proxy, targetHost, targetPort) {
           const end = buf.indexOf('\r\n\r\n');
           if (end < 0) return;
           const head = buf.subarray(0, end).toString('latin1');
-          if (!/^HTTP\/1\.[01] 200\b/.test(head)) { socket.destroy(); fail(Object.assign(new Error(`HTTPS proxy CONNECT failed: ${head.split('\r\n')[0]}`), { code: 'PROXY_CONNECT_FAILED' })); return; }
+          const match = head.match(/^HTTP\/1\.[01] (\d{3})\b[^\r\n]*/);
+          if (!match) {
+            socket.destroy();
+            fail(proxyError('PROXY_PROTOCOL',
+              'Not an HTTPS CONNECT proxy: the reply was not valid HTTP.'));
+            return;
+          }
+          if (match[1] !== '200') {
+            socket.destroy();
+            fail(httpConnectError(Number(match[1]), match[0]));
+            return;
+          }
           socket.removeAllListeners('data'); socket.setTimeout(0);
+          socket.removeAllListeners('error');
           const rest = buf.subarray(end + 4);
           if (rest.length) socket.unshift(rest);
-          resolve(socket);
+          done(socket);
         });
       });
     } else connect();
   });
 }
 
-async function proxyRequest(proxy, target, {
-  method = 'GET', path = '/', bodyText = '', headers = {}, timeoutMs = UPSTREAM_TIMEOUT_MS,
-} = {}) {
-  const targetPort = Number(target.port || 443);
-  const raw = await tunnelSocket(proxy, target.hostname, targetPort);
-  const socket = tls.connect({ socket: raw, servername: target.hostname });
-  await new Promise((resolve, reject) => {
-    socket.once('secureConnect', resolve);
-    socket.once('error', reject);
-    socket.setTimeout(timeoutMs, () => socket.destroy(Object.assign(new Error('TLS timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
-  });
-  socket.setTimeout(0);
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      host: target.hostname, port: targetPort, path, method,
-      headers: {
-        ...headers,
-        ...(bodyText ? { 'Content-Length': Buffer.byteLength(bodyText) } : {}),
-      },
-      agent: false, createConnection: () => socket, timeout: timeoutMs,
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({
-        status: res.statusCode || 0,
-        text: Buffer.concat(chunks).toString('utf8'),
-        headers: res.headers || {},
-      }));
-    });
-    req.once('timeout', () => req.destroy(Object.assign(new Error('Request timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
-    req.once('error', reject);
-    req.end(bodyText || undefined);
-  });
+async function resolveTargetIpv4(hostname, options = {}) {
+  const resolve4 = options.resolve4
+    || ((name) => dns.promises.resolve4(name));
+  const addresses = await resolve4(hostname);
+  const first = Array.isArray(addresses)
+    ? addresses.find((a) => net.isIP(a) === 4) : null;
+  if (!first) {
+    throw proxyError('ENOTFOUND', `No IPv4 address resolved for ${hostname}`);
+  }
+  return first;
 }
 
-async function proxyPost(proxy, target, path, bodyText, headers) {
-  return proxyRequest(proxy, target, { method: 'POST', path, bodyText, headers });
+// One HTTPS request through the proxy. For SOCKS with a domain target the
+// domain form (proxy-side DNS) is tried first; if the tunnel itself is
+// rejected, the locally resolved IPv4 form is tried once — some proxies
+// cannot resolve or refuse domain-form CONNECT but accept IPv4. TLS SNI
+// and certificate validation always use the real hostname, and the retry
+// only happens before any request bytes are sent, so POSTs are never
+// duplicated. Every tunnel attempt is appended to options.attempts when
+// an array is supplied (Admin proxy-test diagnostics).
+async function proxyRequest(proxy, target, {
+  method = 'GET', path = '/', bodyText = '', headers = {},
+  timeoutMs = UPSTREAM_TIMEOUT_MS, attempts = null, resolve4 = null,
+} = {}) {
+  const targetPort = Number(target.port || 443);
+  const connectHosts = [target.hostname];
+  let lastError = null;
+  for (let i = 0; i < connectHosts.length; i += 1) {
+    const connectHost = connectHosts[i];
+    const started = Date.now();
+    let raw;
+    try {
+      raw = await tunnelSocket(proxy, connectHost, targetPort, timeoutMs);
+    } catch (err) {
+      if (attempts) {
+        attempts.push({
+          address_type: net.isIP(connectHost) ? 'ipv4' : 'domain',
+          connect_host: connectHost, ok: false,
+          latency_ms: Date.now() - started,
+          error_code: err.code || null,
+          socks_reply: err.socks_reply ?? null,
+          cause: networkCause(err),
+        });
+      }
+      lastError = err;
+      const canFallback = proxy.protocol.startsWith('socks')
+        && connectHosts.length === 1
+        && !net.isIP(target.hostname)
+        && err.code !== 'PROXY_AUTH_FAILED'
+        && err.code !== 'PROXY_PROTOCOL';
+      if (!canFallback) throw err;
+      try {
+        connectHosts.push(await resolveTargetIpv4(target.hostname, { resolve4 }));
+      } catch (dnsErr) {
+        if (attempts) {
+          attempts.push({
+            address_type: 'ipv4', connect_host: null, ok: false,
+            latency_ms: 0, error_code: dnsErr.code || null,
+            socks_reply: null,
+            cause: `IPv4 fallback unavailable: ${networkCause(dnsErr)}`,
+          });
+        }
+        throw err;
+      }
+      continue;
+    }
+    if (attempts) {
+      attempts.push({
+        address_type: net.isIP(connectHost) ? 'ipv4' : 'domain',
+        connect_host: connectHost, ok: true,
+        latency_ms: Date.now() - started,
+        error_code: null, socks_reply: null, cause: null,
+      });
+    }
+    const socket = tls.connect({ socket: raw, servername: target.hostname });
+    try {
+      await new Promise((resolve, reject) => {
+        socket.once('secureConnect', resolve);
+        socket.once('error', reject);
+        socket.setTimeout(timeoutMs, () => socket.destroy(proxyError(
+          'PROXY_TIMEOUT', `TLS handshake through proxy timed out after ${timeoutMs} ms`)));
+      });
+    } catch (err) {
+      socket.destroy();
+      throw err;
+    }
+    socket.setTimeout(0);
+    return new Promise((resolve, reject) => {
+      const req = https.request({
+        host: target.hostname, port: targetPort, path, method,
+        headers: {
+          Host: target.hostname,
+          ...headers,
+          ...(bodyText ? { 'Content-Length': Buffer.byteLength(bodyText) } : {}),
+        },
+        agent: false, createConnection: () => socket, timeout: timeoutMs,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({
+          status: res.statusCode || 0,
+          text: Buffer.concat(chunks).toString('utf8'),
+          headers: res.headers || {},
+        }));
+      });
+      req.once('timeout', () => req.destroy(proxyError(
+        'PROXY_TIMEOUT', `Request through proxy timed out after ${timeoutMs} ms`)));
+      req.once('error', reject);
+      req.end(bodyText || undefined);
+    });
+  }
+  throw lastError || proxyError('PROXY_CONNECT_FAILED', 'Proxy tunnel failed');
+}
+
+async function proxyPost(proxy, target, path, bodyText, headers, options = {}) {
+  return proxyRequest(proxy, target, {
+    method: 'POST', path, bodyText, headers,
+    resolve4: options.resolve4 || null,
+  });
 }
 
 function networkCause(err) {
@@ -1022,6 +1225,8 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
       path: `${target.pathname || '/'}${target.search || ''}`,
       headers,
       timeoutMs,
+      attempts: options.attempts || null,
+      resolve4: options.resolve4 || null,
     });
   }
   const res = await fetch(urlText, {
@@ -1030,9 +1235,66 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
   return { status: res.status, text: await res.text().catch(() => ''), headers: {} };
 }
 
+// Classify the two independent proxy-test legs into one exact diagnosis.
+// generic = exit-IP HTTPS check (ipwho.is); target = Income Tax homepage.
+export function diagnoseProxyTest(generic, target, exit) {
+  const genericCode = generic?.error_code || '';
+  const targetCode = target?.error_code || '';
+  if (genericCode === 'PROXY_AUTH_FAILED' || targetCode === 'PROXY_AUTH_FAILED') {
+    return {
+      diagnosis: 'proxy_auth_failed',
+      summary: 'Proxy authentication failed: the proxy rejected the username/password (or this server IP is not whitelisted). Fix the proxy credentials; Income Tax was not reached.',
+    };
+  }
+  if (genericCode === 'PROXY_PROTOCOL' || targetCode === 'PROXY_PROTOCOL') {
+    return {
+      diagnosis: 'wrong_protocol',
+      summary: 'Wrong proxy protocol for this port: the reply does not match the selected protocol. Try the other form (socks5:// instead of http://, or http:// instead of socks5://) with the same host:port.',
+    };
+  }
+  if (target?.ok && generic?.ok) {
+    const where = exit?.country
+      ? ` Exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}.`
+      : '';
+    return {
+      diagnosis: 'ok',
+      summary: `Proxy works and Income Tax is reachable through it.${where}`,
+    };
+  }
+  if (target?.ok && !generic?.ok) {
+    return {
+      diagnosis: 'ok_exit_check_failed',
+      summary: 'Income Tax is reachable through the proxy; only the generic exit-IP check failed, so the exit country is unknown. The proxy itself works for Income Tax.',
+    };
+  }
+  if (!target?.ok && generic?.ok) {
+    const where = exit?.country
+      ? `exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}`
+      : 'exit country unknown';
+    const geo = exit?.country_code && exit.country_code !== 'BD'
+      ? ' The exit is not Bangladesh, so Income Tax is most likely geo-blocking this exit IP; use a Bangladesh exit.'
+      : ' The exit looks Bangladeshi, so Income Tax is rejecting this proxy exit IP itself; use a different Bangladesh proxy/IP.';
+    return {
+      diagnosis: 'proxy_works_target_blocked',
+      summary: `Proxy works for generic HTTPS (${where}) but Income Tax refused the connection through it.${geo}`,
+    };
+  }
+  return {
+    diagnosis: 'proxy_unreachable',
+    summary: 'Proxy could not connect to either test target. The proxy is dead, its egress is blocked, it only allows whitelisted client IPs, or the host:port/protocol is wrong.',
+  };
+}
+
+function proxyTestLegResult(ok, extra) {
+  return { ok, ...extra };
+}
+
 // Test the entered proxy (without saving it), else the Admin-saved proxy,
-// else the environment proxy/direct route. Checks the Income Tax homepage
-// first, then best-effort exit IP/country through the same route.
+// else the environment proxy/direct route. Two independent legs, both
+// always attempted: (1) generic HTTPS exit IP/country, (2) Income Tax
+// homepage. Their combination separates proxy-auth, wrong-protocol,
+// proxy-works-but-Income-Tax-blocked, and dead-proxy exactly. SOCKS legs
+// try domain-form CONNECT, then resolved-IPv4 CONNECT.
 export async function incometaxAdminTestProxy(body, options = {}) {
   let state = emptyState();
   try {
@@ -1059,68 +1321,113 @@ export async function incometaxAdminTestProxy(body, options = {}) {
     });
   }
   const targetUrl = `${baseUrl(options)}/`;
-  const started = Date.now();
+  const exitUrl = 'https://ipwho.is/';
+  const route = proxy.configured
+    ? `${proxy.protocol} proxy ${proxy.host}:${proxy.port} (${proxy.source})`
+    : 'direct egress';
+
+  // Leg 1: generic HTTPS exit IP/country through the same route.
+  const genericAttempts = [];
+  const genericStarted = Date.now();
+  let generic;
+  let exit = null;
   try {
-    const target = await proxyTestRequest(proxy, targetUrl, options);
-    const latencyMs = Date.now() - started;
-    let exit = null;
-    let exitError = '';
-    try {
-      const geo = await proxyTestRequest(proxy, 'https://ipwho.is/', options);
-      const parsed = JSON.parse(geo.text || '{}');
-      if (parsed && parsed.success !== false && (parsed.ip || parsed.country)) {
-        exit = {
-          ip: typeof parsed.ip === 'string' ? parsed.ip : null,
-          country: typeof parsed.country === 'string' ? parsed.country : null,
-          country_code: typeof parsed.country_code === 'string' ? parsed.country_code : null,
-          city: typeof parsed.city === 'string' ? parsed.city : null,
-        };
-      } else {
-        exitError = upstreamMessage(parsed, `HTTP ${geo.status}`);
-      }
-    } catch (err) {
-      exitError = networkCause(err);
+    const geo = await proxyTestRequest(proxy, exitUrl, {
+      ...options, attempts: genericAttempts,
+    });
+    let parsed = null;
+    try { parsed = JSON.parse(geo.text || '{}'); } catch { parsed = null; }
+    if (parsed && parsed.success !== false && (parsed.ip || parsed.country)) {
+      exit = {
+        ip: typeof parsed.ip === 'string' ? parsed.ip : null,
+        country: typeof parsed.country === 'string' ? parsed.country : null,
+        country_code: typeof parsed.country_code === 'string' ? parsed.country_code : null,
+        city: typeof parsed.city === 'string' ? parsed.city : null,
+      };
     }
-    const reachable = target.status >= 200 && target.status < 500;
-    const route = proxy.configured
-      ? `${proxy.protocol} proxy ${proxy.host}:${proxy.port} (${proxy.source})`
-      : 'direct egress';
-    const message = reachable
-      ? `Income Tax reachable via ${route}: HTTP ${target.status} in ${latencyMs} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}` : ''}.`
-      : `Income Tax answered via ${route} with HTTP ${target.status} in ${latencyMs} ms${exit?.country ? `, exit ${exit.country}` : ''}.`;
-    return adminResult(reachable ? 200 : 502, {
-      ...statusPayload(state, options),
-      ok: reachable,
-      transport,
-      message,
-      ...(reachable ? {} : { error: message, code: 'proxy_test_failed' }),
-      proxy_test: {
-        ok: reachable, reachable, target: targetUrl,
-        http_status: target.status, latency_ms: latencyMs,
-        transport, exit, exit_error: exitError || null,
-      },
+    const ok = geo.status >= 200 && geo.status < 400 && Boolean(exit);
+    generic = proxyTestLegResult(ok, {
+      url: exitUrl, http_status: geo.status,
+      latency_ms: Date.now() - genericStarted,
+      attempts: genericAttempts, exit,
+      error_code: ok ? null : 'EXIT_CHECK_FAILED',
+      cause: ok ? null
+        : `exit-IP service answered HTTP ${geo.status}${parsed ? `: ${upstreamMessage(parsed, 'no exit data')}` : ' with no JSON exit data'}`,
     });
   } catch (err) {
-    const cause = networkCause(err);
-    const route = proxy.configured
-      ? `${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''} (${proxy.source})`
-      : 'direct egress';
-    const message = `Income Tax proxy test failed via ${route}, attempted ${new URL(targetUrl).hostname}:443${cause ? ` (${cause})` : ''}.`;
-    return adminResult(502, {
-      ...statusPayload(state, options),
-      ok: false, code: 'proxy_test_failed', transport,
-      error: message,
-      upstream: {
-        step: 'proxy test', status: 0, message: 'site unreachable',
-        cause, transport, attempted: `${new URL(targetUrl).hostname}:443`,
-      },
-      proxy_test: {
-        ok: false, reachable: false, target: targetUrl,
-        http_status: 0, latency_ms: Date.now() - started,
-        transport, exit: null, cause,
-      },
+    generic = proxyTestLegResult(false, {
+      url: exitUrl, http_status: 0,
+      latency_ms: Date.now() - genericStarted,
+      attempts: genericAttempts, exit: null,
+      error_code: err.code || null,
+      socks_reply: err.socks_reply ?? null,
+      cause: networkCause(err),
     });
   }
+
+  // Leg 2: Income Tax homepage through the same route.
+  const targetAttempts = [];
+  const targetStarted = Date.now();
+  let target;
+  try {
+    const res = await proxyTestRequest(proxy, targetUrl, {
+      ...options, attempts: targetAttempts,
+    });
+    const reachable = res.status >= 200 && res.status < 500;
+    target = proxyTestLegResult(reachable, {
+      url: targetUrl, http_status: res.status,
+      latency_ms: Date.now() - targetStarted,
+      attempts: targetAttempts,
+      error_code: reachable ? null : 'TARGET_HTTP_ERROR',
+      cause: reachable ? null : `Income Tax answered HTTP ${res.status}`,
+    });
+  } catch (err) {
+    target = proxyTestLegResult(false, {
+      url: targetUrl, http_status: 0,
+      latency_ms: Date.now() - targetStarted,
+      attempts: targetAttempts,
+      error_code: err.code || null,
+      socks_reply: err.socks_reply ?? null,
+      cause: networkCause(err),
+    });
+  }
+
+  const { diagnosis, summary } = diagnoseProxyTest(generic, target, exit);
+  const reachable = target.ok;
+  const genericLine = generic.ok
+    ? `Generic HTTPS exit: OK, HTTP ${generic.http_status} in ${generic.latency_ms} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}${exit.city ? `, ${exit.city}` : ''}` : ''}.`
+    : `Generic HTTPS exit: FAILED in ${generic.latency_ms} ms (${generic.cause || 'unknown error'}).`;
+  const targetLine = target.ok
+    ? `Income Tax: reachable via ${route}, HTTP ${target.http_status} in ${target.latency_ms} ms.`
+    : `Income Tax: FAILED via ${route} in ${target.latency_ms} ms, attempted ${new URL(targetUrl).hostname}:443 (${target.cause || 'unknown error'}).`;
+  const message = `${summary}\n${genericLine}\n${targetLine}`;
+  const proxyTest = {
+    ok: reachable, reachable, target: targetUrl,
+    http_status: target.http_status, latency_ms: target.latency_ms,
+    transport, exit,
+    exit_error: generic.ok ? null : generic.cause,
+    cause: target.ok ? null : target.cause,
+    diagnosis, summary,
+    generic, incometax: target,
+  };
+  if (reachable) {
+    return adminResult(200, {
+      ...statusPayload(state, options),
+      ok: true, transport, message, proxy_test: proxyTest,
+    });
+  }
+  return adminResult(502, {
+    ...statusPayload(state, options),
+    ok: false, code: 'proxy_test_failed', transport,
+    error: message,
+    upstream: {
+      step: 'proxy test', status: target.http_status || 0,
+      message: summary,
+      cause: target.cause, transport,
+      attempted: `${new URL(targetUrl).hostname}:443`,
+    },
+    proxy_test: proxyTest,
+  });
 }
 
 export async function incometaxAdminReset(options = {}) {

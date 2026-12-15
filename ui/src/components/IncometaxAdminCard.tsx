@@ -23,7 +23,7 @@ interface IncometaxStatus {
   transport?: { mode?: string; configured?: boolean; valid?: boolean; source?: string; protocol?: string | null; host?: string | null; port?: number | null; has_stored_proxy?: boolean; hint?: string };
   proxy_saved?: boolean;
   proxy_cleared?: boolean;
-  proxy_test?: { ok?: boolean; reachable?: boolean; http_status?: number; latency_ms?: number; exit?: { ip?: string | null; country?: string | null; country_code?: string | null; city?: string | null } | null; cause?: string } | null;
+  proxy_test?: { ok?: boolean; reachable?: boolean; http_status?: number; latency_ms?: number; diagnosis?: string; summary?: string; generic?: { ok?: boolean; http_status?: number; latency_ms?: number; cause?: string | null } | null; incometax?: { ok?: boolean; http_status?: number; latency_ms?: number; cause?: string | null } | null; exit?: { ip?: string | null; country?: string | null; country_code?: string | null; city?: string | null } | null; cause?: string | null } | null;
   code?: string;
   error?: string;
   detail?: string;
@@ -285,7 +285,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
       {feedback && (
         <div
           role={feedback.type === 'err' ? 'alert' : 'status'}
-          className={`mb-4 rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
+          className={`mb-4 rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words whitespace-pre-line ${
             feedback.type === 'err'
               ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
               : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
@@ -311,8 +311,9 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Bangladesh Proxy</h3>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               Write-only. Stored encrypted in MongoDB and used before the
-              INCOMETAX_PROXY_URL environment fallback. Test checks the Income Tax
-              homepage and exit country through the same route.
+              INCOMETAX_PROXY_URL environment fallback. Test checks generic HTTPS
+              exit IP/country and the Income Tax homepage separately through the
+              same route, and says exactly which one failed and why.
             </p>
           </div>
         </div>
