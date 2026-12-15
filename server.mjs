@@ -2339,7 +2339,7 @@ async function route(req, res) {
       // fallback. A configured-but-blocked session surfaces its exact
       // needs-admin-login reason instead of silently falling back.
       const result = await incometaxConfigured()
-        ? await incometaxMobileCheck(body)
+        ? await incometaxMobileCheck(body, { includeProfile: hasAdminSession(req) })
         : await mobileNidCheck(body);
       sendJson(res, 200, { ok: true, ...result }, cors);
     } catch (err) {

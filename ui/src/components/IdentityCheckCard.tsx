@@ -490,13 +490,57 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
       </button>
       {stage && <p aria-live="polite" className="text-xs font-medium text-slate-600 dark:text-slate-400">{stage}</p>}
       {error && <ErrorBox error={error} />}
-      {data && <ResultPanel ok={ok} title={title}
-        rows={[
-          ['Source', 'Income Tax'],
-          ['Name', str(data.name)],
-          ['Result', ok ? 'Belongs to this NID' : str(data.error)],
-          ['OTP sent', data.otp_sent === true ? 'Yes — OTP sent to this number' : ''], 
-        ]} raw={data} />}
+      {data && (() => {
+        const profile = (data.profile && typeof data.profile === 'object'
+          ? data.profile : {}) as Record<string, unknown>;
+        const addr = (value: unknown) => {
+          if (!value || typeof value !== 'object') return '';
+          const a = value as Record<string, unknown>;
+          return [a.homeOrHoldingNo, a.additionalVillageOrRoad, a.additionalMouzaOrMoholla,
+            a.unionOrWard, a.wardForUnionPorishod ? `Ward ${str(a.wardForUnionPorishod)}` : '',
+            a.upozila, a.postOffice, a.postalCode, a.district, a.division]
+            .map(str).filter((v) => v && v !== '-').join(', ');
+        };
+        const photo = str(profile.photo);
+        const raw = photo
+          ? { ...data, profile: { ...profile, photo: '<base64 photo shown above>' } }
+          : data;
+        return (
+          <div className="space-y-3">
+            {photo && (
+              <img
+                src={`data:image/jpeg;base64,${photo}`}
+                alt={str(profile.nameEn) || str(data.name) || 'Income Tax photo'}
+                className="h-40 w-32 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+              />
+            )}
+            <ResultPanel ok={ok} title={title}
+              rows={[
+                ['Source', 'Income Tax'],
+                ['Name', str(profile.name) || str(data.name)],
+                ['Name (English)', str(profile.nameEn)],
+                ['Father', str(profile.father)],
+                ['Mother', str(profile.mother)],
+                ['Spouse', str(profile.spouse)],
+                ['Gender', str(profile.gender)],
+                ['Blood group', str(profile.bloodGroup)],
+                ['Date of birth', str(profile.dateOfBirth)],
+                ['National ID', str(profile.nationalId)],
+                ['PIN', str(profile.pin)],
+                ['Permanent address', addr(profile.permanentAddress)],
+                ['Present address', addr(profile.presentAddress)],
+                ['Request ID', str(profile.requestId)],
+                ['Attachment', [str(profile.attachmentName), str(profile.attachExt),
+                  profile.attachmentType != null ? `type ${str(profile.attachmentType)}` : '']
+                  .filter(Boolean).join(' · ')],
+                ['Imported', profile.isImported === true ? 'Yes' : ''],
+                ['OTP verified', profile.isOtpVerified === true ? 'Yes' : 'No'],
+                ['Result', ok ? 'Belongs to this NID' : str(data.error)],
+                ['OTP sent', data.otp_sent === true ? 'Yes — OTP sent to this number' : ''],
+              ]} raw={raw} />
+          </div>
+        );
+      })()}
     </div>
   );
 }

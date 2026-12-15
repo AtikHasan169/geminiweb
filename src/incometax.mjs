@@ -625,13 +625,44 @@ export async function incometaxMobileCheck(body, options = {}) {
   if (payload && String(payload.status || '').toUpperCase() === 'SUCCESS' && data) {
     const name = (typeof data.name === 'string' && data.name.trim())
       || (typeof data.nameEn === 'string' && data.nameEn.trim()) || '';
-    return {
+    const result = {
       success: true,
       belongs: true,
       name: name.replace(/\s+/g, ' ').trim(),
       source: 'income-tax',
       otp_sent: true,
     };
+    // Full profile (photo included) only for an authenticated Admin
+    // request; panel device-token checks keep name/verdict only. The
+    // profile is returned in this response only — never stored/logged.
+    if (options.includeProfile) {
+      const str = (v) => (typeof v === 'string' ? v : '');
+      result.profile = {
+        name: str(data.name),
+        nameEn: str(data.nameEn),
+        dateOfBirth: str(data.dateOfBirth),
+        father: str(data.father),
+        mother: str(data.mother),
+        spouse: str(data.spouse),
+        gender: str(data.gender),
+        nationalId: str(data.nationalId),
+        pin: str(data.pin),
+        bloodGroup: str(data.bloodGroup),
+        photo: str(data.photo),
+        requestId: str(data.requestId),
+        permanentAddress: data.permanentAddress && typeof data.permanentAddress === 'object'
+          ? data.permanentAddress : null,
+        presentAddress: data.presentAddress && typeof data.presentAddress === 'object'
+          ? data.presentAddress : null,
+        attachmentType: data.attachmentType ?? null,
+        attachmentName: str(data.attachmentName),
+        attachExt: str(data.attachExt),
+        isImported: data.isImported === true,
+        isOtpVerified: data.isOtpVerified === true,
+        phone: str(data.phone),
+      };
+    }
+    return result;
   }
   if (status === 429) {
     throw codedError(429, 'rate_limited',

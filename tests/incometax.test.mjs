@@ -191,7 +191,7 @@ test('seed refresh token validated by immediate refresh', async () => {
   assert.equal(JSON.stringify(out.payload).includes('seed-refresh'), false);
 });
 
-test('mobile check returns minimal verdict, never profile fields', async () => {
+test('mobile check panel verdict minimal; Admin gets full profile + photo', async () => {
   const store = memStore();
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
@@ -224,6 +224,13 @@ test('mobile check returns minimal verdict, never profile fields', async () => {
     mobileNumber: '+8801712345678',
   });
   assert.equal(calls[0].init.headers.Authorization, 'Bearer access-1');
+  const adminOut = await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' },
+    { store, env: ENV, fetchImpl, includeProfile: true });
+  assert.equal(adminOut.profile.photo, 'base64photo');
+  assert.equal(adminOut.profile.pin, '00000000000000000');
+  assert.equal(adminOut.profile.father, 'F');
+  assert.deepEqual(adminOut.profile.permanentAddress, { district: 'X' });
 });
 
 test('mobile check mismatch and 401 renew-retry once', async () => {
