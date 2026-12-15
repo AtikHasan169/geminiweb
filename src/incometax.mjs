@@ -27,6 +27,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import { SocksClient } from 'socks';
 import { TIN_BASE_URL } from './config.mjs';
 import { normalizeBanglaDigits } from './digits.mjs';
 import {
@@ -43,6 +44,18 @@ const PROFILE_COLLECTION = 'incometax_profiles';
 const STATE_ID = 'active_session';
 const LEASE_ID = 'refresh_lease';
 const UPSTREAM_TIMEOUT_MS = 30_000;
+// Chained GOST/upstream proxies can take >15 s to open CONNECT to
+// Income Tax (phone chain works, 15 s test timed out). Proxy tunnel
+// stages get 60 s by default, configurable 1-120 s.
+const PROXY_TIMEOUT_MS = 60_000;
+export function proxyTimeoutMs(options = {}, fallback = PROXY_TIMEOUT_MS) {
+  const raw = Number(options.timeoutMs
+    ?? options.env?.INCOMETAX_PROXY_TIMEOUT_MS
+    ?? process.env.INCOMETAX_PROXY_TIMEOUT_MS);
+  const value = Number.isFinite(raw) && raw > 0 ? raw : fallback;
+  const floor = options.timeoutMs ? 50 : 1_000;
+  return Math.min(120_000, Math.max(floor, Math.round(value)));
+}
 // Access tokens live 90 minutes (Atik-confirmed); expiresAt from the
 // site is authoritative, 90 min is only the fallback when it is absent.
 // Refresh inside the last 5 minutes for retry headroom.
@@ -412,13 +425,88 @@ function proxyError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
 
-// Tunnel one TCP connection through the proxy to targetHost:targetPort.
-// targetHost may be a domain (SOCKS atyp 3, proxy resolves) or an IPv4
-// literal (atyp 1). Errors carry a machine code + phase so the Admin
-// test can distinguish auth / wrong-protocol / target-blocked exactly:
-//   PROXY_AUTH_FAILED, PROXY_PROTOCOL, PROXY_CONNECT_FAILED (+socks_reply),
-//   PROXY_TIMEOUT, or the raw socket code (ECONNREFUSED, ENOTFOUND, ...).
-function tunnelSocket(proxy, targetHost, targetPort, timeoutMs = UPSTREAM_TIMEOUT_MS) {
+const SOCKS_REPLY_BY_NAME = {
+  Failure: 1, NotAllowed: 2, NetworkUnreachable: 3,
+  HostUnreachable: 4, ConnectionRefused: 5, TTLExpired: 6,
+  CommandNotSupported: 7, AddressNotSupported: 8,
+};
+
+// SOCKS5 via the maintained `socks` client (same wire behaviour as GOST:
+// no-auth + user/pass offered, domain/IPv4/IPv6 CONNECT, buffered
+// fragmented/coalesced replies, excess bytes replayed to the socket).
+// Library errors are mapped back to the exact Admin codes; credentials
+// from the error's options are never copied into the message.
+async function socksTunnelSocket(proxy, targetHost, targetPort, timeoutMs, stages = null) {
+  const username = proxy.url.username
+    ? decodeURIComponent(proxy.url.username) : '';
+  const password = proxy.url.password
+    ? decodeURIComponent(proxy.url.password) : '';
+  const started = Date.now();
+  // Pre-connect so TCP-to-proxy time is measured separately from the
+  // SOCKS greeting/auth/CONNECT handshake that follows.
+  const existing = await new Promise((resolve, reject) => {
+    const sock = net.connect(proxy.port, proxy.host);
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(proxyError('PROXY_TIMEOUT',
+        `TCP connect to SOCKS proxy timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    sock.once('connect', () => { clearTimeout(timer); resolve(sock); });
+    sock.once('error', (err) => { clearTimeout(timer); reject(err); });
+  }).catch((err) => {
+    if (stages) stages.tcp_connect_ms = Date.now() - started;
+    throw err;
+  });
+  if (stages) stages.tcp_connect_ms = Date.now() - started;
+  const handshakeStarted = Date.now();
+  const remaining = Math.max(50, timeoutMs - (handshakeStarted - started));
+  try {
+    const { socket } = await SocksClient.createConnection({
+      command: 'connect',
+      destination: { host: targetHost, port: targetPort },
+      proxy: {
+        host: proxy.host, port: proxy.port, type: 5,
+        ...(username ? { userId: username, password } : {}),
+      },
+      timeout: remaining,
+      existing_socket: existing,
+      set_tcp_nodelay: true,
+    });
+    if (stages) stages.socks_auth_connect_ms = Date.now() - handshakeStarted;
+    socket.setTimeout(0);
+    return socket;
+  } catch (err) {
+    if (stages) stages.socks_auth_connect_ms = Date.now() - handshakeStarted;
+    const message = String(err?.message || err || 'SOCKS proxy failed');
+    if (/timed out/i.test(message)) {
+      throw proxyError('PROXY_TIMEOUT',
+        `SOCKS auth/CONNECT timed out after ${timeoutMs} ms total (TCP ${stages?.tcp_connect_ms ?? '?'} ms, auth+CONNECT ${stages?.socks_auth_connect_ms ?? '?'} ms)`);
+    }
+    if (/Authentication failed|no accepted authentication/i.test(message)) {
+      throw proxyError('PROXY_AUTH_FAILED',
+        'SOCKS proxy authentication failed: username/password rejected, no acceptable authentication method, or this server IP is not whitelisted.');
+    }
+    const rejected = message.match(/proxy rejected connection - (\w+)/i);
+    if (rejected) {
+      const reply = SOCKS_REPLY_BY_NAME[rejected[1]] ?? null;
+      throw proxyError('PROXY_CONNECT_FAILED',
+        `SOCKS proxy CONNECT rejected (code ${reply ?? '?'}: ${SOCKS_REPLY_MEANINGS[reply] || rejected[1]}) for ${targetHost}:${targetPort}`,
+        { socks_reply: reply });
+    }
+    if (/invalid socks5|invalid socks|unknown authentication/i.test(message)) {
+      throw proxyError('PROXY_PROTOCOL',
+        `Not a SOCKS5 proxy: ${message}. The port may be an HTTP proxy — try http:// instead of socks5://.`);
+    }
+    if (/socket closed/i.test(message)) {
+      throw proxyError('PROXY_CONNECT_FAILED',
+        `SOCKS proxy closed the connection before CONNECT completed for ${targetHost}:${targetPort}`);
+    }
+    const rawCode = message.match(/\b(E[A-Z]{3,})\b/)?.[1];
+    throw proxyError(rawCode || err?.code || 'PROXY_CONNECT_FAILED', message);
+  }
+}
+
+function tunnelSocket(proxy, targetHost, targetPort, timeoutMs = PROXY_TIMEOUT_MS, stages = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const fail = (e) => {
@@ -434,92 +522,7 @@ function tunnelSocket(proxy, targetHost, targetPort, timeoutMs = UPSTREAM_TIMEOU
     const auth = proxy.url.username
       ? Buffer.from(`${decodeURIComponent(proxy.url.username)}:${decodeURIComponent(proxy.url.password || '')}`).toString('base64') : '';
     if (proxy.protocol.startsWith('socks')) {
-      const socket = net.connect(proxy.port, proxy.host);
-      socket.setTimeout(timeoutMs, () => socket.destroy(proxyError(
-        'PROXY_TIMEOUT', `SOCKS proxy timed out after ${timeoutMs} ms`)));
-      socket.once('error', fail);
-      socket.once('connect', () => {
-        socket.write(Buffer.from(auth ? [5, 2, 0, 2] : [5, 1, 0]));
-      });
-      let stage = 0; let buf = Buffer.alloc(0);
-      socket.on('data', (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        try {
-          if (stage === 0) {
-            if (buf.length < 2) return;
-            if (buf[0] !== 5) {
-              throw proxyError('PROXY_PROTOCOL',
-                `Not a SOCKS5 proxy: greeting reply version byte is ${buf[0]}, expected 5. The port may be an HTTP proxy — try http:// instead of socks5://.`);
-            }
-            if (buf[1] === 0xff) {
-              throw proxyError('PROXY_AUTH_FAILED',
-                'SOCKS proxy rejected every authentication method offered (no-auth and username/password). Check the proxy username/password, or the proxy may require IP whitelisting.');
-            }
-            if (buf[1] === 2) {
-              if (!auth) {
-                throw proxyError('PROXY_AUTH_FAILED',
-                  'SOCKS proxy requires username/password authentication, but none was supplied.');
-              }
-              const u = Buffer.from(decodeURIComponent(proxy.url.username));
-              const pw = Buffer.from(decodeURIComponent(proxy.url.password || ''));
-              socket.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([pw.length]), pw]));
-              stage = 1; buf = buf.subarray(2); return;
-            }
-            if (buf[1] !== 0) {
-              throw proxyError('PROXY_PROTOCOL',
-                `SOCKS proxy selected unsupported authentication method ${buf[1]}.`);
-            }
-            stage = 2; buf = buf.subarray(2);
-          }
-          if (stage === 1) {
-            if (buf.length < 2) return;
-            if (buf[1] !== 0) {
-              throw proxyError('PROXY_AUTH_FAILED',
-                'SOCKS proxy authentication failed: username/password rejected.');
-            }
-            stage = 2; buf = buf.subarray(2);
-          }
-          if (stage === 2) {
-            const port = Buffer.alloc(2); port.writeUInt16BE(targetPort);
-            let request;
-            if (net.isIP(targetHost) === 4) {
-              request = Buffer.concat([
-                Buffer.from([5, 1, 0, 1]),
-                Buffer.from(targetHost.split('.').map(Number)),
-                port,
-              ]);
-            } else if (net.isIP(targetHost) === 6) {
-              throw proxyError('PROXY_PROTOCOL',
-                'SOCKS IPv6 target is not supported by this client.');
-            } else {
-              const host = Buffer.from(targetHost);
-              request = Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, port]);
-            }
-            socket.write(request);
-            stage = 3; buf = Buffer.alloc(0); return;
-          }
-          if (stage === 3) {
-            if (buf.length < 4) return;
-            if (buf[0] !== 5) {
-              throw proxyError('PROXY_PROTOCOL',
-                `Not a SOCKS5 proxy: CONNECT reply version byte is ${buf[0]}, expected 5.`);
-            }
-            if (buf[1] !== 0) {
-              throw proxyError('PROXY_CONNECT_FAILED',
-                `SOCKS proxy CONNECT rejected (code ${buf[1]}: ${SOCKS_REPLY_MEANINGS[buf[1]] || 'unknown reply'}) for ${targetHost}:${targetPort}`,
-                { socks_reply: buf[1] });
-            }
-            const atyp = buf[3];
-            const need = atyp === 1 ? 10 : atyp === 3 ? 5 + buf[4] + 2 : atyp === 4 ? 22 : 0;
-            if (!need || buf.length < need) return;
-            socket.removeAllListeners('data'); socket.setTimeout(0);
-            socket.removeAllListeners('error');
-            const rest = buf.subarray(need);
-            if (rest.length) socket.unshift(rest);
-            done(socket);
-          }
-        } catch (e) { socket.destroy(); fail(e); }
-      });
+      socksTunnelSocket(proxy, targetHost, targetPort, timeoutMs, stages).then(done, fail);
       return;
     }
     const connectHeaders = {
@@ -626,7 +629,7 @@ async function resolveTargetIpv4(hostname, options = {}) {
 // an array is supplied (Admin proxy-test diagnostics).
 async function proxyRequest(proxy, target, {
   method = 'GET', path = '/', bodyText = '', headers = {},
-  timeoutMs = UPSTREAM_TIMEOUT_MS, attempts = null, resolve4 = null,
+  timeoutMs = PROXY_TIMEOUT_MS, attempts = null, resolve4 = null,
 } = {}) {
   const targetPort = Number(target.port || 443);
   const connectHosts = [target.hostname];
@@ -634,9 +637,14 @@ async function proxyRequest(proxy, target, {
   for (let i = 0; i < connectHosts.length; i += 1) {
     const connectHost = connectHosts[i];
     const started = Date.now();
+    const stages = {
+      tcp_connect_ms: null, socks_auth_connect_ms: null,
+      tunnel_ms: null, tls_ms: null, http_first_byte_ms: null,
+    };
     let raw;
     try {
-      raw = await tunnelSocket(proxy, connectHost, targetPort, timeoutMs);
+      raw = await tunnelSocket(proxy, connectHost, targetPort, timeoutMs, stages);
+      stages.tunnel_ms = Date.now() - started;
     } catch (err) {
       if (attempts) {
         attempts.push({
@@ -645,7 +653,7 @@ async function proxyRequest(proxy, target, {
           latency_ms: Date.now() - started,
           error_code: err.code || null,
           socks_reply: err.socks_reply ?? null,
-          cause: networkCause(err),
+          cause: networkCause(err), stages,
         });
       }
       lastError = err;
@@ -670,14 +678,14 @@ async function proxyRequest(proxy, target, {
       }
       continue;
     }
-    if (attempts) {
-      attempts.push({
-        address_type: net.isIP(connectHost) ? 'ipv4' : 'domain',
-        connect_host: connectHost, ok: true,
-        latency_ms: Date.now() - started,
-        error_code: null, socks_reply: null, cause: null,
-      });
-    }
+    const attempt = {
+      address_type: net.isIP(connectHost) ? 'ipv4' : 'domain',
+      connect_host: connectHost, ok: true,
+      latency_ms: Date.now() - started,
+      error_code: null, socks_reply: null, cause: null, stages,
+    };
+    if (attempts) attempts.push(attempt);
+    const tlsStarted = Date.now();
     const socket = tls.connect({ socket: raw, servername: target.hostname });
     try {
       await new Promise((resolve, reject) => {
@@ -687,10 +695,15 @@ async function proxyRequest(proxy, target, {
           'PROXY_TIMEOUT', `TLS handshake through proxy timed out after ${timeoutMs} ms`)));
       });
     } catch (err) {
+      stages.tls_ms = Date.now() - tlsStarted;
+      attempt.tls_error_code = err.code || null;
+      attempt.cause = networkCause(err);
       socket.destroy();
       throw err;
     }
+    stages.tls_ms = Date.now() - tlsStarted;
     socket.setTimeout(0);
+    const httpStarted = Date.now();
     return new Promise((resolve, reject) => {
       const req = https.request({
         host: target.hostname, port: targetPort, path, method,
@@ -701,6 +714,7 @@ async function proxyRequest(proxy, target, {
         },
         agent: false, createConnection: () => socket, timeout: timeoutMs,
       }, (res) => {
+        stages.http_first_byte_ms = Date.now() - httpStarted;
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => resolve({
@@ -721,6 +735,7 @@ async function proxyRequest(proxy, target, {
 async function proxyPost(proxy, target, path, bodyText, headers, options = {}) {
   return proxyRequest(proxy, target, {
     method: 'POST', path, bodyText, headers,
+    timeoutMs: proxyTimeoutMs(options),
     resolve4: options.resolve4 || null,
   });
 }
@@ -756,7 +771,7 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
       throw Object.assign(new Error(`Income Tax proxy is invalid: ${proxy.error || PROXY_FORMAT_HINT}`), { code: 'PROXY_CONFIG_INVALID' });
     }
     if (proxy.configured) {
-      ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers));
+      ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers, options));
     } else {
       const fetchImpl = options.fetchImpl || fetch;
       const res = await fetchImpl(`${baseUrl(options)}${path}`, {
@@ -1207,12 +1222,11 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
     Accept: 'text/html,application/json,text/plain,*/*',
     'User-Agent': USER_AGENT,
   };
-  const timeoutMs = Number(options.timeoutMs) > 0
-    ? Number(options.timeoutMs) : 15_000;
+  const timeoutMs = proxyTimeoutMs(options);
   if (options.fetchImpl) {
     const res = await options.fetchImpl(urlText, {
       method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, proxy);
     return {
       status: res.status,
       text: await res.text().catch(() => ''),
@@ -1237,7 +1251,16 @@ async function proxyTestRequest(proxy, urlText, options = {}) {
 
 // Classify the two independent proxy-test legs into one exact diagnosis.
 // generic = exit-IP HTTPS check (ipwho.is); target = Income Tax homepage.
-export function diagnoseProxyTest(generic, target, exit) {
+export function diagnoseProxyTest(generic, target, exit, transport = null) {
+  if (transport && !transport.configured) {
+    const where = exit?.country ? ` Generic exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''} is the server's direct egress, not a proxy.` : '';
+    return {
+      diagnosis: target?.ok ? 'direct_ok' : 'no_proxy_configured',
+      summary: target?.ok
+        ? `No proxy was entered or saved; Income Tax is reachable via direct egress.${where}`
+        : `No proxy was entered or saved, so both test legs used direct egress and Income Tax timed out. Enter a Bangladesh proxy and test again, or save it first.${where}`,
+    };
+  }
   const genericCode = generic?.error_code || '';
   const targetCode = target?.error_code || '';
   if (genericCode === 'PROXY_AUTH_FAILED' || targetCode === 'PROXY_AUTH_FAILED') {
@@ -1295,31 +1318,11 @@ function proxyTestLegResult(ok, extra) {
 // homepage. Their combination separates proxy-auth, wrong-protocol,
 // proxy-works-but-Income-Tax-blocked, and dead-proxy exactly. SOCKS legs
 // try domain-form CONNECT, then resolved-IPv4 CONNECT.
-export async function incometaxAdminTestProxy(body, options = {}) {
-  let state = emptyState();
-  try {
-    ({ state } = await loadState(options));
-  } catch (err) {
-    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
-  }
-  const entered = String(body?.proxy_url ?? body?.proxyUrl ?? body?.proxy ?? '').trim();
-  const proxy = entered
-    ? proxyConfigFromRaw(entered, 'entered')
-    : incometaxProxyConfig(options, state);
-  const transport = {
-    mode: proxy.mode, configured: proxy.configured, valid: proxy.valid,
-    source: proxy.source, protocol: proxy.protocol, host: proxy.host, port: proxy.port,
-    error: proxy.error || null,
-    has_stored_proxy: Boolean(state.proxyUrl),
-  };
-  if (proxy.configured && !proxy.valid) {
-    return adminResult(400, {
-      ...statusPayload(state, options),
-      ok: false, code: 'bad_request', transport,
-      error: proxy.error || `Proxy format not recognized. ${PROXY_FORMAT_HINT}`,
-      proxy_test: { ok: false, reachable: false, transport },
-    });
-  }
+// Run both test legs through one explicit route (entered/saved/env proxy
+// or direct). Shared by the single-proxy test and the bulk checker so
+// every result carries the same exact diagnosis. Credentials in the
+// proxy config are used transiently and never copied into the result.
+async function runProxyTest(proxy, transport, options = {}) {
   const targetUrl = `${baseUrl(options)}/`;
   const exitUrl = 'https://ipwho.is/';
   const route = proxy.configured
@@ -1392,14 +1395,24 @@ export async function incometaxAdminTestProxy(body, options = {}) {
     });
   }
 
-  const { diagnosis, summary } = diagnoseProxyTest(generic, target, exit);
+  generic.transport = transport; target.transport = transport;
+  const { diagnosis, summary } = diagnoseProxyTest(generic, target, exit, transport);
   const reachable = target.ok;
+  const stageText = (leg) => {
+    const st = leg.attempts?.[leg.attempts.length - 1]?.stages;
+    if (!st) return '';
+    const parts = [
+      ['TCP', st.tcp_connect_ms], ['auth+CONNECT', st.socks_auth_connect_ms],
+      ['TLS', st.tls_ms], ['HTTP first byte', st.http_first_byte_ms],
+    ].filter(([, v]) => v != null).map(([k, v]) => `${k} ${v} ms`);
+    return parts.length ? ` Stages: ${parts.join(', ')}.` : '';
+  };
   const genericLine = generic.ok
-    ? `Generic HTTPS exit: OK, HTTP ${generic.http_status} in ${generic.latency_ms} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}${exit.city ? `, ${exit.city}` : ''}` : ''}.`
-    : `Generic HTTPS exit: FAILED in ${generic.latency_ms} ms (${generic.cause || 'unknown error'}).`;
+    ? `Generic HTTPS exit: OK via ${route}, HTTP ${generic.http_status} in ${generic.latency_ms} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}${exit.city ? `, ${exit.city}` : ''}` : ''}.${stageText(generic)}`
+    : `Generic HTTPS exit: FAILED via ${route} in ${generic.latency_ms} ms (${generic.cause || 'unknown error'}).${stageText(generic)}`;
   const targetLine = target.ok
-    ? `Income Tax: reachable via ${route}, HTTP ${target.http_status} in ${target.latency_ms} ms.`
-    : `Income Tax: FAILED via ${route} in ${target.latency_ms} ms, attempted ${new URL(targetUrl).hostname}:443 (${target.cause || 'unknown error'}).`;
+    ? `Income Tax: reachable via ${route}, HTTP ${target.http_status} in ${target.latency_ms} ms.${stageText(target)}`
+    : `Income Tax: FAILED via ${route} in ${target.latency_ms} ms, attempted ${new URL(targetUrl).hostname}:443 (${target.cause || 'unknown error'}).${stageText(target)}`;
   const message = `${summary}\n${genericLine}\n${targetLine}`;
   const proxyTest = {
     ok: reachable, reachable, target: targetUrl,
@@ -1410,7 +1423,37 @@ export async function incometaxAdminTestProxy(body, options = {}) {
     diagnosis, summary,
     generic, incometax: target,
   };
-  if (reachable) {
+  return { proxyTest, message, summary, target, targetUrl };
+}
+
+export async function incometaxAdminTestProxy(body, options = {}) {
+  let state = emptyState();
+  try {
+    ({ state } = await loadState(options));
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+  const entered = String(body?.proxy_url ?? body?.proxyUrl ?? body?.proxy ?? '').trim();
+  const proxy = entered
+    ? proxyConfigFromRaw(entered, 'entered')
+    : incometaxProxyConfig(options, state);
+  const transport = {
+    mode: proxy.mode, configured: proxy.configured, valid: proxy.valid,
+    source: proxy.source, protocol: proxy.protocol, host: proxy.host, port: proxy.port,
+    error: proxy.error || null,
+    has_stored_proxy: Boolean(state.proxyUrl),
+  };
+  if (proxy.configured && !proxy.valid) {
+    return adminResult(400, {
+      ...statusPayload(state, options),
+      ok: false, code: 'bad_request', transport,
+      error: proxy.error || `Proxy format not recognized. ${PROXY_FORMAT_HINT}`,
+      proxy_test: { ok: false, reachable: false, transport },
+    });
+  }
+  const { proxyTest, message, summary, target, targetUrl } =
+    await runProxyTest(proxy, transport, options);
+  if (proxyTest.reachable) {
     return adminResult(200, {
       ...statusPayload(state, options),
       ok: true, transport, message, proxy_test: proxyTest,
@@ -1427,6 +1470,366 @@ export async function incometaxAdminTestProxy(body, options = {}) {
       attempted: `${new URL(targetUrl).hostname}:443`,
     },
     proxy_test: proxyTest,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Bulk proxy checker (Admin only). Paste a Clash YAML `proxies:` list or
+// one proxy per line; entries are parsed, deduped and tested from this
+// server (Railway) in limited parallel batches. Pasted credentials are
+// transient: they are never logged, never returned in results, and never
+// stored — except the single proxy the Admin explicitly selects/saves,
+// which goes through the encrypted Admin proxy save above. Saving by
+// index re-parses the pasted text server-side, so credentials never need
+// to round-trip through a test response.
+export const BULK_PROXY_MAX = 200;
+export const BULK_PROXY_TEXT_MAX = 512 * 1024;
+
+function yamlScalar(raw) {
+  let v = String(raw ?? '').trim();
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    try { return JSON.parse(v); } catch { return v.slice(1, -1); }
+  }
+  if (v.length >= 2 && v.startsWith("'") && v.endsWith("'")) {
+    return v.slice(1, -1).replace(/''/g, "'");
+  }
+  // Strip a trailing YAML comment only when clearly separated.
+  const hash = v.indexOf(' #');
+  if (hash > 0) v = v.slice(0, hash).trim();
+  return v;
+}
+
+function bulkEntryFromFields(fields, lineNo, errors) {
+  const typeRaw = String(fields.type || '').trim().toLowerCase();
+  const type = typeRaw === 'socks' ? 'socks5' : typeRaw;
+  const server = String(fields.server || fields.host || '').trim();
+  const port = Number(fields.port);
+  const name = String(fields.name || '').replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim().slice(0, 120);
+  const label = name || `${server || '?'}:${fields.port || '?'}`;
+  if (!['socks5', 'http', 'https'].includes(type)) {
+    errors.push({
+      line: lineNo, name: label, server: server || null,
+      port: Number.isFinite(port) ? port : null, type: typeRaw || null,
+      error: `Unsupported proxy type "${typeRaw || '(missing)'}": only socks5, http and https can be tested.`,
+    });
+    return null;
+  }
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    errors.push({
+      line: lineNo, name: label, server: server || null,
+      port: Number.isFinite(port) ? port : null, type,
+      error: 'Missing or invalid server/port in proxy entry.',
+    });
+    return null;
+  }
+  const username = fields.username ?? fields.user ?? '';
+  const password = fields.password ?? fields.pass ?? '';
+  const auth = username
+    ? `${encodeURIComponent(String(username))}:${encodeURIComponent(String(password))}@`
+    : '';
+  const parsed = parseProxyUrl(`${type}://${auth}${proxyHostForUrl(server)}:${port}`);
+  if (parsed.error || !parsed.url) {
+    errors.push({
+      line: lineNo, name: label, server, port, type,
+      error: parsed.error || 'Proxy entry could not be parsed.',
+    });
+    return null;
+  }
+  return {
+    name: label, type, server, port,
+    has_auth: Boolean(username),
+    proxyUrl: parsed.url,
+  };
+}
+
+// Parse Clash YAML (block or flow entries, repeated `proxies:` lists
+// included) and/or plain proxy lines. Returns deduped entries (first
+// occurrence wins, duplicates counted) plus exact per-entry parse errors
+// that never echo credentials or raw pasted lines.
+export function parseBulkProxies(text) {
+  const rawText = String(text ?? '');
+  const errors = [];
+  const found = [];
+  let current = null;
+  let currentLine = 0;
+  const flush = () => {
+    if (!current) return;
+    const entry = bulkEntryFromFields(current, currentLine, errors);
+    if (entry) found.push(entry);
+    current = null;
+  };
+  const lines = rawText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^proxies\s*:\s*$/.test(trimmed)) { flush(); continue; }
+    const item = line.match(/^(\s*)-\s+(.*)$/);
+    if (item) {
+      const rest = item[2].trim();
+      // Flow entry: - {name: x, type: socks5, server: h, port: 1088, ...}
+      if (rest.startsWith('{')) {
+        flush();
+        const fields = {};
+        for (const part of rest.replace(/^\{|\}$/g, '').split(',')) {
+          const kv = part.match(/^\s*([\w-]+)\s*:\s*(.*)$/);
+          if (kv) fields[kv[1].toLowerCase()] = yamlScalar(kv[2]);
+        }
+        const entry = bulkEntryFromFields(fields, i + 1, errors);
+        if (entry) found.push(entry);
+        continue;
+      }
+      const kv = rest.match(/^([\w-]+)\s*:\s*(.*)$/);
+      if (kv && ['name', 'type', 'server', 'host', 'port', 'username', 'user', 'password', 'pass']
+        .includes(kv[1].toLowerCase())) {
+        flush();
+        current = { [kv[1].toLowerCase()]: yamlScalar(kv[2]) };
+        currentLine = i + 1;
+        continue;
+      }
+      // A list item that is a plain proxy line: - socks5://...
+      flush();
+      const parsed = parseProxyUrl(rest);
+      if (parsed.error || !parsed.url) {
+        errors.push({ line: i + 1, name: null, server: null, port: null, type: null,
+          error: parsed.error || 'Proxy line could not be parsed.' });
+      } else {
+        const u = new URL(parsed.url);
+        found.push({
+          name: `${u.hostname}:${u.port}`, type: u.protocol.replace(':', ''),
+          server: u.hostname, port: Number(u.port),
+          has_auth: Boolean(u.username), proxyUrl: parsed.url,
+        });
+      }
+      continue;
+    }
+    const field = line.match(/^\s+([\w-]+)\s*:\s*(.*)$/);
+    if (field && current
+      && ['name', 'type', 'server', 'host', 'port', 'username', 'user', 'password', 'pass']
+        .includes(field[1].toLowerCase())) {
+      current[field[1].toLowerCase()] = yamlScalar(field[2]);
+      continue;
+    }
+    // Plain proxy line outside any YAML entry.
+    flush();
+    if (/^[\w-]+\s*:/.test(trimmed) && !trimmed.includes('://')
+      && !/^[^:\s]+:\d{1,5}([@:].*)?$/.test(trimmed)) {
+      // Some other YAML key (proxy-groups:, rules:, ...): ignore quietly.
+      continue;
+    }
+    const parsed = parseProxyUrl(trimmed);
+    if (parsed.error || !parsed.url) {
+      errors.push({ line: i + 1, name: null, server: null, port: null, type: null,
+        error: parsed.error || 'Proxy line could not be parsed.' });
+    } else {
+      const u = new URL(parsed.url);
+      found.push({
+        name: `${u.hostname}:${u.port}`, type: u.protocol.replace(':', ''),
+        server: u.hostname, port: Number(u.port),
+        has_auth: Boolean(u.username), proxyUrl: parsed.url,
+      });
+    }
+  }
+  flush();
+  const byUrl = new Map();
+  let duplicates = 0;
+  for (const entry of found) {
+    const existing = byUrl.get(entry.proxyUrl);
+    if (existing) {
+      duplicates += 1;
+      existing.occurrences += 1;
+    } else {
+      byUrl.set(entry.proxyUrl, { ...entry, occurrences: 1 });
+    }
+  }
+  const entries = [...byUrl.values()];
+  return {
+    entries,
+    errors,
+    parsed_count: found.length,
+    unique_count: entries.length,
+    duplicate_count: duplicates,
+    invalid_count: errors.length,
+  };
+}
+
+function bulkResultRank(a, b) {
+  // Valid (Income Tax reachable) first; among equals prefer a Bangladesh
+  // exit, then a working generic exit, then lower Income Tax latency,
+  // then lower generic latency, then original paste order.
+  const key = (r) => [
+    r.valid ? 0 : 1,
+    r.exit?.country_code === 'BD' ? 0 : 1,
+    r.generic?.ok ? 0 : 1,
+    r.incometax?.ok ? (r.incometax.latency_ms ?? 1e9) : 1e9,
+    r.generic?.ok ? (r.generic.latency_ms ?? 1e9) : 1e9,
+    r.index,
+  ];
+  const ka = key(a); const kb = key(b);
+  for (let i = 0; i < ka.length; i += 1) {
+    if (ka[i] !== kb[i]) return ka[i] - kb[i];
+  }
+  return 0;
+}
+
+export async function incometaxAdminBulkTestProxies(body, options = {}) {
+  const text = String(body?.text ?? body?.proxies ?? body?.proxy_list ?? '');
+  if (!text.trim()) {
+    return adminResult(400, {
+      ok: false, code: 'bad_request',
+      error: 'Paste a Clash YAML proxies list or one proxy per line first.',
+    });
+  }
+  if (text.length > BULK_PROXY_TEXT_MAX) {
+    return adminResult(413, {
+      ok: false, code: 'bad_request',
+      error: `Pasted proxy list is too large (max ${BULK_PROXY_TEXT_MAX} characters).`,
+    });
+  }
+  const parsed = parseBulkProxies(text);
+  if (!parsed.entries.length) {
+    return adminResult(400, {
+      ok: false, code: 'bad_request',
+      error: 'No testable socks5/http/https proxies were found in the pasted text.',
+      bulk: {
+        parsed_count: parsed.parsed_count, unique_count: 0,
+        duplicate_count: parsed.duplicate_count,
+        invalid_count: parsed.invalid_count, errors: parsed.errors,
+        results: [], best_index: null,
+      },
+    });
+  }
+  const truncated = Math.max(0, parsed.entries.length - BULK_PROXY_MAX);
+  const entries = parsed.entries.slice(0, BULK_PROXY_MAX);
+  const concurrency = Math.min(20, Math.max(1,
+    Number(options.bulkConcurrency) || 16));
+  const timeoutMs = proxyTimeoutMs(options, 20_000);
+  const started = Date.now();
+  const results = new Array(entries.length);
+  let next = 0;
+  async function worker() {
+    while (next < entries.length) {
+      const index = next;
+      next += 1;
+      const entry = entries[index];
+      const proxy = proxyConfigFromRaw(entry.proxyUrl, 'bulk');
+      const transport = {
+        mode: proxy.mode, configured: proxy.configured, valid: proxy.valid,
+        source: 'bulk', protocol: proxy.protocol, host: proxy.host,
+        port: proxy.port, error: proxy.error || null,
+        has_stored_proxy: false,
+      };
+      // proxyUrl/credentials stay in this closure only; the result below
+      // is built field by field without them.
+      const { proxyTest } = await runProxyTest(proxy, transport,
+        { ...options, timeoutMs });
+      results[index] = {
+        index,
+        name: entry.name, type: entry.type,
+        server: entry.server, port: entry.port,
+        has_auth: entry.has_auth, occurrences: entry.occurrences,
+        valid: Boolean(proxyTest.incometax?.ok),
+        diagnosis: proxyTest.diagnosis,
+        summary: proxyTest.summary,
+        exit: proxyTest.exit,
+        generic: {
+          ok: Boolean(proxyTest.generic?.ok),
+          http_status: proxyTest.generic?.http_status ?? 0,
+          latency_ms: proxyTest.generic?.latency_ms ?? null,
+          error_code: proxyTest.generic?.error_code ?? null,
+          cause: proxyTest.generic?.cause ?? null,
+          attempts: proxyTest.generic?.attempts || [],
+        },
+        incometax: {
+          ok: Boolean(proxyTest.incometax?.ok),
+          http_status: proxyTest.incometax?.http_status ?? 0,
+          latency_ms: proxyTest.incometax?.latency_ms ?? null,
+          error_code: proxyTest.incometax?.error_code ?? null,
+          cause: proxyTest.incometax?.cause ?? null,
+          attempts: proxyTest.incometax?.attempts || [],
+        },
+      };
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(concurrency, entries.length) }, () => worker()));
+  const ranked = [...results].sort(bulkResultRank);
+  ranked.forEach((r, i) => { r.rank = i + 1; });
+  const best = ranked.find((r) => r.valid) || null;
+  const validCount = results.filter((r) => r.valid).length;
+  const genericOk = results.filter((r) => r.generic.ok).length;
+  const bdExit = results.filter((r) => r.exit?.country_code === 'BD').length;
+  const message = best
+    ? `Bulk proxy test done in ${Math.round((Date.now() - started) / 1000)}s: `
+      + `${validCount}/${results.length} proxies reach Income Tax. Best is #${best.index + 1} `
+      + `${best.type} ${best.server}:${best.port}`
+      + `${best.exit?.country ? `, exit ${best.exit.country} (${best.exit.country_code || '?'})` : ''}`
+      + `, Income Tax HTTP ${best.incometax.http_status} in ${best.incometax.latency_ms} ms. `
+      + 'Select it below to save it encrypted.'
+    : `Bulk proxy test done in ${Math.round((Date.now() - started) / 1000)}s: `
+      + `0/${results.length} proxies reach Income Tax `
+      + `(${genericOk} passed generic HTTPS, ${bdExit} showed a Bangladesh exit). `
+      + 'Exact per-proxy errors are listed below.';
+  return adminResult(200, {
+    ok: true,
+    message,
+    bulk: {
+      parsed_count: parsed.parsed_count,
+      unique_count: parsed.unique_count,
+      duplicate_count: parsed.duplicate_count,
+      invalid_count: parsed.invalid_count,
+      truncated_count: truncated,
+      tested_count: results.length,
+      valid_count: validCount,
+      generic_ok_count: genericOk,
+      bd_exit_count: bdExit,
+      concurrency, timeout_ms: timeoutMs,
+      duration_ms: Date.now() - started,
+      errors: parsed.errors,
+      results: ranked,
+      best_index: best ? best.index : null,
+    },
+  });
+}
+
+// Save one bulk entry by its deduped index. The pasted text is re-parsed
+// here so credentials come from the Admin's own paste, never from a test
+// response, and only the chosen proxy is stored (encrypted, as usual).
+export async function incometaxAdminBulkSaveProxy(body, options = {}) {
+  const text = String(body?.text ?? body?.proxies ?? body?.proxy_list ?? '');
+  const index = Number(body?.index);
+  if (!text.trim() || !Number.isInteger(index) || index < 0) {
+    return adminResult(400, {
+      ok: false, code: 'bad_request',
+      error: 'Paste the proxy list again and select a tested proxy to save.',
+    });
+  }
+  if (text.length > BULK_PROXY_TEXT_MAX) {
+    return adminResult(413, {
+      ok: false, code: 'bad_request',
+      error: `Pasted proxy list is too large (max ${BULK_PROXY_TEXT_MAX} characters).`,
+    });
+  }
+  const parsed = parseBulkProxies(text);
+  const entry = parsed.entries[index];
+  if (!entry) {
+    return adminResult(400, {
+      ok: false, code: 'bad_request',
+      error: `Proxy #${index + 1} was not found in the pasted list (list changed since the test?). Re-run the bulk test.`,
+    });
+  }
+  const saved = await incometaxAdminSaveProxy(
+    { proxy_url: entry.proxyUrl }, options);
+  if (saved.status !== 200) return saved;
+  return adminResult(200, {
+    ...saved.payload,
+    bulk_saved: true,
+    saved_entry: {
+      index, name: entry.name, type: entry.type,
+      server: entry.server, port: entry.port, has_auth: entry.has_auth,
+    },
+    message: `Saved bulk proxy #${index + 1} (${entry.type} ${entry.server}:${entry.port}) encrypted in MongoDB. It now takes precedence over INCOMETAX_PROXY_URL.`,
   });
 }
 

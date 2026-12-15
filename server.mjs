@@ -79,6 +79,8 @@ import {
   stopEpassportTokenWorker,
 } from './src/epassport.mjs';
 import {
+  incometaxAdminBulkSaveProxy,
+  incometaxAdminBulkTestProxies,
   incometaxAdminClearProxy,
   incometaxAdminLogin,
   incometaxAdminProfile,
@@ -530,6 +532,9 @@ const IDENTITY_LIMITS = {
 // each attempt presents real portal credentials upstream.
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
+// Bulk proxy checker: each run tests up to 200 proxies from Railway, so
+// it gets its own small budget instead of eating Income Tax login tries.
+const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 60_000 });
 
 // Complete Family Card submission records are large and sensitive:
 // writes are per active device, decrypted Admin export is tighter.
@@ -1029,6 +1034,8 @@ async function route(req, res) {
     '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
     '/api/admin/incometax/proxy', '/api/admin/incometax/proxy/test',
     '/api/admin/incometax/proxy/clear',
+    '/api/admin/incometax/proxy/bulk/test',
+    '/api/admin/incometax/proxy/bulk/save',
   ].includes(pathname)) {
     if (!hasAdminSession(req)) {
       sendJson(res, 401, {
@@ -1039,11 +1046,13 @@ async function route(req, res) {
       }, cors);
       return;
     }
-    const verdict = INCOMETAX_LOGIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    const isBulkProxy = pathname.startsWith('/api/admin/incometax/proxy/bulk/');
+    const verdict = (isBulkProxy ? INCOMETAX_BULK_PROXY_LIMIT : INCOMETAX_LOGIN_LIMIT)
+      .hit(`admin:${clientIp(req)}`);
     if (!verdict.allowed) {
       sendJson(res, 429, {
         ok: false,
-        error: 'Too many Income Tax login attempts. Wait a few minutes and try again.',
+        error: isBulkProxy ? 'Too many bulk proxy tests. Wait a few minutes and try again.' : 'Too many Income Tax login attempts. Wait a few minutes and try again.',
         code: 'rate_limited',
         retry_after: verdict.retryAfter,
       }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
@@ -1059,7 +1068,9 @@ async function route(req, res) {
         return;
       }
     }
-    const handler = pathname.endsWith('/proxy/test') ? incometaxAdminTestProxy
+    const handler = pathname.endsWith('/proxy/bulk/test') ? incometaxAdminBulkTestProxies
+      : pathname.endsWith('/proxy/bulk/save') ? incometaxAdminBulkSaveProxy
+      : pathname.endsWith('/proxy/test') ? incometaxAdminTestProxy
       : pathname.endsWith('/proxy/clear') ? () => incometaxAdminClearProxy()
       : pathname.endsWith('/proxy') ? incometaxAdminSaveProxy
       : pathname.endsWith('/login') ? incometaxAdminLogin
@@ -2426,6 +2437,8 @@ async function route(req, res) {
       '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
       '/api/admin/incometax/proxy', '/api/admin/incometax/proxy/test',
       '/api/admin/incometax/proxy/clear',
+      '/api/admin/incometax/proxy/bulk/test',
+      '/api/admin/incometax/proxy/bulk/save',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',

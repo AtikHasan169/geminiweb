@@ -29,6 +29,24 @@ interface IncometaxStatus {
   detail?: string;
 }
 
+interface BulkProxyResult {
+  index: number; rank: number; name: string; type: string;
+  server: string; port: number; has_auth: boolean; occurrences: number;
+  valid: boolean; diagnosis: string; summary: string;
+  exit: { ip?: string | null; country?: string | null; country_code?: string | null; city?: string | null } | null;
+  generic: { ok: boolean; http_status: number; latency_ms: number | null; error_code: string | null; cause: string | null };
+  incometax: { ok: boolean; http_status: number; latency_ms: number | null; error_code: string | null; cause: string | null };
+}
+
+interface BulkProxyReport {
+  parsed_count: number; unique_count: number; duplicate_count: number;
+  invalid_count: number; truncated_count: number; tested_count: number;
+  valid_count: number; generic_ok_count: number; bd_exit_count: number;
+  duration_ms: number; best_index: number | null;
+  errors: Array<{ line: number; name: string | null; server: string | null; port: number | null; type: string | null; error: string }>;
+  results: BulkProxyResult[];
+}
+
 interface IncometaxAdminCardProps {
   adminToken?: string | null;
   onUnauthorized?: () => void;
@@ -48,6 +66,10 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [otp, setOtp] = useState('');
   const [seed, setSeed] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
+  const [bulkText, setBulkText] = useState('');
+  const [bulkReport, setBulkReport] = useState<BulkProxyReport | null>(null);
+  const [bulkFilter, setBulkFilter] = useState<'all' | 'valid' | 'generic'>('all');
+  const [bulkSavedIndex, setBulkSavedIndex] = useState<number | null>(null);
   const [busy, setBusy] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; raw?: unknown } | null>(null);
   const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
@@ -195,6 +217,53 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
       await post('/api/admin/incometax/proxy/test',
         proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {},
         'Income Tax proxy test completed.');
+    } finally { setBusy(''); }
+  }
+
+  async function handleBulkTest() {
+    if (busy || !bulkText.trim()) return;
+    setBusy('bulk-test'); setFeedback(null); setBulkSavedIndex(null);
+    try {
+      const res = await fetch('/api/admin/incometax/proxy/bulk/test', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text: bulkText }),
+      });
+      if (res.status === 401) { onUnauthorized?.(); return; }
+      const data = (await res.json().catch(() => ({}))) as IncometaxStatus & { bulk?: BulkProxyReport };
+      if (data.bulk) setBulkReport(data.bulk);
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Bulk proxy test failed.', raw: data.bulk ? { bulk: { ...data.bulk, results: undefined } } : undefined });
+        return;
+      }
+      setFeedback({ type: data.bulk && data.bulk.valid_count > 0 ? 'ok' : 'err', text: data.message || 'Bulk proxy test completed.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: `Bulk proxy test request failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally { setBusy(''); }
+  }
+
+  async function handleBulkSave(result: BulkProxyResult) {
+    if (busy || !bulkText.trim()) return;
+    if (!result.valid && !window.confirm(
+      `Proxy #${result.index + 1} (${result.type} ${result.server}:${result.port}) did not reach Income Tax (${result.diagnosis}). Save it anyway?`)) return;
+    setBusy(`bulk-save-${result.index}`); setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/incometax/proxy/bulk/save', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text: bulkText, index: result.index }),
+      });
+      if (res.status === 401) { onUnauthorized?.(); return; }
+      const data = (await res.json().catch(() => ({}))) as IncometaxStatus;
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Saving the selected proxy failed.' });
+        return;
+      }
+      setStatus(data);
+      setBulkSavedIndex(result.index);
+      setFeedback({ type: 'ok', text: data.message || 'Selected proxy saved encrypted in MongoDB.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: `Saving the selected proxy failed: ${err instanceof Error ? err.message : String(err)}` });
     } finally { setBusy(''); }
   }
 
@@ -352,6 +421,137 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">{status.transport.hint}</p>
         )}
       </form>
+
+      <div className="mb-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-[#090D16]">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Bulk Proxy Checker</h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Paste a Clash YAML <span className="font-mono">proxies:</span> list or one proxy per
+            line. Duplicates are removed, then each proxy is tested from Railway in parallel
+            batches: generic HTTPS exit country + Income Tax homepage, with the exact error for
+            every failure. Pasted credentials are used only for the test and are never stored or
+            shown in results — only the one proxy you select is saved, encrypted.
+          </p>
+        </div>
+        <div>
+          <label htmlFor="incometax-bulk-proxies" className={labelClass}>Proxy list (Clash YAML or lines)</label>
+          <textarea
+            id="incometax-bulk-proxies"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            rows={8}
+            value={bulkText}
+            onChange={(e) => setBulkText(e.target.value)}
+            disabled={Boolean(busy)}
+            placeholder={'proxies:\n  - name: "Example"\n    type: socks5\n    server: 203.0.113.10\n    port: 1088\n    username: user\n    password: pass'}
+            className={`${inputClass} resize-y`}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => void handleBulkTest()} disabled={Boolean(busy) || !bulkText.trim()} className={primaryBtn}>
+            {busy === 'bulk-test' ? 'Testing proxies from Railway…' : 'Test All Proxies'}
+          </button>
+          {bulkText && (
+            <button type="button" disabled={Boolean(busy)} className={ghostBtn}
+              onClick={() => { setBulkText(''); setBulkReport(null); setBulkSavedIndex(null); }}>
+              Clear Paste &amp; Results
+            </button>
+          )}
+          {bulkReport && bulkReport.best_index != null && (() => {
+            const best = bulkReport.results.find((r) => r.index === bulkReport.best_index);
+            return best ? (
+              <button type="button" disabled={Boolean(busy)} className={ghostBtn}
+                onClick={() => void handleBulkSave(best)}>
+                {busy === `bulk-save-${best.index}` ? 'Saving best…' : bulkSavedIndex === best.index ? 'Best Proxy Saved' : `Save Best (#${best.index + 1} ${best.server}:${best.port})`}
+              </button>
+            ) : null;
+          })()}
+        </div>
+        {busy === 'bulk-test' && (
+          <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Testing in parallel batches from Railway. A large list can take about a minute; keep this page open.
+          </p>
+        )}
+        {bulkReport && (
+          <div className="space-y-2">
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Parsed {bulkReport.parsed_count} · unique {bulkReport.unique_count} · duplicates removed {bulkReport.duplicate_count}
+              {' '}· invalid/unsupported {bulkReport.invalid_count}
+              {bulkReport.truncated_count > 0 ? ` · not tested over limit ${bulkReport.truncated_count}` : ''}
+              {' '}· tested {bulkReport.tested_count} · <b>valid for Income Tax {bulkReport.valid_count}</b>
+              {' '}· generic OK {bulkReport.generic_ok_count} · Bangladesh exit {bulkReport.bd_exit_count}
+              {' '}· {Math.round(bulkReport.duration_ms / 1000)}s
+            </p>
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Bulk result filter">
+              {([['all', `All (${bulkReport.results.length})`], ['valid', `Valid (${bulkReport.valid_count})`], ['generic', `Generic OK (${bulkReport.generic_ok_count})`]] as const).map(([key, label]) => (
+                <button key={key} type="button" aria-pressed={bulkFilter === key}
+                  onClick={() => setBulkFilter(key)}
+                  className={`min-h-[36px] rounded-lg border px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 ${bulkFilter === key ? 'border-emerald-600 bg-emerald-700 text-white' : 'border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {bulkReport.errors.length > 0 && (
+              <details>
+                <summary className="cursor-pointer py-1 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                  Parse errors ({bulkReport.errors.length})
+                </summary>
+                <ul className="mt-1 space-y-1 text-xs leading-relaxed text-red-700 dark:text-red-300">
+                  {bulkReport.errors.map((e, i) => (
+                    <li key={i} className="break-words">
+                      Line {e.line}{e.name ? ` · ${e.name}` : ''}{e.server ? ` · ${e.server}:${e.port ?? '?'}` : ''} — {e.error}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            <div className="max-h-[520px] space-y-2 overflow-auto pr-1">
+              {bulkReport.results
+                .filter((r) => bulkFilter === 'all' || (bulkFilter === 'valid' ? r.valid : r.generic.ok))
+                .map((r) => (
+                  <div key={r.index}
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${r.valid ? 'border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/40' : 'border-slate-200 bg-white dark:border-slate-700 dark:bg-[#111827]'}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 font-semibold break-words text-slate-900 dark:text-slate-100">
+                        #{r.rank} · entry {r.index + 1} · {r.name}
+                      </span>
+                      <span className={`shrink-0 rounded-full px-2 py-0.5 font-mono font-semibold ${r.valid ? 'bg-emerald-700 text-white' : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'}`}>
+                        {r.valid ? 'VALID' : r.diagnosis}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono break-words text-slate-600 dark:text-slate-300">
+                      {r.type} {r.server}:{r.port}{r.has_auth ? ' · auth' : ' · no auth'}
+                      {r.occurrences > 1 ? ` · pasted ${r.occurrences}x` : ''}
+                      {r.exit?.country ? ` · exit ${r.exit.country} (${r.exit.country_code || '?'}) ${r.exit.ip || ''}` : ' · exit unknown'}
+                    </p>
+                    <p className="mt-1 break-words text-slate-600 dark:text-slate-300">
+                      Generic: {r.generic.ok
+                        ? `OK HTTP ${r.generic.http_status} in ${r.generic.latency_ms} ms`
+                        : `FAILED${r.generic.error_code ? ` [${r.generic.error_code}]` : ''} — ${r.generic.cause || 'unknown error'}`}
+                    </p>
+                    <p className="break-words text-slate-600 dark:text-slate-300">
+                      Income Tax: {r.incometax.ok
+                        ? `reachable HTTP ${r.incometax.http_status} in ${r.incometax.latency_ms} ms`
+                        : `FAILED${r.incometax.error_code ? ` [${r.incometax.error_code}]` : ''} — ${r.incometax.cause || 'unknown error'}`}
+                    </p>
+                    <div className="mt-2">
+                      <button type="button" disabled={Boolean(busy) || bulkSavedIndex === r.index}
+                        onClick={() => void handleBulkSave(r)}
+                        className="inline-flex min-h-[36px] items-center justify-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50">
+                        {busy === `bulk-save-${r.index}` ? 'Saving…' : bulkSavedIndex === r.index ? 'Saved' : bulkReport.best_index === r.index ? 'Save Best Proxy' : 'Save This Proxy'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              {bulkReport.results.filter((r) => bulkFilter === 'all' || (bulkFilter === 'valid' ? r.valid : r.generic.ok)).length === 0 && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">No proxies in this filter.</p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       <form onSubmit={handleLogin} className="space-y-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -1,6 +1,7 @@
 {
   "dependencies": {
-    "mongodb": "^6.0.0"
+    "mongodb": "^6.0.0",
+    "socks": "^2.8.11"
   },
   "description": "Gemini Gateway — Gemini Web wrapper API + playground dashboard, backed by gemini-web2api-go. Railway only.",
   "engines": {

@@ -407,7 +407,9 @@ test('proxy test shows exact target result and exit country, entered proxy not s
   assert.equal(out.payload.proxy_test.exit.country, 'Bangladesh');
   assert.equal(out.payload.proxy_test.exit.country_code, 'BD');
   assert.match(out.payload.message, /Proxy works and Income Tax is reachable/);
-  assert.match(out.payload.message, /Generic HTTPS exit: OK, HTTP 200 .*exit Bangladesh \(BD\)/);
+  assert.match(out.payload.message, /Generic HTTPS exit: OK via socks5 proxy proxy\.example:1088 \(entered\), HTTP 200 .*exit Bangladesh \(BD\)/);
+  assert.deepEqual(out.payload.proxy_test.generic.transport, out.payload.proxy_test.incometax.transport);
+  assert.equal(out.payload.proxy_test.generic.transport.source, 'entered');
   assert.match(out.payload.message, /Income Tax: reachable via socks5 proxy proxy\.example:1088 \(entered\), HTTP 200/);
   assert.equal(out.payload.proxy_test.diagnosis, 'ok');
   assert.equal(out.payload.proxy_test.generic.ok, true);
@@ -427,7 +429,7 @@ test('proxy test shows exact target result and exit country, entered proxy not s
     });
   assert.equal(failed.status, 502);
   assert.match(failed.payload.error, /Proxy could not connect to either test target/);
-  assert.match(failed.payload.error, /Generic HTTPS exit: FAILED .*UND_ERR_CONNECT_TIMEOUT: connect timeout/);
+  assert.match(failed.payload.error, /Generic HTTPS exit: FAILED via socks5 proxy proxy\.example:1088 \(entered\).*UND_ERR_CONNECT_TIMEOUT: connect timeout/);
   assert.match(failed.payload.error, /Income Tax: FAILED via socks5 proxy proxy\.example:1088 \(entered\).*attempted secure\.incometax\.gov\.bd:443 \(UND_ERR_CONNECT_TIMEOUT: connect timeout\)/);
   assert.equal(failed.payload.proxy_test.reachable, false);
   assert.equal(failed.payload.proxy_test.diagnosis, 'proxy_unreachable');
@@ -506,19 +508,24 @@ function fakeSocks(handler) {
     let buf = Buffer.alloc(0);
     socket.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
-      const need = stage === 'greeting' ? 2 + (buf[1] || 0)
-        : stage === 'auth' ? 2 + (buf[1] || 0) + 1 + (buf[2 + (buf[1] || 0)] || 0)
-        : buf.length < 4 ? 4
-        : buf[3] === 3 ? 5 + (buf[4] || 0) + 2 : 10;
-      if (buf.length < need) return;
-      const msg = buf.subarray(0, need);
-      buf = buf.subarray(need);
-      if (stage === 'connect') {
-        seen.push({ atyp: msg[3], host: msg[3] === 3
-          ? msg.subarray(5, 5 + msg[4]).toString()
-          : [...msg.subarray(4, 8)].join('.') });
+      // Drain every complete buffered message: a client may coalesce
+      // auth + CONNECT into one packet.
+      for (;;) {
+        const need = stage === 'greeting' ? 2 + (buf[1] || 0)
+          : stage === 'auth' ? 2 + (buf[1] || 0) + 1 + (buf[2 + (buf[1] || 0)] || 0)
+          : buf.length < 4 ? 4
+          : buf[3] === 3 ? 5 + (buf[4] || 0) + 2 : 10;
+        if (buf.length < need) return;
+        const msg = buf.subarray(0, need);
+        buf = buf.subarray(need);
+        if (stage === 'connect') {
+          seen.push({ atyp: msg[3], host: msg[3] === 3
+            ? msg.subarray(5, 5 + msg[4]).toString()
+            : [...msg.subarray(4, 8)].join('.') });
+        }
+        stage = handler(socket, stage, msg, seen) || stage;
+        if (stage === 'done') return;
       }
-      stage = handler(socket, stage, msg, seen) || stage;
     });
     socket.on('error', () => {});
   });
@@ -631,6 +638,82 @@ test('proxy test: SOCKS code 1 on domain falls back to resolved IPv4', async () 
   } finally { await fake.close(); }
 });
 
+test('proxy test: SOCKS auth success, no-auth, fragmented and coalesced replies', async () => {
+  // Auth success with every reply fragmented byte by byte.
+  const frag = await fakeSocks((socket, stage) => {
+    const drip = (bytes) => bytes.forEach((b, i) =>
+      setTimeout(() => socket.write(Buffer.from([b])), i * 5));
+    if (stage === 'greeting') { drip([5, 2]); return 'auth'; }
+    if (stage === 'auth') { drip([1, 0]); return 'connect'; }
+    drip([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]);
+    setTimeout(() => socket.end(), 80);
+    return 'done';
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://alice:secret@127.0.0.1:${frag.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 3000 });
+    assert.equal(out.payload.proxy_test.incometax.attempts[0].ok, true);
+    assert.equal(out.payload.proxy_test.generic.attempts[0].ok, true);
+    // Both legs through the same entered proxy, with stage timings.
+    assert.deepEqual(out.payload.proxy_test.generic.transport,
+      out.payload.proxy_test.incometax.transport);
+    const stages = out.payload.proxy_test.incometax.attempts[0].stages;
+    assert.equal(typeof stages.tcp_connect_ms, 'number');
+    assert.equal(typeof stages.socks_auth_connect_ms, 'number');
+    assert.equal(typeof stages.tunnel_ms, 'number');
+    assert.match(out.payload.error, /Stages: TCP \d+ ms, auth\+CONNECT \d+ ms/);
+  } finally { await frag.close(); }
+
+  // Coalesced greeting+auth replies in one packet, then no-auth style
+  // CONNECT acceptance. Hand-rolled clients that discard buffered bytes
+  // hang here; the library must process both replies.
+  const coal = await fakeSocks((socket, stage) => {
+    if (stage === 'greeting') {
+      socket.write(Buffer.from([5, 2, 1, 0]));
+      return 'auth';
+    }
+    if (stage === 'auth') return 'connect';
+    socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+    socket.end();
+    return 'done';
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://alice:secret@127.0.0.1:${coal.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 3000 });
+    assert.equal(out.payload.proxy_test.incometax.attempts[0].ok, true);
+  } finally { await coal.close(); }
+
+  // No-auth proxy.
+  const noauth = await fakeSocks((socket, stage) => {
+    if (stage === 'greeting') { socket.write(Buffer.from([5, 0])); return 'connect'; }
+    socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+    socket.end();
+    return 'done';
+  });
+  try {
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://127.0.0.1:${noauth.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 3000 });
+    assert.equal(out.payload.proxy_test.incometax.attempts[0].ok, true);
+    assert.ok(noauth.seen.some((x) => x.atyp === 3));
+  } finally { await noauth.close(); }
+});
+
+test('proxy test: silent SOCKS proxy times out exactly, both legs', async () => {
+  const fake = await fakeSocks(() => 'done');
+  try {
+    const started = Date.now();
+    const out = await tax.incometaxAdminTestProxy(
+      { proxy_url: `socks5://127.0.0.1:${fake.port}` },
+      { store: memStore(), env: ENV, timeoutMs: 300 });
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(out.payload.proxy_test.diagnosis, 'proxy_unreachable');
+    assert.match(out.payload.error, /PROXY_TIMEOUT: SOCKS auth\/CONNECT timed out after 300 ms total \(TCP \d+ ms, auth\+CONNECT \d+ ms\)/);
+  } finally { await fake.close(); }
+});
+
 test('proxy test: generic OK but Income Tax code 1 = target blocked', async () => {
   const store = memStore();
   const out = await tax.incometaxAdminTestProxy(
@@ -655,4 +738,147 @@ test('proxy test: generic OK but Income Tax code 1 = target blocked', async () =
   assert.equal(out.payload.proxy_test.incometax.ok, false);
   assert.match(out.payload.error, /Proxy works for generic HTTPS \(exit Bangladesh \(BD\)/);
   assert.match(out.payload.error, /Income Tax: FAILED .*code 1: general failure/);
+});
+
+
+test('proxy test: no entered/saved proxy = both legs direct, no geo-block diagnosis', async () => {
+  const out = await tax.incometaxAdminTestProxy({}, {
+    store: memStore(), env: ENV,
+    fetchImpl: async (url) => {
+      if (String(url).includes('ipwho.is')) {
+        return jsonRes(200, { success: true, ip: '203.0.113.20', country: 'Singapore', country_code: 'SG', city: 'Singapore' });
+      }
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+      });
+    },
+  });
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.proxy_test.diagnosis, 'no_proxy_configured');
+  assert.equal(out.payload.proxy_test.transport.configured, false);
+  assert.deepEqual(out.payload.proxy_test.generic.transport, out.payload.proxy_test.incometax.transport);
+  assert.match(out.payload.error, /No proxy was entered or saved, so both test legs used direct egress/);
+  assert.match(out.payload.error, /Generic HTTPS exit: OK via direct egress/);
+  assert.match(out.payload.error, /Income Tax: FAILED via direct egress/);
+  assert.doesNotMatch(out.payload.error, /geo-blocking/);
+});
+
+const BULK_YAML = `proxies:
+  - name: "BD valid"
+    type: socks5
+    server: 203.0.113.1
+    port: 1088
+    username: bulk-user
+    password: bulk-secret-1
+  - name: "SG valid"
+    type: socks5
+    server: 203.0.113.2
+    port: 1088
+    username: bulk-user
+    password: bulk-secret-2
+  - name: "Generic only"
+    type: http
+    server: 203.0.113.3
+    port: 9999
+  - name: "Auth fail"
+    type: socks5
+    server: 203.0.113.4
+    port: 1088
+    username: bulk-user
+    password: bulk-secret-4
+  - name: "Unsupported"
+    type: ss
+    server: 203.0.113.5
+    port: 8388
+    password: bulk-secret-5
+proxies:
+  - name: "BD valid duplicate"
+    type: socks5
+    server: 203.0.113.1
+    port: 1088
+    username: bulk-user
+    password: bulk-secret-1
+socks5://line-user:bulk-secret-6@203.0.113.6:1080
+`;
+
+test('bulk proxy parser: Clash YAML + lines, dedupe, unsupported exact, no credential echo', () => {
+  const parsed = tax.parseBulkProxies(BULK_YAML);
+  assert.equal(parsed.parsed_count, 6);
+  assert.equal(parsed.unique_count, 5);
+  assert.equal(parsed.duplicate_count, 1);
+  assert.equal(parsed.invalid_count, 1);
+  assert.equal(parsed.entries[0].occurrences, 2);
+  assert.equal(parsed.entries[4].server, '203.0.113.6');
+  assert.match(parsed.errors[0].error, /Unsupported proxy type "ss"/);
+  assert.equal(JSON.stringify(parsed.errors).includes('bulk-secret'), false);
+});
+
+test('bulk proxy test: parallel legs, valid ranking BD first, exact errors, credentials never returned', async () => {
+  const fetchImpl = async (url, init, proxy) => {
+    const host = proxy.host;
+    if (host === '203.0.113.4') {
+      throw Object.assign(new Error('SOCKS proxy authentication failed: username/password rejected.'),
+        { code: 'PROXY_AUTH_FAILED' });
+    }
+    if (String(url).includes('ipwho.is')) {
+      const bd = host === '203.0.113.1' || host === '203.0.113.3';
+      return jsonRes(200, {
+        success: true, ip: host,
+        country: bd ? 'Bangladesh' : 'Singapore',
+        country_code: bd ? 'BD' : 'SG', city: bd ? 'Dhaka' : 'Singapore',
+      });
+    }
+    if (host === '203.0.113.3' || host === '203.0.113.6') {
+      throw Object.assign(new Error(
+        'SOCKS proxy CONNECT rejected (code 1: general failure (proxy could not connect to the target)) for secure.incometax.gov.bd:443'),
+      { code: 'PROXY_CONNECT_FAILED', socks_reply: 1 });
+    }
+    return new Response('<html>eTIN</html>', { status: 200 });
+  };
+  const out = await tax.incometaxAdminBulkTestProxies(
+    { text: BULK_YAML }, { env: ENV, fetchImpl, bulkConcurrency: 3 });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.bulk.tested_count, 5);
+  assert.equal(out.payload.bulk.valid_count, 2);
+  assert.equal(out.payload.bulk.duplicate_count, 1);
+  assert.equal(out.payload.bulk.best_index, 0);
+  assert.equal(out.payload.bulk.results[0].server, '203.0.113.1');
+  assert.equal(out.payload.bulk.results[0].rank, 1);
+  assert.equal(out.payload.bulk.results[1].server, '203.0.113.2');
+  const genericOnly = out.payload.bulk.results.find((r) => r.server === '203.0.113.3');
+  assert.equal(genericOnly.valid, false);
+  assert.equal(genericOnly.diagnosis, 'proxy_works_target_blocked');
+  assert.match(genericOnly.incometax.cause, /code 1: general failure/);
+  const authFail = out.payload.bulk.results.find((r) => r.server === '203.0.113.4');
+  assert.equal(authFail.diagnosis, 'proxy_auth_failed');
+  assert.match(authFail.generic.cause, /authentication failed/);
+  const serialized = JSON.stringify(out.payload);
+  assert.equal(serialized.includes('bulk-secret'), false);
+  assert.equal(serialized.includes('bulk-user'), false);
+  assert.equal(serialized.includes('proxyUrl'), false);
+});
+
+test('bulk proxy save by index: only chosen proxy stored encrypted', async () => {
+  const store = memStore();
+  const out = await tax.incometaxAdminBulkSaveProxy(
+    { text: BULK_YAML, index: 1 }, { store, env: ENV });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.bulk_saved, true);
+  assert.equal(out.payload.saved_entry.server, '203.0.113.2');
+  assert.equal(out.payload.transport.host, '203.0.113.2');
+  assert.equal(JSON.stringify(out.payload).includes('bulk-secret'), false);
+  const doc = store.docs.get('active_session');
+  assert.equal(JSON.stringify(doc).includes('bulk-secret'), false);
+  assert.equal(JSON.stringify(doc).includes('203.0.113.2'), false);
+  const bad = await tax.incometaxAdminBulkSaveProxy(
+    { text: BULK_YAML, index: 99 }, { store, env: ENV });
+  assert.equal(bad.status, 400);
+  assert.match(bad.payload.error, /not found in the pasted list/);
+});
+
+test('proxy timeout: 60s default, env configurable, clamped', () => {
+  assert.equal(tax.proxyTimeoutMs({}), 60_000);
+  assert.equal(tax.proxyTimeoutMs({ env: { INCOMETAX_PROXY_TIMEOUT_MS: '90000' } }), 90_000);
+  assert.equal(tax.proxyTimeoutMs({ env: { INCOMETAX_PROXY_TIMEOUT_MS: '999999' } }), 120_000);
+  assert.equal(tax.proxyTimeoutMs({ timeoutMs: 300 }), 300);
 });
