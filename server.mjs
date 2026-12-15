@@ -79,6 +79,19 @@ import {
   stopEpassportTokenWorker,
 } from './src/epassport.mjs';
 import {
+  incometaxAdminLogin,
+  incometaxAdminResendOtp,
+  incometaxAdminReset,
+  incometaxAdminSaveCredentials,
+  incometaxAdminSeedRefreshToken,
+  incometaxAdminStatus,
+  incometaxAdminVerifyOtp,
+  incometaxConfigured,
+  incometaxMobileCheck,
+  startIncometaxTokenWorker,
+  stopIncometaxTokenWorker,
+} from './src/incometax.mjs';
+import {
   deviceActivate,
   deviceEvent,
   deviceHeartbeat,
@@ -511,6 +524,7 @@ const IDENTITY_LIMITS = {
 // e-Passport portal login from Admin: tight per-admin+IP limit, since
 // each attempt presents real portal credentials upstream.
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
+const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
 
 // Voice-message uploads are large-ish; listing/playback is cheap.
@@ -968,6 +982,63 @@ async function route(req, res) {
       return;
     }
     const { status, payload } = await epassportAdminSaveCredentials(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  // -- Income Tax login session admin -------------------------------------
+  // Status follows the other admin reads; anything presenting real
+  // Income Tax credentials/tokens upstream requires an issued Admin
+  // session only (same strict gate as e-Passport login).
+  if (method === 'GET' && pathname === '/api/admin/incometax') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await incometaxAdminStatus();
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'POST' && [
+    '/api/admin/incometax/login',
+    '/api/admin/incometax/otp',
+    '/api/admin/incometax/otp/resend',
+    '/api/admin/incometax/credentials',
+    '/api/admin/incometax/seed',
+    '/api/admin/incometax/reset',
+  ].includes(pathname)) {
+    if (!hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Income Tax login requires an Admin login session.',
+        code: 'unauthorized',
+        detail: 'Income Tax login requires an Admin login session.',
+      }, cors);
+      return;
+    }
+    const verdict = INCOMETAX_LOGIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false,
+        error: 'Too many Income Tax login attempts. Wait a few minutes and try again.',
+        code: 'rate_limited',
+        retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
+    }
+    let body = {};
+    if (!pathname.endsWith('/reset') && !pathname.endsWith('/otp/resend')) {
+      try {
+        body = await readJson();
+      } catch (err) {
+        const status = err && err.status === 413 ? 413 : 400;
+        sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
+        return;
+      }
+    }
+    const handler = pathname.endsWith('/login') ? incometaxAdminLogin
+      : pathname.endsWith('/otp/resend') ? () => incometaxAdminResendOtp()
+      : pathname.endsWith('/otp') ? incometaxAdminVerifyOtp
+      : pathname.endsWith('/credentials') ? incometaxAdminSaveCredentials
+      : pathname.endsWith('/seed') ? incometaxAdminSeedRefreshToken
+      : () => incometaxAdminReset();
+    const { status, payload } = await handler(body);
     sendJson(res, status, payload, cors);
     return;
   }
@@ -2263,7 +2334,13 @@ async function route(req, res) {
       return;
     }
     try {
-      const result = await mobileNidCheck(body);
+      // New eTIN login-session flow when configured in Admin; the old
+      // VerifyMobileAgainstNid flow remains only as the unconfigured
+      // fallback. A configured-but-blocked session surfaces its exact
+      // needs-admin-login reason instead of silently falling back.
+      const result = await incometaxConfigured()
+        ? await incometaxMobileCheck(body)
+        : await mobileNidCheck(body);
       sendJson(res, 200, { ok: true, ...result }, cors);
     } catch (err) {
       sendJson(res, errorStatus(err), {
@@ -2312,6 +2389,10 @@ async function route(req, res) {
       '/api/admin/epassport', '/api/admin/epassport/reset',
       '/api/admin/epassport/login', '/api/admin/epassport/credentials',
       '/api/admin/epassport/credentials/remove',
+      '/api/admin/incometax', '/api/admin/incometax/login',
+      '/api/admin/incometax/otp', '/api/admin/incometax/otp/resend',
+      '/api/admin/incometax/credentials', '/api/admin/incometax/seed',
+      '/api/admin/incometax/reset',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
@@ -2402,6 +2483,7 @@ server.listen(PORT, () => {
   // Keep the e-Passport portal session alive in-process (refresh before
   // access-token expiry, on the check queue); no separate cron service.
   startEpassportTokenWorker();
+  startIncometaxTokenWorker();
 });
 
 function shutdown(signal) {
@@ -2409,6 +2491,7 @@ function shutdown(signal) {
   deviceSocketHub.closeAll();
   aiSocketHub.closeAll();
   stopEpassportTokenWorker();
+  stopIncometaxTokenWorker();
   stopBackendStateWorker();
   // Best-effort final snapshot while the backend (pool check + WAL) is
   // still up; bounded so shutdown never hangs on MongoDB.

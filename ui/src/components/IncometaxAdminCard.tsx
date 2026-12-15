@@ -1,0 +1,349 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { KeyRound, LogIn, RotateCcw, ShieldCheck } from 'lucide-react';
+
+interface IncometaxStatus {
+  configured?: boolean;
+  mongo_configured?: boolean;
+  encryption_available?: boolean;
+  has_credentials?: boolean;
+  saved_mobile?: string;
+  has_session?: boolean;
+  has_refresh_token?: boolean;
+  access_expires_at?: string | null;
+  user_type?: number | null;
+  needs_admin_login?: boolean;
+  otp_pending?: boolean;
+  last_error?: string | null;
+  last_refresh_at?: string | null;
+  otp_required?: boolean;
+  login_ok?: boolean;
+  message?: string;
+  error?: string;
+  detail?: string;
+}
+
+interface IncometaxAdminCardProps {
+  adminToken?: string | null;
+  onUnauthorized?: () => void;
+}
+
+// Income Tax (eTIN) login session for the Number Belongs To check.
+// Number + password are stored only encrypted in MongoDB and never shown
+// again; the server refreshes the token 30 s before expiry and re-logs in
+// with the stored number/password if refresh fails. If the site demands
+// captcha/OTP, status says exactly that and the refresh-token seed
+// (copied from the browser localStorage after a manual login) is the
+// working path.
+export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdminCardProps) {
+  const [status, setStatus] = useState<IncometaxStatus | null>(null);
+  const [mobile, setMobile] = useState('');
+  const [password, setPassword] = useState('');
+  const [otp, setOtp] = useState('');
+  const [seed, setSeed] = useState('');
+  const [busy, setBusy] = useState('');
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const headers = useCallback(
+    (extra: Record<string, string> = {}): Record<string, string> => ({
+      ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      ...extra,
+    }),
+    [adminToken],
+  );
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/incometax', { headers: headers() });
+      if (res.status === 401) { onUnauthorized?.(); return; }
+      if (res.ok) setStatus((await res.json()) as IncometaxStatus);
+    } catch {
+      // Keep last known status on transient network error.
+    }
+  }, [headers, onUnauthorized]);
+
+  useEffect(() => { void loadStatus(); }, [loadStatus]);
+
+  async function post(path: string, body: Record<string, unknown> | null, okText: string) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: headers(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (res.status === 401) { onUnauthorized?.(); return null; }
+    const data = (await res.json().catch(() => ({}))) as IncometaxStatus;
+    if (!res.ok) {
+      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.' });
+      void loadStatus();
+      return null;
+    }
+    setStatus(data);
+    setFeedback({ type: 'ok', text: data.message || okText });
+    return data;
+  }
+
+  async function handleSaveCredentials(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy('credentials'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/credentials',
+        { mobile: mobile.trim(), password },
+        'Saved Income Tax number + password encrypted in MongoDB.');
+      if (data) setPassword('');
+    } finally { setBusy(''); }
+  }
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy('login'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/login',
+        { mobile: mobile.trim(), password, save_credentials: true },
+        'Logged in to Income Tax. Fresh tokens saved; the server now owns refresh.');
+      if (data) {
+        setPassword('');
+        if (data.otp_required) {
+          setFeedback({ type: 'ok', text: data.message || 'OTP sent. Enter it below to finish login.' });
+        }
+      }
+    } finally { setBusy(''); }
+  }
+
+  async function handleOtp(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !otp.trim()) return;
+    setBusy('otp'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/otp', { otp: otp.trim() },
+        'OTP verified. Income Tax session saved; the server now owns refresh.');
+      if (data) setOtp('');
+    } finally { setBusy(''); }
+  }
+
+  async function handleResendOtp() {
+    if (busy) return;
+    setBusy('resend'); setFeedback(null);
+    try {
+      await post('/api/admin/incometax/otp/resend', null, 'OTP resent.');
+    } finally { setBusy(''); }
+  }
+
+  async function handleSeed(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !seed.trim()) return;
+    setBusy('seed'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/seed', { refresh_token: seed.trim() },
+        'Refresh token seed saved and verified. The server now owns refresh.');
+      if (data) setSeed('');
+    } finally { setBusy(''); }
+  }
+
+  async function handleReset() {
+    if (busy) return;
+    if (!window.confirm('Clear the saved Income Tax number, password and tokens?')) return;
+    setBusy('reset'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/reset', null, 'Income Tax login cleared.');
+      if (data) { setMobile(''); setPassword(''); setOtp(''); setSeed(''); }
+    } finally { setBusy(''); }
+  }
+
+  const statusText = !status
+    ? 'Loading…'
+    : [
+        status.configured ? 'Configured' : 'Not configured',
+        status.has_session ? 'session: active' : 'session: none',
+        status.has_refresh_token ? 'refresh token: saved' : 'refresh token: not saved',
+        status.access_expires_at
+          ? `expires ${new Date(status.access_expires_at).toLocaleTimeString()} (${Math.max(0, Math.floor((Date.parse(status.access_expires_at) - nowTick) / 60000))}m ${String(Math.max(0, Math.floor(((Date.parse(status.access_expires_at) - nowTick) % 60000) / 1000))).padStart(2, '0')}s left of 90m)`
+          : 'expires: —',
+        status.last_refresh_at
+          ? `last refresh ${new Date(status.last_refresh_at).toLocaleTimeString()}`
+          : 'last refresh: —',
+        status.needs_admin_login ? 'needs Admin login' : 'auto-refresh on',
+      ].join(' · ');
+
+  const warning = !status
+    ? ''
+    : !status.mongo_configured
+      ? 'MongoDB is not set. Set MONGODB_URI in Railway, then save the Income Tax login here.'
+      : !status.encryption_available
+        ? 'No encryption secret is set. Set SESSION_SECRET (or EPASSPORT_STATE_SECRET / APP_PASSWORD) in Railway before saving credentials.'
+        : status.last_error || '';
+
+  const inputClass =
+    'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
+  const labelClass = 'mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300';
+  const primaryBtn =
+    'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50';
+  const ghostBtn =
+    'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800';
+
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+      <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
+        <div className="flex items-start gap-2.5">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-400 dark:ring-emerald-900/60">
+            <KeyRound className="h-4 w-4" />
+          </div>
+          <div>
+            <h2 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-slate-100">
+              Income Tax (Number Belongs To)
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Log in with mobile number + password. Tokens refresh automatically 30 s before
+              expiry; if refresh fails the server re-logs in with the saved number/password.
+              Credentials are stored only encrypted in MongoDB, never shown again.
+            </p>
+          </div>
+        </div>
+        <div className="flex max-w-full items-start gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs leading-relaxed font-medium break-words text-slate-600 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300">
+          <ShieldCheck
+            className={`h-4 w-4 shrink-0 ${status?.configured && !status?.needs_admin_login ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
+          />
+          <span>{statusText}</span>
+        </div>
+      </div>
+
+      {warning && (
+        <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed break-words text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+          {warning}
+        </div>
+      )}
+      {feedback && (
+        <div
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`mb-4 rounded-xl border px-3.5 py-3 text-xs leading-relaxed break-words ${
+            feedback.type === 'err'
+              ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      <form onSubmit={handleLogin} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="incometax-mobile" className={labelClass}>Mobile number</label>
+            <input
+              id="incometax-mobile"
+              type="tel"
+              autoComplete="username"
+              inputMode="numeric"
+              value={mobile}
+              onChange={(e) => setMobile(e.target.value)}
+              disabled={Boolean(busy)}
+              placeholder={status?.has_credentials ? `Saved (${status.saved_mobile || ''}) — leave blank to use it` : '01XXXXXXXXX'}
+              className={inputClass}
+            />
+          </div>
+          <div>
+            <label htmlFor="incometax-password" className={labelClass}>Password</label>
+            <input
+              id="incometax-password"
+              type="password"
+              autoComplete="current-password"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              disabled={Boolean(busy)}
+              placeholder={status?.has_credentials ? 'Saved (encrypted) — leave blank to use it' : 'Income Tax password'}
+              className={inputClass}
+            />
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="submit" disabled={Boolean(busy)} className={primaryBtn}>
+            <LogIn className="h-4 w-4" />
+            {busy === 'login' ? 'Logging in…' : 'Log In to Income Tax'}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => void handleSaveCredentials(e)}
+            disabled={Boolean(busy) || !mobile.trim() || !password}
+            className={ghostBtn}
+          >
+            {busy === 'credentials' ? 'Saving…' : 'Save Credentials Only'}
+          </button>
+          <button type="button" onClick={() => void handleReset()} disabled={Boolean(busy)} className={ghostBtn}>
+            <RotateCcw className="h-4 w-4" />
+            Reset
+          </button>
+        </div>
+      </form>
+
+      {(status?.otp_pending || busy === 'otp') && (
+        <form onSubmit={handleOtp} className="mt-5 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
+          <div>
+            <label htmlFor="incometax-otp" className={labelClass}>OTP</label>
+            <input
+              id="incometax-otp"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={8}
+              value={otp}
+              onChange={(e) => setOtp(e.target.value)}
+              disabled={Boolean(busy)}
+              placeholder="OTP from SMS"
+              className={inputClass}
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" disabled={Boolean(busy) || !otp.trim()} className={primaryBtn}>
+              {busy === 'otp' ? 'Verifying…' : 'Verify OTP'}
+            </button>
+            <button type="button" onClick={() => void handleResendOtp()} disabled={Boolean(busy)} className={ghostBtn}>
+              {busy === 'resend' ? 'Resending…' : 'Resend OTP'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      <form onSubmit={handleSeed} className="mt-5 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Refresh Token Seed (browser login)
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            If password login is blocked by captcha, log in on secure.incometax.gov.bd in the
+            browser, copy <span className="font-mono">refreshToken</span> from localStorage, and
+            paste it here. It is verified by an immediate refresh, stored encrypted, and never
+            shown again.
+          </p>
+        </div>
+        <div>
+          <label htmlFor="incometax-seed" className={labelClass}>Refresh token</label>
+          <input
+            id="incometax-seed"
+            type="password"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={seed}
+            onChange={(e) => setSeed(e.target.value)}
+            disabled={Boolean(busy)}
+            placeholder={status?.has_refresh_token ? 'Saved — paste a new one to replace' : 'Paste refreshToken'}
+            className={inputClass}
+          />
+        </div>
+        <button type="submit" disabled={Boolean(busy) || !seed.trim()} className={ghostBtn}>
+          {busy === 'seed' ? 'Verifying…' : 'Save Refresh Token Seed'}
+        </button>
+      </form>
+    </section>
+  );
+}

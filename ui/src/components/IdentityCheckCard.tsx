@@ -495,6 +495,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
           ['Source', 'Income Tax'],
           ['Name', str(data.name)],
           ['Result', ok ? 'Belongs to this NID' : str(data.error)],
+          ['OTP sent', data.otp_sent === true ? 'Yes — OTP sent to this number' : ''], 
         ]} raw={data} />}
     </div>
   );

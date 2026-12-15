@@ -1,0 +1,259 @@
+// Income Tax login/refresh/mobile-check tests. Synthetic values only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as tax from '../src/incometax.mjs';
+
+const ENV = { SESSION_SECRET: 'synthetic-secret' };
+
+function memStore() {
+  const docs = new Map();
+  return {
+    docs,
+    loadDoc: async (id) => docs.get(id) || null,
+    saveDoc: async (id, doc) => { docs.set(id, doc); },
+    deleteDoc: async (id) => { docs.delete(id); },
+    acquireLease: async (id, owner, ttlMs) => {
+      const cur = docs.get(id);
+      if (cur && cur.expires_at_ms > Date.now() && cur.owner !== owner) return false;
+      docs.set(id, { _id: id, owner, expires_at_ms: Date.now() + ttlMs });
+      return true;
+    },
+    releaseLease: async (id, owner) => {
+      const cur = docs.get(id);
+      if (cur && cur.owner === owner) docs.set(id, { ...cur, expires_at_ms: 0 });
+    },
+  };
+}
+
+function jsonRes(status, payload) {
+  return new Response(JSON.stringify(payload),
+    { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function bundle(access = 'access-1', refresh = 'refresh-1', expiresAt) {
+  return {
+    status: 'SUCCESS',
+    data: {
+      accessToken: access,
+      refreshToken: refresh,
+      ...(expiresAt ? { expiresAt } : {}),
+      type: 4,
+      userName: '01712345678',
+    },
+  };
+}
+
+test('save credentials encrypted, status never returns password', async () => {
+  const store = memStore();
+  const out = await tax.incometaxAdminSaveCredentials(
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.has_credentials, true);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
+  const doc = store.docs.get('active_session');
+  assert.equal(JSON.stringify(doc).includes('synthetic-pass'), false);
+  assert.equal(JSON.stringify(doc).includes('01712345678'), false);
+});
+
+test('login with number+password saves tokens, 90min fallback expiry', async () => {
+  const store = memStore();
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    return jsonRes(200, bundle());
+  };
+  const before = Date.now();
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.login_ok, true);
+  assert.ok(calls[0].url.endsWith('/api/auth-service/open-api/public-login'));
+  assert.deepEqual(calls[0].body,
+    { mobile: '01712345678', countryCode: '+88', password: 'synthetic-pass' });
+  const expires = Date.parse(out.payload.access_expires_at);
+  assert.ok(expires - before >= 89 * 60_000 && expires - before <= 91 * 60_000);
+  assert.equal(out.payload.token_lifetime_minutes, 90);
+  assert.equal(JSON.stringify(out.payload).includes('access-1'), false);
+});
+
+test('login OTP flow: otp_required then verify-otp saves session', async () => {
+  const store = memStore();
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    if (String(url).endsWith('/public-login')) {
+      return jsonRes(200, { status: 'SUCCESS', data: { userName: '01712345678', otpMessage: 'OTP sent' } });
+    }
+    return jsonRes(200, bundle('access-otp', 'refresh-otp'));
+  };
+  const login = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+  assert.equal(login.payload.otp_required, true);
+  const verify = await tax.incometaxAdminVerifyOtp({ otp: '123456' }, { store, env: ENV, fetchImpl });
+  assert.equal(verify.payload.login_ok, true);
+  assert.ok(calls[1].url.endsWith('/api/auth-service/open-api/register/verify-otp'));
+  assert.deepEqual(calls[1].body, { userName: '01712345678', otp: '123456' });
+});
+
+test('captcha-blocked login surfaces exact needs-admin-login', async () => {
+  const store = memStore();
+  const fetchImpl = async () => jsonRes(400,
+    { status: 'FAILED', message: 'Captcha verification failed' });
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'captcha_required');
+  assert.equal(out.payload.needs_admin_login, true);
+  const status = await tax.incometaxAdminStatus({ store, env: ENV });
+  assert.equal(status.payload.needs_admin_login, true);
+  assert.match(status.payload.last_error, /captcha/i);
+});
+
+test('refresh rotates tokens and persists before expiry', async () => {
+  const store = memStore();
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  let fetchImpl = async () => jsonRes(200, bundle('access-old', 'refresh-old', soon));
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+  const calls = [];
+  fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    return jsonRes(200, bundle('access-new', 'refresh-new',
+      new Date(Date.now() + 90 * 60_000).toISOString()));
+  };
+  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl });
+  assert.equal(token, 'access-new');
+  assert.ok(calls[0].url.endsWith('/api/auth-service/refresh-token'));
+  assert.deepEqual(calls[0].body, { refreshToken: 'refresh-old' });
+  // Next call uses the fresh token without another refresh.
+  const token2 = await tax.incometaxAccessToken({
+    store, env: ENV,
+    fetchImpl: async () => { throw new Error('must not fetch'); },
+  });
+  assert.equal(token2, 'access-new');
+});
+
+test('refresh failure re-logs in with stored number/password', async () => {
+  const store = memStore();
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle('a1', 'r1', soon)) });
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith('/refresh-token')) {
+      return jsonRes(401, { status: 'FAILED', message: 'Refresh token expired' });
+    }
+    return jsonRes(200, bundle('access-relogin', 'refresh-relogin'));
+  };
+  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl });
+  assert.equal(token, 'access-relogin');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].endsWith('/public-login'));
+});
+
+test('refresh+relogin captcha wall marks needs-admin-login, backoff holds', async () => {
+  const store = memStore();
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle('a1', 'r1', soon)) });
+  let loginAttempts = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/refresh-token')) {
+      return jsonRes(401, { status: 'FAILED', message: 'Refresh token expired' });
+    }
+    loginAttempts += 1;
+    return jsonRes(400, { status: 'FAILED', message: 'Captcha required' });
+  };
+  await assert.rejects(
+    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl }),
+    (err) => err.code === 'needs_admin_login' && /captcha/i.test(err.message));
+  await assert.rejects(
+    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl }),
+    (err) => err.code === 'needs_admin_login');
+  assert.equal(loginAttempts, 1);
+});
+
+test('seed refresh token validated by immediate refresh', async () => {
+  const store = memStore();
+  const fetchImpl = async (url, init) => {
+    assert.ok(String(url).endsWith('/refresh-token'));
+    assert.deepEqual(JSON.parse(init.body), { refreshToken: 'seed-refresh' });
+    return jsonRes(200, bundle('access-seed', 'refresh-seed'));
+  };
+  const out = await tax.incometaxAdminSeedRefreshToken(
+    { refresh_token: 'seed-refresh' }, { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.seed_saved, true);
+  assert.equal(JSON.stringify(out.payload).includes('seed-refresh'), false);
+});
+
+test('mobile check returns minimal verdict, never profile fields', async () => {
+  const store = memStore();
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init, body: JSON.parse(init.body) });
+    return jsonRes(200, {
+      status: 'SUCCESS',
+      message: 'NID and phone verified successfully. OTP has been sent.',
+      data: {
+        name: 'SYNTHETIC PERSON', nameEn: 'SYNTHETIC PERSON',
+        pin: '00000000000000000', photo: 'base64photo',
+        permanentAddress: { district: 'X' }, father: 'F', mother: 'M',
+      },
+    });
+  };
+  const out = await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' },
+    { store, env: ENV, fetchImpl });
+  assert.deepEqual(out, {
+    success: true, belongs: true, name: 'SYNTHETIC PERSON',
+    source: 'income-tax', otp_sent: true,
+  });
+  assert.ok(calls[0].url.endsWith(
+    '/api/public-service/tin-application/individual/verify-nid-and-phone'));
+  assert.deepEqual(calls[0].body, {
+    nationalId: '123456789012',
+    nidDateOfBirth: '1990-01-15',
+    mobileNumber: '+8801712345678',
+  });
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer access-1');
+});
+
+test('mobile check mismatch and 401 renew-retry once', async () => {
+  const store = memStore();
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+  let verifyCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/refresh-token')) {
+      return jsonRes(200, bundle('access-2', 'refresh-2'));
+    }
+    verifyCalls += 1;
+    if (verifyCalls === 1) return jsonRes(401, { status: 'FAILED', message: 'Unauthorized' });
+    return jsonRes(200, { status: 'FAILED', message: 'Phone number does not match NID' });
+  };
+  const out = await tax.incometaxMobileCheck(
+    { nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(out.success, false);
+  assert.equal(out.belongs, false);
+  assert.match(out.error, /does not match/);
+  assert.equal(verifyCalls, 2);
+});
+
+test('reset clears credentials and session', async () => {
+  const store = memStore();
+  await tax.incometaxAdminSaveCredentials(
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV });
+  const out = await tax.incometaxAdminReset({ store, env: ENV });
+  assert.equal(out.payload.configured, false);
+  assert.equal(await tax.incometaxConfigured({ store, env: ENV }), false);
+});

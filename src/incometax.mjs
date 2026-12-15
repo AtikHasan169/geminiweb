@@ -1,0 +1,683 @@
+// Income Tax (secure.incometax.gov.bd) login session + mobile belongs-to.
+//
+// New eTIN SPA flow, endpoint literals from the site's own JS bundles:
+//   POST /api/auth-service/open-api/public-login            (number + password)
+//   POST /api/auth-service/open-api/register/verify-otp     {userName, otp}
+//   POST /api/auth-service/open-api/register/resend-otp     {userName}
+//   POST /api/auth-service/refresh-token                    {refreshToken}
+//   POST /api/public-service/tin-application/individual/verify-nid-and-phone
+//        {nationalId, nidDateOfBirth, mobileNumber} + Bearer access token
+// Refresh answers data {accessToken, refreshToken, expiresAt, type}; the
+// site refreshes 30 s before expiry and so does the worker here.
+//
+// The login form also carries a captcha whose generate/validate endpoint
+// literal is not known yet, so no captcha endpoint is guessed: password
+// login is attempted as-is, an upstream captcha/OTP demand surfaces as an
+// exact needs-admin-login status, and the Admin card offers a write-only
+// refresh-token seed (browser-assisted login) as the working path.
+//
+// Credentials + tokens live in ONE AES-256-GCM encrypted MongoDB document
+// (storage-secret chain from mongo.mjs); nothing secret is logged or
+// returned. A Mongo lease serializes refresh across instances, rotated
+// refresh tokens are persisted immediately, and a failed refresh falls
+// back to re-login with the stored number/password before giving up.
+import crypto from 'node:crypto';
+import { TIN_BASE_URL } from './config.mjs';
+import { normalizeBanglaDigits } from './digits.mjs';
+import {
+  decryptJsonBlob,
+  encryptJsonBlob,
+  getDocStore,
+  mongoConfigured,
+  storageSecretsFromEnv,
+} from './mongo.mjs';
+
+const COLLECTION = 'incometax_session';
+const STATE_ID = 'active_session';
+const LEASE_ID = 'refresh_lease';
+const UPSTREAM_TIMEOUT_MS = 30_000;
+// Access tokens live 90 minutes (Atik-confirmed); expiresAt from the
+// site is authoritative, 90 min is only the fallback when it is absent.
+// Refresh inside the last 2 minutes (site itself refreshes at 30 s).
+const ACCESS_TOKEN_LIFETIME_MS = 90 * 60_000;
+const REFRESH_MARGIN_MS = 120_000;
+const WORKER_INTERVAL_MS = 20_000;
+const RELOGIN_BACKOFF_MS = 15 * 60_000;
+const USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
+
+export const INCOMETAX_PATHS = {
+  login: '/api/auth-service/open-api/public-login',
+  verifyOtp: '/api/auth-service/open-api/register/verify-otp',
+  resendOtp: '/api/auth-service/open-api/register/resend-otp',
+  refresh: '/api/auth-service/refresh-token',
+  logout: '/api/auth-service/logout',
+  profile: '/api/auth-service/me',
+  verifyNidPhone: '/api/public-service/tin-application/individual/verify-nid-and-phone',
+};
+export const INCOMETAX_USER_TYPE_PUBLIC = 4;
+
+function codedError(status, code, message) {
+  return Object.assign(new Error(message), { status, code });
+}
+
+function baseUrl(options = {}) {
+  return String(options.baseUrl || TIN_BASE_URL || 'https://secure.incometax.gov.bd')
+    .replace(/\/+$/, '');
+}
+
+function nowMs(options = {}) {
+  return typeof options.now === 'function' ? options.now() : Date.now();
+}
+
+// 01XXXXXXXXX local form, or '' when not a BD mobile.
+export function normalizeLoginMobile(raw) {
+  const digits = normalizeBanglaDigits(String(raw || '')).replace(/\D+/g, '');
+  if (/^01[3-9]\d{8}$/.test(digits)) return digits;
+  if (/^8801[3-9]\d{8}$/.test(digits)) return digits.slice(2);
+  return '';
+}
+
+function normalizeState(raw) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const str = (v) => (typeof v === 'string' ? v : '');
+  return {
+    mobile: str(s.mobile),
+    password: str(s.password),
+    accessToken: str(s.accessToken),
+    refreshToken: str(s.refreshToken),
+    expiresAt: str(s.expiresAt),
+    userType: Number.isFinite(Number(s.userType)) && s.userType !== '' && s.userType != null
+      ? Number(s.userType) : null,
+    userName: str(s.userName),
+    pendingOtpUserName: str(s.pendingOtpUserName),
+    needsAdminLogin: s.needsAdminLogin === true,
+    lastError: str(s.lastError),
+    lastRefreshAt: str(s.lastRefreshAt),
+    lastReloginAttemptAt: str(s.lastReloginAttemptAt),
+    updatedAt: str(s.updatedAt),
+  };
+}
+
+function emptyState() {
+  return normalizeState(null);
+}
+
+async function resolveStore(options = {}) {
+  if (options.store) return options.store;
+  return getDocStore(COLLECTION, options.env || process.env, options);
+}
+
+function requireStore(store) {
+  if (!store) {
+    throw codedError(500, 'not_configured',
+      'Income Tax login needs MongoDB (set MONGODB_URI) to store the encrypted session.');
+  }
+  return store;
+}
+
+function requireSecret(options = {}) {
+  const secrets = storageSecretsFromEnv(options.env || process.env);
+  if (!secrets.length) {
+    throw codedError(500, 'not_configured',
+      'Income Tax login needs an encryption secret (set SESSION_SECRET / EPASSPORT_STATE_SECRET / APP_PASSWORD).');
+  }
+  return secrets;
+}
+
+async function loadState(options = {}) {
+  const store = await resolveStore(options);
+  if (!store) return { store: null, state: emptyState(), present: false };
+  const doc = await store.loadDoc(STATE_ID);
+  if (!doc || typeof doc.blob !== 'string' || !doc.blob) {
+    return { store, state: emptyState(), present: false };
+  }
+  const secrets = storageSecretsFromEnv(options.env || process.env);
+  for (const secret of secrets) {
+    try {
+      return { store, state: normalizeState(decryptJsonBlob(doc.blob, secret)), present: true };
+    } catch { /* try the next secret in the chain */ }
+  }
+  throw codedError(500, 'not_configured',
+    'Stored Income Tax session cannot be decrypted (check the storage secret, or Reset in Admin and save again).');
+}
+
+async function saveState(store, state, options = {}) {
+  const secrets = requireSecret(options);
+  const next = normalizeState({ ...state, updatedAt: new Date(nowMs(options)).toISOString() });
+  await store.saveDoc(STATE_ID, {
+    _id: STATE_ID,
+    blob: encryptJsonBlob(next, secrets[0]),
+    updated_at: next.updatedAt,
+  });
+  return next;
+}
+
+function statusPayload(state, options = {}) {
+  const configured = Boolean(state.mobile && state.password) || Boolean(state.refreshToken);
+  return {
+    ok: true,
+    configured,
+    mongo_configured: mongoConfigured(options.env || process.env) || Boolean(options.store),
+    encryption_available: storageSecretsFromEnv(options.env || process.env).length > 0,
+    has_credentials: Boolean(state.mobile && state.password),
+    saved_mobile: state.mobile ? `${state.mobile.slice(0, 3)}****${state.mobile.slice(-3)}` : '',
+    has_session: Boolean(state.accessToken),
+    has_refresh_token: Boolean(state.refreshToken),
+    access_expires_at: state.expiresAt || null,
+    expires_in_seconds: state.expiresAt
+      ? Math.max(0, Math.round((Date.parse(state.expiresAt) - Date.now()) / 1000)) : null,
+    token_lifetime_minutes: 90,
+    user_type: state.userType,
+    needs_admin_login: state.needsAdminLogin,
+    otp_pending: Boolean(state.pendingOtpUserName),
+    last_error: state.lastError || null,
+    last_refresh_at: state.lastRefreshAt || null,
+  };
+}
+
+async function upstreamPost(path, body, options = {}, accessToken = '') {
+  const fetchImpl = options.fetchImpl || fetch;
+  let res;
+  try {
+    res = await fetchImpl(`${baseUrl(options)}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        Origin: baseUrl(options),
+        Referer: `${baseUrl(options)}/`,
+        'User-Agent': USER_AGENT,
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
+      body: JSON.stringify(body ?? {}),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch {
+    throw codedError(502, 'upstream_error', 'Income Tax site unreachable.');
+  }
+  const text = await res.text().catch(() => '');
+  let payload = null;
+  try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
+  return { status: res.status, payload, text };
+}
+
+function upstreamMessage(payload, fallback) {
+  const msg = payload && (payload.message || payload.errorMessage || payload.error
+    || payload.detail || payload.title);
+  return typeof msg === 'string' && msg.trim() ? msg.trim().slice(0, 300) : fallback;
+}
+
+// Token bundle from a login / OTP / refresh response, or null.
+function tokenBundle(payload) {
+  const data = payload && typeof payload === 'object'
+    ? (payload.data && typeof payload.data === 'object' ? payload.data : payload)
+    : null;
+  if (!data || typeof data.accessToken !== 'string' || !data.accessToken) return null;
+  return {
+    accessToken: data.accessToken,
+    refreshToken: typeof data.refreshToken === 'string' ? data.refreshToken : '',
+    expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt
+      : (Number.isFinite(Number(data.expiresAt)) && data.expiresAt != null
+        ? new Date(Number(data.expiresAt) < 1e12
+          ? Number(data.expiresAt) * 1000 : Number(data.expiresAt)).toISOString() : ''),
+    userType: data.type != null && Number.isFinite(Number(data.type)) ? Number(data.type) : null,
+    userName: typeof data.userName === 'string' ? data.userName : '',
+  };
+}
+
+function applyBundle(state, bundle, options = {}) {
+  return normalizeState({
+    ...state,
+    accessToken: bundle.accessToken,
+    // A response without a rotated refresh token keeps the stored one.
+    refreshToken: bundle.refreshToken || state.refreshToken,
+    expiresAt: bundle.expiresAt || new Date(nowMs(options) + ACCESS_TOKEN_LIFETIME_MS).toISOString(),
+    userType: bundle.userType ?? state.userType,
+    userName: bundle.userName || state.userName,
+    pendingOtpUserName: '',
+    needsAdminLogin: false,
+    lastError: '',
+    lastRefreshAt: new Date(nowMs(options)).toISOString(),
+  });
+}
+
+function expiryMs(state) {
+  const ms = Date.parse(state.expiresAt || '');
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function accessUsable(state, options = {}) {
+  return Boolean(state.accessToken)
+    && expiryMs(state) - nowMs(options) > REFRESH_MARGIN_MS;
+}
+
+// One password login attempt. Returns {kind:'tokens',bundle} |
+// {kind:'otp',userName,message} | throws codedError with exact reason.
+// No captcha endpoint is known, so none is guessed: if the site demands
+// a captcha the error says so and the caller marks needs-admin-login.
+async function attemptLogin(mobile, password, options = {}) {
+  const body = { mobile, countryCode: '+88', password };
+  if (options.captchaAnswer) {
+    body.captcha = String(options.captchaAnswer);
+    body.captchaAnswer = String(options.captchaAnswer);
+  }
+  const { status, payload } = await upstreamPost(INCOMETAX_PATHS.login, body, options);
+  const bundle = tokenBundle(payload);
+  if (bundle) return { kind: 'tokens', bundle };
+  const data = payload && typeof payload.data === 'object' && payload.data ? payload.data : {};
+  const userName = (typeof data.userName === 'string' && data.userName)
+    || (typeof payload?.userName === 'string' && payload.userName) || '';
+  const otpMessage = (typeof data.otpMessage === 'string' && data.otpMessage)
+    || (typeof payload?.otpMessage === 'string' && payload.otpMessage) || '';
+  if (userName || otpMessage) {
+    return {
+      kind: 'otp',
+      userName: userName || mobile,
+      message: otpMessage || upstreamMessage(payload, 'OTP sent. Enter the OTP to finish login.'),
+    };
+  }
+  const message = upstreamMessage(payload, `Income Tax login failed (HTTP ${status}).`);
+  const code = /captcha/i.test(message) ? 'captcha_required' : 'login_failed';
+  throw codedError(status === 401 || status === 403 ? 502 : 502, code,
+    code === 'captcha_required'
+      ? `Income Tax login needs a captcha (${message}). Log in in the browser and save the refresh token seed in Admin.`
+      : message);
+}
+
+async function attemptRefresh(state, options = {}) {
+  const { status, payload } = await upstreamPost(
+    INCOMETAX_PATHS.refresh, { refreshToken: state.refreshToken }, options);
+  const bundle = tokenBundle(payload);
+  if (bundle) return bundle;
+  throw codedError(502, 'refresh_failed',
+    upstreamMessage(payload, `Income Tax token refresh failed (HTTP ${status}).`));
+}
+
+// Refresh (or re-login) under the Mongo lease. Returns fresh state.
+async function renewSession(options = {}, { force = false } = {}) {
+  const { store, state } = await loadState(options);
+  requireStore(store);
+  if (!force && accessUsable(state, options)) return state;
+  if (!state.refreshToken && !(state.mobile && state.password)) {
+    throw codedError(500, 'not_configured',
+      'Income Tax login is not configured. Save the number + password (or a refresh token seed) in Admin.');
+  }
+  const owner = crypto.randomBytes(12).toString('base64url');
+  let leased = true;
+  if (store.acquireLease) {
+    leased = await store.acquireLease(LEASE_ID, owner, 60_000);
+  }
+  if (!leased) {
+    // Another instance is renewing: wait briefly, then re-read.
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((r) => setTimeout(r, 500));
+      const again = await loadState(options);
+      if (accessUsable(again.state, options)) return again.state;
+    }
+    const again = await loadState(options);
+    if (again.state.accessToken && expiryMs(again.state) > nowMs(options)) return again.state;
+    throw codedError(502, 'refresh_busy',
+      'Income Tax token refresh is already running on another instance. Try again in a moment.');
+  }
+  try {
+    // Fresh read inside the lease: a peer may have just rotated.
+    const fresh = (await loadState(options)).state;
+    if (!force && accessUsable(fresh, options)) return fresh;
+    let lastError = null;
+    if (fresh.refreshToken) {
+      try {
+        const bundle = await attemptRefresh(fresh, options);
+        return await saveState(store, applyBundle(fresh, bundle, options), options);
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    // Refresh failed (or no refresh token): re-login with stored
+    // number/password, with backoff so a captcha/OTP wall is not hammered.
+    if (fresh.mobile && fresh.password) {
+      const lastTry = Date.parse(fresh.lastReloginAttemptAt || '') || 0;
+      if (!options.forceRelogin && nowMs(options) - lastTry < RELOGIN_BACKOFF_MS
+        && fresh.needsAdminLogin) {
+        throw codedError(502, 'needs_admin_login',
+          fresh.lastError || 'Income Tax login needs Admin action (captcha/OTP).');
+      }
+      const marked = await saveState(store, normalizeState({
+        ...fresh,
+        lastReloginAttemptAt: new Date(nowMs(options)).toISOString(),
+      }), options);
+      try {
+        const result = await attemptLogin(marked.mobile, marked.password, options);
+        if (result.kind === 'tokens') {
+          return await saveState(store, applyBundle(marked, result.bundle, options), options);
+        }
+        const pending = await saveState(store, normalizeState({
+          ...marked,
+          pendingOtpUserName: result.userName,
+          needsAdminLogin: true,
+          lastError: 'Income Tax re-login sent an OTP. Enter it in Admin to finish login.',
+        }), options);
+        throw codedError(502, 'needs_admin_login', pending.lastError);
+      } catch (err) {
+        if (err.code === 'needs_admin_login') throw err;
+        const reason = err.code === 'captcha_required'
+          ? err.message
+          : `Income Tax re-login failed: ${err.message}`;
+        await saveState(store, normalizeState({
+          ...marked, needsAdminLogin: true, lastError: reason,
+        }), options).catch(() => {});
+        throw codedError(502, 'needs_admin_login', reason);
+      }
+    }
+    const reason = lastError ? lastError.message : 'Income Tax session expired.';
+    await saveState(store, normalizeState({
+      ...fresh, needsAdminLogin: true, lastError: reason,
+    }), options).catch(() => {});
+    throw codedError(502, 'needs_admin_login', reason);
+  } finally {
+    if (store.releaseLease) {
+      try { await store.releaseLease(LEASE_ID, owner); } catch { /* lease expires */ }
+    }
+  }
+}
+
+export async function incometaxAccessToken(options = {}) {
+  const state = await renewSession(options);
+  return state.accessToken;
+}
+
+// ---------------------------------------------------------------------------
+// Admin operations. Each returns {status, payload}; payloads never carry
+// the password or tokens.
+// ---------------------------------------------------------------------------
+function adminResult(status, payload) {
+  return { status, payload };
+}
+
+export async function incometaxAdminStatus(options = {}) {
+  try {
+    const { state } = await loadState(options);
+    return adminResult(200, statusPayload(state, options));
+  } catch (err) {
+    return adminResult(err.status || 500, {
+      ok: false, error: err.message, code: err.code || 'error',
+      mongo_configured: mongoConfigured(options.env || process.env) || Boolean(options.store),
+      encryption_available: storageSecretsFromEnv(options.env || process.env).length > 0,
+    });
+  }
+}
+
+export async function incometaxAdminSaveCredentials(body, options = {}) {
+  try {
+    const mobile = normalizeLoginMobile(body && (body.mobile ?? body.number ?? body.username));
+    const password = typeof body?.password === 'string' ? body.password : '';
+    if (!mobile || !password) {
+      return adminResult(400, {
+        ok: false, code: 'bad_request',
+        error: 'Income Tax mobile number (01XXXXXXXXX) and password are required.',
+      });
+    }
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const saved = await saveState(store, normalizeState({
+      ...state, mobile, password, needsAdminLogin: false, lastError: '',
+      lastReloginAttemptAt: '',
+    }), options);
+    return adminResult(200, { ...statusPayload(saved, options), credentials_saved: true });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
+export async function incometaxAdminLogin(body, options = {}) {
+  try {
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const mobile = normalizeLoginMobile(body && (body.mobile ?? body.number ?? body.username))
+      || state.mobile;
+    const password = (typeof body?.password === 'string' && body.password) || state.password;
+    if (!mobile || !password) {
+      return adminResult(400, {
+        ok: false, code: 'bad_request',
+        error: 'Save the Income Tax number + password first, or enter them here.',
+      });
+    }
+    const saveCredentials = body?.save_credentials !== false;
+    let working = normalizeState({
+      ...state,
+      ...(saveCredentials ? { mobile, password } : {}),
+      lastReloginAttemptAt: new Date(nowMs(options)).toISOString(),
+    });
+    working = await saveState(store, working, options);
+    const result = await attemptLogin(mobile, password, {
+      ...options,
+      captchaAnswer: body?.captcha_answer || body?.captchaAnswer || '',
+    });
+    if (result.kind === 'otp') {
+      const pending = await saveState(store, normalizeState({
+        ...working, pendingOtpUserName: result.userName,
+        needsAdminLogin: true, lastError: '',
+      }), options);
+      return adminResult(200, {
+        ...statusPayload(pending, options),
+        otp_required: true,
+        message: result.message,
+      });
+    }
+    const saved = await saveState(store, applyBundle(working, result.bundle, options), options);
+    return adminResult(200, { ...statusPayload(saved, options), login_ok: true });
+  } catch (err) {
+    // Record the exact blocker so status shows why login is needed.
+    try {
+      const { store, state } = await loadState(options);
+      if (store) {
+        await saveState(store, normalizeState({
+          ...state, needsAdminLogin: true, lastError: err.message,
+        }), options);
+      }
+    } catch { /* status recording is best-effort */ }
+    return adminResult(err.status || 502, {
+      ok: false, error: err.message, code: err.code || 'login_failed',
+      needs_admin_login: true,
+    });
+  }
+}
+
+export async function incometaxAdminVerifyOtp(body, options = {}) {
+  try {
+    const otp = normalizeBanglaDigits(String(body?.otp || '')).replace(/\D+/g, '');
+    if (!otp) {
+      return adminResult(400, { ok: false, code: 'bad_request', error: 'OTP is required.' });
+    }
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const userName = state.pendingOtpUserName || state.userName || state.mobile;
+    if (!userName) {
+      return adminResult(400, {
+        ok: false, code: 'bad_request',
+        error: 'No Income Tax OTP login is pending. Log in first.',
+      });
+    }
+    const { status, payload } = await upstreamPost(
+      INCOMETAX_PATHS.verifyOtp, { userName, otp }, options);
+    const bundle = tokenBundle(payload);
+    if (!bundle) {
+      return adminResult(502, {
+        ok: false, code: 'otp_failed', needs_admin_login: true,
+        error: upstreamMessage(payload, `Income Tax OTP verification failed (HTTP ${status}).`),
+      });
+    }
+    const saved = await saveState(store, applyBundle(state, bundle, options), options);
+    return adminResult(200, { ...statusPayload(saved, options), login_ok: true });
+  } catch (err) {
+    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed' });
+  }
+}
+
+export async function incometaxAdminResendOtp(options = {}) {
+  try {
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const userName = state.pendingOtpUserName || state.userName || state.mobile;
+    if (!userName) {
+      return adminResult(400, {
+        ok: false, code: 'bad_request',
+        error: 'No Income Tax OTP login is pending. Log in first.',
+      });
+    }
+    const { status, payload } = await upstreamPost(
+      INCOMETAX_PATHS.resendOtp, { userName }, options);
+    if (status >= 400) {
+      return adminResult(502, {
+        ok: false, code: 'otp_failed',
+        error: upstreamMessage(payload, `Income Tax OTP resend failed (HTTP ${status}).`),
+      });
+    }
+    return adminResult(200, {
+      ...statusPayload(state, options), otp_required: true,
+      message: upstreamMessage(payload, 'OTP resent.'),
+    });
+  } catch (err) {
+    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed' });
+  }
+}
+
+// Browser-assisted seed: Admin logs in on the site, copies refreshToken
+// from localStorage, pastes it here (write-only). Validated by an
+// immediate refresh so a dead seed fails now, not at check time.
+export async function incometaxAdminSeedRefreshToken(body, options = {}) {
+  try {
+    const refreshToken = typeof body?.refresh_token === 'string'
+      ? body.refresh_token.trim()
+      : (typeof body?.refreshToken === 'string' ? body.refreshToken.trim() : '');
+    if (!refreshToken) {
+      return adminResult(400, { ok: false, code: 'bad_request', error: 'Refresh token is required.' });
+    }
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const seeded = await saveState(store, normalizeState({
+      ...state, refreshToken, accessToken: '', expiresAt: '',
+      needsAdminLogin: false, lastError: '', lastReloginAttemptAt: '',
+    }), options);
+    const renewed = await renewSession({ ...options, forceRelogin: true }, { force: true })
+      .catch((err) => { throw err; });
+    return adminResult(200, {
+      ...statusPayload(renewed || seeded, options), seed_saved: true, login_ok: true,
+    });
+  } catch (err) {
+    return adminResult(err.status || 502, {
+      ok: false, error: err.message, code: err.code || 'seed_failed',
+      needs_admin_login: true,
+    });
+  }
+}
+
+export async function incometaxAdminReset(options = {}) {
+  try {
+    const store = requireStore(await resolveStore(options));
+    await store.deleteDoc(STATE_ID);
+    return adminResult(200, { ...statusPayload(emptyState(), options), reset: true });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
+export async function incometaxConfigured(options = {}) {
+  try {
+    const { state, present } = await loadState(options);
+    return present && (Boolean(state.refreshToken)
+      || Boolean(state.mobile && state.password));
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mobile belongs-to via the new verify endpoint. Returns only the
+// minimal verdict — never the profile/photo/PIN/address payload.
+// ---------------------------------------------------------------------------
+const NID_RE = /^(?:\d{10}|\d{12}|\d{13}|\d{17})$/;
+
+export async function incometaxMobileCheck(body, options = {}) {
+  const nid = normalizeBanglaDigits(String(body?.nid || '')).replace(/\D+/g, '');
+  const dob = String(body?.dob || '').trim();
+  const mobileLocal = normalizeLoginMobile(body?.mobile ?? body?.mobileNumber);
+  if (!NID_RE.test(nid) || !/^\d{4}-\d{2}-\d{2}$/.test(dob) || !mobileLocal) {
+    throw codedError(400, 'bad_request',
+      'nid, dob (YYYY-MM-DD) and a valid mobile number are required.');
+  }
+  const requestBody = {
+    nationalId: nid,
+    nidDateOfBirth: dob,
+    mobileNumber: `+88${mobileLocal}`,
+  };
+  let token = await incometaxAccessToken(options);
+  let { status, payload } = await upstreamPost(
+    INCOMETAX_PATHS.verifyNidPhone, requestBody, options, token);
+  if (status === 401 || status === 403) {
+    // Access token rejected despite a future expiry: renew once, retry once.
+    const state = await renewSession({ ...options, forceRelogin: true }, { force: true });
+    token = state.accessToken;
+    ({ status, payload } = await upstreamPost(
+      INCOMETAX_PATHS.verifyNidPhone, requestBody, options, token));
+  }
+  const data = payload && typeof payload.data === 'object' && payload.data ? payload.data : null;
+  if (payload && String(payload.status || '').toUpperCase() === 'SUCCESS' && data) {
+    const name = (typeof data.name === 'string' && data.name.trim())
+      || (typeof data.nameEn === 'string' && data.nameEn.trim()) || '';
+    return {
+      success: true,
+      belongs: true,
+      name: name.replace(/\s+/g, ' ').trim(),
+      source: 'income-tax',
+      otp_sent: true,
+    };
+  }
+  if (status === 429) {
+    throw codedError(429, 'rate_limited',
+      upstreamMessage(payload, 'Income Tax rate limit reached. Wait a moment and try again.'));
+  }
+  if (payload && (payload.status || payload.message || payload.errorMessage)) {
+    return {
+      success: false,
+      belongs: false,
+      error: upstreamMessage(payload, 'NID and phone did not match.'),
+      source: 'income-tax',
+      otp_sent: false,
+    };
+  }
+  throw codedError(502, 'upstream_error',
+    `Income Tax site returned an unexpected response (HTTP ${status}).`);
+}
+
+// Background worker: refresh 30 s before expiry (site behaviour), on the
+// same lease as checks so rotation never doubles. Failures are recorded
+// in state; re-login backoff prevents hammering a captcha/OTP wall.
+let workerTimer = null;
+let workerRunning = false;
+
+export function startIncometaxTokenWorker(options = {}) {
+  if (workerTimer) return workerTimer;
+  const tick = async () => {
+    if (workerRunning) return;
+    workerRunning = true;
+    try {
+      const { state, present } = await loadState(options);
+      if (!present || !state.refreshToken) return;
+      if (expiryMs(state) - nowMs(options) <= REFRESH_MARGIN_MS + WORKER_INTERVAL_MS) {
+        await renewSession(options);
+      }
+    } catch { /* recorded in state; next tick retries within backoff */ } finally {
+      workerRunning = false;
+    }
+  };
+  workerTimer = setInterval(() => { void tick(); }, WORKER_INTERVAL_MS);
+  if (workerTimer.unref) workerTimer.unref();
+  void tick();
+  return workerTimer;
+}
+
+export function stopIncometaxTokenWorker() {
+  if (workerTimer) clearInterval(workerTimer);
+  workerTimer = null;
+}
