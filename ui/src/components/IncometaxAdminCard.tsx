@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { KeyRound, LogIn, RotateCcw, ShieldCheck } from 'lucide-react';
+import { Globe, KeyRound, LogIn, RotateCcw, ShieldCheck } from 'lucide-react';
 
 interface IncometaxStatus {
   configured?: boolean;
@@ -20,7 +20,10 @@ interface IncometaxStatus {
   login_ok?: boolean;
   message?: string;
   upstream?: { step?: string; status?: number; message?: string; cause?: string } | null;
-  transport?: { mode?: string; configured?: boolean; valid?: boolean; protocol?: string | null; host?: string | null; port?: number | null; hint?: string };
+  transport?: { mode?: string; configured?: boolean; valid?: boolean; source?: string; protocol?: string | null; host?: string | null; port?: number | null; has_stored_proxy?: boolean; hint?: string };
+  proxy_saved?: boolean;
+  proxy_cleared?: boolean;
+  proxy_test?: { ok?: boolean; reachable?: boolean; http_status?: number; latency_ms?: number; exit?: { ip?: string | null; country?: string | null; country_code?: string | null; city?: string | null } | null; cause?: string } | null;
   code?: string;
   error?: string;
   detail?: string;
@@ -44,6 +47,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState('');
   const [seed, setSeed] = useState('');
+  const [proxyUrl, setProxyUrl] = useState('');
   const [busy, setBusy] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; raw?: unknown } | null>(null);
   const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
@@ -103,12 +107,12 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     if (res.status === 401) { onUnauthorized?.(); return null; }
     const data = (await res.json().catch(() => ({}))) as IncometaxStatus;
     if (!res.ok) {
-      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.', raw: { http_status: res.status, code: data.code || null, error: data.error || data.detail || null, upstream: data.upstream || null } });
+      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.', raw: { http_status: res.status, code: data.code || null, error: data.error || data.detail || null, upstream: data.upstream || null, proxy_test: data.proxy_test || null } });
       void loadStatus();
       return null;
     }
     setStatus(data);
-    setFeedback({ type: 'ok', text: data.message || okText });
+    setFeedback({ type: 'ok', text: data.message || okText, raw: data.proxy_test ? { proxy_test: data.proxy_test } : undefined });
     return data;
   }
 
@@ -171,6 +175,40 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     } finally { setBusy(''); }
   }
 
+
+  async function handleSaveProxy(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !proxyUrl.trim()) return;
+    setBusy('proxy-save'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/proxy',
+        { proxy_url: proxyUrl.trim() },
+        'Income Tax proxy saved encrypted in MongoDB.');
+      if (data) setProxyUrl('');
+    } finally { setBusy(''); }
+  }
+
+  async function handleTestProxy() {
+    if (busy) return;
+    setBusy('proxy-test'); setFeedback(null);
+    try {
+      await post('/api/admin/incometax/proxy/test',
+        proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {},
+        'Income Tax proxy test completed.');
+    } finally { setBusy(''); }
+  }
+
+  async function handleClearProxy() {
+    if (busy) return;
+    if (!window.confirm('Clear the Admin-saved Income Tax proxy? Environment proxy or direct egress will be used.')) return;
+    setBusy('proxy-clear'); setFeedback(null);
+    try {
+      const data = await post('/api/admin/incometax/proxy/clear', null,
+        'Admin Income Tax proxy cleared.');
+      if (data) setProxyUrl('');
+    } finally { setBusy(''); }
+  }
+
   async function handleReset() {
     if (busy) return;
     if (!window.confirm('Clear the saved Income Tax number, password and tokens?')) return;
@@ -194,7 +232,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           ? `last refresh ${new Date(status.last_refresh_at).toLocaleTimeString()}`
           : 'last refresh: —',
         status.needs_admin_login ? 'needs Admin login' : 'auto-refresh on',
-        status.transport?.configured ? `transport: ${status.transport.protocol || 'invalid'} proxy ${status.transport.host || ''}:${status.transport.port || ''}` : 'transport: direct',
+        status.transport?.configured ? `transport: ${status.transport.protocol || 'invalid'} proxy ${status.transport.host || ''}:${status.transport.port || ''} (${status.transport.source || 'env'})` : 'transport: direct',
       ].join(' · ');
 
   const warning = !status
@@ -264,6 +302,55 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           )}
         </div>
       )}
+
+
+      <form onSubmit={handleSaveProxy} className="mb-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-[#090D16]">
+        <div className="flex items-start gap-2.5">
+          <Globe className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Bangladesh Proxy</h3>
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Write-only. Stored encrypted in MongoDB and used before the
+              INCOMETAX_PROXY_URL environment fallback. Test checks the Income Tax
+              homepage and exit country through the same route.
+            </p>
+          </div>
+        </div>
+        <div>
+          <label htmlFor="incometax-proxy" className={labelClass}>Proxy URL</label>
+          <input
+            id="incometax-proxy"
+            type="password"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={proxyUrl}
+            onChange={(e) => setProxyUrl(e.target.value)}
+            disabled={Boolean(busy)}
+            placeholder={status?.transport?.has_stored_proxy
+              ? `Saved (${status.transport.protocol || ''} ${status.transport.host || ''}:${status.transport.port || ''}) — paste a new one to replace`
+              : 'socks5://user:pass@host:port or host:port@user:pass'}
+            className={inputClass}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="submit" disabled={Boolean(busy) || !proxyUrl.trim()} className={primaryBtn}>
+            {busy === 'proxy-save' ? 'Saving…' : status?.transport?.has_stored_proxy ? 'Replace Proxy' : 'Save Proxy'}
+          </button>
+          <button type="button" onClick={() => void handleTestProxy()} disabled={Boolean(busy)} className={ghostBtn}>
+            {busy === 'proxy-test' ? 'Testing…' : proxyUrl.trim() ? 'Test Entered Proxy' : 'Test Connection'}
+          </button>
+          {status?.transport?.has_stored_proxy && (
+            <button type="button" onClick={() => void handleClearProxy()} disabled={Boolean(busy)} className={ghostBtn}>
+              {busy === 'proxy-clear' ? 'Clearing…' : 'Clear Proxy'}
+            </button>
+          )}
+        </div>
+        {status?.transport?.hint && (
+          <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">{status.transport.hint}</p>
+        )}
+      </form>
 
       <form onSubmit={handleLogin} className="space-y-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

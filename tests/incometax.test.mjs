@@ -350,3 +350,77 @@ test('proxy config/status exact, credentials never returned', async () => {
   const bad = await tax.incometaxAdminStatus({ store, env: { ...ENV, INCOMETAX_PROXY_URL: 'ftp://x' } });
   assert.equal(bad.payload.transport.valid, false);
 });
+
+test('Admin proxy saved encrypted, wins over env, clear falls back to env', async () => {
+  const store = memStore();
+  const env = { ...ENV, INCOMETAX_PROXY_URL: 'http://env.example:8080' };
+  const saved = await tax.incometaxAdminSaveProxy(
+    { proxy_url: 'proxy.example:1088@synthetic-user:synthetic-pass' },
+    { store, env });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.proxy_saved, true);
+  assert.equal(saved.payload.transport.source, 'admin');
+  assert.equal(saved.payload.transport.protocol, 'socks5');
+  assert.equal(saved.payload.transport.host, 'proxy.example');
+  assert.equal(saved.payload.transport.port, 1088);
+  assert.equal(saved.payload.transport.has_stored_proxy, true);
+  assert.equal(JSON.stringify(saved.payload).includes('synthetic-pass'), false);
+  assert.equal(JSON.stringify(saved.payload).includes('synthetic-user'), false);
+  const doc = store.docs.get('active_session');
+  assert.equal(JSON.stringify(doc).includes('synthetic-pass'), false);
+  assert.equal(JSON.stringify(doc).includes('proxy.example'), false);
+  const status = await tax.incometaxAdminStatus({ store, env });
+  assert.equal(status.payload.transport.source, 'admin');
+  const replaced = await tax.incometaxAdminSaveProxy(
+    { proxy_url: 'socks5://other.example:1080' }, { store, env });
+  assert.equal(replaced.payload.transport.host, 'other.example');
+  const cleared = await tax.incometaxAdminClearProxy({ store, env });
+  assert.equal(cleared.payload.proxy_cleared, true);
+  assert.equal(cleared.payload.transport.source, 'env');
+  assert.equal(cleared.payload.transport.host, 'env.example');
+  assert.equal(cleared.payload.transport.has_stored_proxy, false);
+  const invalid = await tax.incometaxAdminSaveProxy(
+    { proxy_url: 'ftp://proxy.example:21' }, { store, env });
+  assert.equal(invalid.status, 400);
+});
+
+test('proxy test shows exact target result and exit country, entered proxy not saved', async () => {
+  const store = memStore();
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes('ipwho.is')) {
+      return jsonRes(200, {
+        success: true, ip: '203.0.113.10', country: 'Bangladesh',
+        country_code: 'BD', city: 'Dhaka',
+      });
+    }
+    return new Response('<html>eTIN</html>', { status: 200 });
+  };
+  const out = await tax.incometaxAdminTestProxy(
+    { proxy_url: 'socks5://synthetic-user:synthetic-pass@proxy.example:1088' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.proxy_test.reachable, true);
+  assert.equal(out.payload.proxy_test.http_status, 200);
+  assert.equal(out.payload.proxy_test.transport.source, 'entered');
+  assert.equal(out.payload.proxy_test.exit.country, 'Bangladesh');
+  assert.equal(out.payload.proxy_test.exit.country_code, 'BD');
+  assert.match(out.payload.message, /Income Tax reachable via socks5 proxy proxy\.example:1088 \(entered\): HTTP 200/);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
+  const status = await tax.incometaxAdminStatus({ store, env: ENV });
+  assert.equal(status.payload.transport.has_stored_proxy, false);
+  assert.equal(calls.length, 2);
+  const failed = await tax.incometaxAdminTestProxy(
+    { proxy_url: 'socks5://proxy.example:1088' },
+    {
+      store, env: ENV,
+      fetchImpl: async () => {
+        throw Object.assign(new TypeError('fetch failed'),
+          { cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) });
+      },
+    });
+  assert.equal(failed.status, 502);
+  assert.match(failed.payload.error, /proxy test failed via socks5 proxy proxy\.example:1088 \(entered\), attempted secure\.incometax\.gov\.bd:443 \(UND_ERR_CONNECT_TIMEOUT: connect timeout\)/);
+  assert.equal(failed.payload.proxy_test.reachable, false);
+});

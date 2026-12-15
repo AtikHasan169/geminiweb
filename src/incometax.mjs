@@ -101,6 +101,7 @@ function normalizeState(raw) {
     lastError: str(s.lastError),
     lastRefreshAt: str(s.lastRefreshAt),
     lastReloginAttemptAt: str(s.lastReloginAttemptAt),
+    proxyUrl: str(s.proxyUrl),
     updatedAt: str(s.updatedAt),
   };
 }
@@ -179,39 +180,95 @@ function statusPayload(state, options = {}) {
     otp_pending: Boolean(state.pendingOtpUserName),
     last_error: state.lastError || null,
     last_refresh_at: state.lastRefreshAt || null,
-    transport: proxyStatus(options),
+    transport: proxyStatus(options, state),
   };
 }
 
 
-export function incometaxProxyConfig(options = {}) {
-  const env = options.env || process.env;
-  const raw = String(options.proxyUrl || env.INCOMETAX_PROXY_URL
-    || env.INCOMETAX_HTTPS_PROXY || env.HTTPS_PROXY || env.https_proxy || '').trim();
-  if (!raw) return { configured: false, mode: 'direct', protocol: null, host: null, port: null, valid: true };
+export function normalizeProxyUrl(rawInput) {
+  let raw = String(rawInput || '').trim();
+  if (!raw) return '';
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    // Accept common pasted forms and normalize to a SOCKS5 URL:
+    // host:port@user:pass, user:pass@host:port, or host:port.
+    const hostPortAtAuth = raw.match(/^([^/@\s:]+):(\d{1,5})@([^/@\s:]+):(.+)$/);
+    const authAtHostPort = raw.match(/^([^/@\s:]+):([^/@\s]+)@([^/@\s:]+):(\d{1,5})$/);
+    const hostPort = raw.match(/^([^/@\s:]+):(\d{1,5})$/);
+    if (hostPortAtAuth) {
+      const [, host, port, user, pass] = hostPortAtAuth;
+      raw = `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+    } else if (authAtHostPort) {
+      const [, user, pass, host, port] = authAtHostPort;
+      raw = `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+    } else if (hostPort) {
+      raw = `socks5://${hostPort[1]}:${hostPort[2]}`;
+    } else {
+      return null;
+    }
+  }
   try {
     const url = new URL(raw);
-    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname) throw new Error('unsupported');
-    return {
-      configured: true, mode: 'proxy', valid: true,
-      protocol: url.protocol.replace(':', ''), host: url.hostname,
-      port: Number(url.port || (url.protocol === 'https:' ? 443 : url.protocol.startsWith('socks') ? 1080 : 8080)),
-      url,
-    };
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol)
+      || !url.hostname || url.search || url.hash
+      || (url.pathname && url.pathname !== '/')) return null;
+    const port = Number(url.port
+      || (url.protocol === 'https:' ? 443 : url.protocol.startsWith('socks') ? 1080 : 8080));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    url.port = String(port);
+    url.pathname = '';
+    return url.toString().replace(/\/$/, '');
   } catch {
-    return { configured: true, mode: 'proxy', valid: false, protocol: null, host: null, port: null };
+    return null;
   }
 }
 
-function proxyStatus(options = {}) {
-  const p = incometaxProxyConfig(options);
+function proxyConfigFromRaw(raw, source) {
+  if (!raw) {
+    return {
+      configured: false, mode: 'direct', source: 'direct',
+      protocol: null, host: null, port: null, valid: true,
+    };
+  }
+  const normalized = normalizeProxyUrl(raw);
+  if (!normalized) {
+    return {
+      configured: true, mode: 'proxy', source,
+      protocol: null, host: null, port: null, valid: false,
+    };
+  }
+  const url = new URL(normalized);
   return {
-    mode: p.mode, configured: p.configured, valid: p.valid,
+    configured: true, mode: 'proxy', source, valid: true,
+    protocol: url.protocol.replace(':', ''), host: url.hostname,
+    port: Number(url.port), url,
+  };
+}
+
+// Stored Admin proxy wins; environment proxy is only the fallback.
+export function incometaxProxyConfig(options = {}, state = null) {
+  const env = options.env || process.env;
+  if (options.proxyUrl != null && String(options.proxyUrl).trim()) {
+    return proxyConfigFromRaw(String(options.proxyUrl).trim(), 'request');
+  }
+  const stored = String(state?.proxyUrl || options.storedProxyUrl || '').trim();
+  if (stored) return proxyConfigFromRaw(stored, 'admin');
+  const raw = String(env.INCOMETAX_PROXY_URL
+    || env.INCOMETAX_HTTPS_PROXY || env.HTTPS_PROXY || env.https_proxy || '').trim();
+  return proxyConfigFromRaw(raw, raw ? 'env' : 'direct');
+}
+
+function proxyStatus(options = {}, state = null) {
+  const p = incometaxProxyConfig(options, state);
+  return {
+    mode: p.mode, configured: p.configured, valid: p.valid, source: p.source,
     protocol: p.protocol, host: p.host, port: p.port,
+    has_stored_proxy: Boolean(state?.proxyUrl),
     env: 'INCOMETAX_PROXY_URL',
     hint: p.configured
-      ? (p.valid ? 'Income Tax requests route through the configured proxy.' : 'INCOMETAX_PROXY_URL is invalid; use http://, https://, or socks5:// proxy URL.')
-      : 'Direct Railway egress. If secure.incometax.gov.bd times out, set INCOMETAX_PROXY_URL to a Bangladesh-reachable HTTP/HTTPS/SOCKS5 proxy.',
+      ? (p.valid
+        ? `Income Tax requests route through the ${p.source === 'admin' ? 'Admin-saved' : 'environment'} proxy.`
+        : 'Proxy is invalid; use http://, https://, or socks5:// proxy URL.')
+      : 'Direct Railway egress. Save a Bangladesh-reachable proxy in Admin, or set INCOMETAX_PROXY_URL.',
   };
 }
 
@@ -307,30 +364,43 @@ function tunnelSocket(proxy, targetHost, targetPort) {
   });
 }
 
-async function proxyPost(proxy, target, path, bodyText, headers) {
+async function proxyRequest(proxy, target, {
+  method = 'GET', path = '/', bodyText = '', headers = {}, timeoutMs = UPSTREAM_TIMEOUT_MS,
+} = {}) {
   const targetPort = Number(target.port || 443);
   const raw = await tunnelSocket(proxy, target.hostname, targetPort);
   const socket = tls.connect({ socket: raw, servername: target.hostname });
   await new Promise((resolve, reject) => {
     socket.once('secureConnect', resolve);
     socket.once('error', reject);
-    socket.setTimeout(UPSTREAM_TIMEOUT_MS, () => socket.destroy(Object.assign(new Error('Income Tax TLS timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
+    socket.setTimeout(timeoutMs, () => socket.destroy(Object.assign(new Error('TLS timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
   });
   socket.setTimeout(0);
   return new Promise((resolve, reject) => {
     const req = https.request({
-      host: target.hostname, port: targetPort, path, method: 'POST',
-      headers: { ...headers, 'Content-Length': Buffer.byteLength(bodyText) },
-      agent: false, createConnection: () => socket, timeout: UPSTREAM_TIMEOUT_MS,
+      host: target.hostname, port: targetPort, path, method,
+      headers: {
+        ...headers,
+        ...(bodyText ? { 'Content-Length': Buffer.byteLength(bodyText) } : {}),
+      },
+      agent: false, createConnection: () => socket, timeout: timeoutMs,
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('end', () => resolve({
+        status: res.statusCode || 0,
+        text: Buffer.concat(chunks).toString('utf8'),
+        headers: res.headers || {},
+      }));
     });
-    req.once('timeout', () => req.destroy(Object.assign(new Error('Income Tax request timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
+    req.once('timeout', () => req.destroy(Object.assign(new Error('Request timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
     req.once('error', reject);
-    req.end(bodyText);
+    req.end(bodyText || undefined);
   });
+}
+
+async function proxyPost(proxy, target, path, bodyText, headers) {
+  return proxyRequest(proxy, target, { method: 'POST', path, bodyText, headers });
 }
 
 function networkCause(err) {
@@ -351,11 +421,17 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
     ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
   };
   const bodyText = JSON.stringify(body ?? {});
-  const proxy = options.fetchImpl ? { configured: false, mode: 'direct', valid: true } : incometaxProxyConfig(options);
+  let proxyState = options.state || null;
+  if (!options.fetchImpl && options.proxyUrl == null && !proxyState) {
+    try { proxyState = (await loadState(options)).state; } catch { proxyState = null; }
+  }
+  const proxy = options.fetchImpl
+    ? { configured: false, mode: 'direct', source: 'direct', valid: true }
+    : incometaxProxyConfig(options, proxyState);
   let status; let text;
   try {
     if (proxy.configured && !proxy.valid) {
-      throw Object.assign(new Error('INCOMETAX_PROXY_URL is invalid; use http://, https://, or socks5:// proxy URL'), { code: 'PROXY_CONFIG_INVALID' });
+      throw Object.assign(new Error('Income Tax proxy is invalid; use http://, https://, or socks5:// proxy URL'), { code: 'PROXY_CONFIG_INVALID' });
     }
     if (proxy.configured) {
       ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers));
@@ -374,7 +450,7 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
       ? ` via ${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''}` : ' via direct egress';
     throw Object.assign(codedError(502, 'upstream_error',
       `Income Tax ${step} failed: site unreachable${route}, attempted ${target.hostname}:${target.port || 443}${cause ? ` (${cause})` : ''}.`),
-    { upstream: { step, status: 0, message: 'site unreachable', cause, transport: proxyStatus(options), attempted: `${target.hostname}:${target.port || 443}` } });
+    { upstream: { step, status: 0, message: 'site unreachable', cause, transport: proxyStatus(options, proxyState), attempted: `${target.hostname}:${target.port || 443}` } });
   }
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
@@ -758,11 +834,180 @@ export async function incometaxAdminSeedRefreshToken(body, options = {}) {
   }
 }
 
+export async function incometaxAdminSaveProxy(body, options = {}) {
+  try {
+    const raw = body?.proxy_url ?? body?.proxyUrl ?? body?.proxy ?? '';
+    const normalized = normalizeProxyUrl(raw);
+    if (!normalized) {
+      return adminResult(400, {
+        ok: false, code: 'bad_request',
+        error: 'Enter a valid proxy URL: socks5://user:pass@host:port, http://host:port, or host:port@user:pass.',
+      });
+    }
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const saved = await saveState(store, normalizeState({
+      ...state, proxyUrl: normalized,
+    }), options);
+    return adminResult(200, {
+      ...statusPayload(saved, options),
+      proxy_saved: true,
+      message: 'Income Tax proxy saved encrypted in MongoDB. It now takes precedence over INCOMETAX_PROXY_URL.',
+    });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
+export async function incometaxAdminClearProxy(options = {}) {
+  try {
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const saved = await saveState(store, normalizeState({
+      ...state, proxyUrl: '',
+    }), options);
+    return adminResult(200, {
+      ...statusPayload(saved, options),
+      proxy_cleared: true,
+      message: saved && incometaxProxyConfig(options, saved).source === 'env'
+        ? 'Admin proxy cleared. INCOMETAX_PROXY_URL environment proxy is now used.'
+        : 'Admin proxy cleared. Income Tax requests now use direct egress.',
+    });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
+async function proxyTestRequest(proxy, urlText, options = {}) {
+  const target = new URL(urlText);
+  const headers = {
+    Accept: 'text/html,application/json,text/plain,*/*',
+    'User-Agent': USER_AGENT,
+  };
+  const timeoutMs = Number(options.timeoutMs) > 0
+    ? Number(options.timeoutMs) : 15_000;
+  if (options.fetchImpl) {
+    const res = await options.fetchImpl(urlText, {
+      method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs),
+    });
+    return {
+      status: res.status,
+      text: await res.text().catch(() => ''),
+      headers: {},
+    };
+  }
+  if (proxy.configured) {
+    return proxyRequest(proxy, target, {
+      method: 'GET',
+      path: `${target.pathname || '/'}${target.search || ''}`,
+      headers,
+      timeoutMs,
+    });
+  }
+  const res = await fetch(urlText, {
+    method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs),
+  });
+  return { status: res.status, text: await res.text().catch(() => ''), headers: {} };
+}
+
+// Test the entered proxy (without saving it), else the Admin-saved proxy,
+// else the environment proxy/direct route. Checks the Income Tax homepage
+// first, then best-effort exit IP/country through the same route.
+export async function incometaxAdminTestProxy(body, options = {}) {
+  let state = emptyState();
+  try {
+    ({ state } = await loadState(options));
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+  const entered = String(body?.proxy_url ?? body?.proxyUrl ?? body?.proxy ?? '').trim();
+  const proxy = entered
+    ? proxyConfigFromRaw(entered, 'entered')
+    : incometaxProxyConfig(options, state);
+  const transport = {
+    mode: proxy.mode, configured: proxy.configured, valid: proxy.valid,
+    source: proxy.source, protocol: proxy.protocol, host: proxy.host, port: proxy.port,
+    has_stored_proxy: Boolean(state.proxyUrl),
+  };
+  if (proxy.configured && !proxy.valid) {
+    return adminResult(400, {
+      ...statusPayload(state, options),
+      ok: false, code: 'bad_request', transport,
+      error: 'Enter a valid proxy URL: socks5://user:pass@host:port, http://host:port, or host:port@user:pass.',
+      proxy_test: { ok: false, reachable: false, transport },
+    });
+  }
+  const targetUrl = `${baseUrl(options)}/`;
+  const started = Date.now();
+  try {
+    const target = await proxyTestRequest(proxy, targetUrl, options);
+    const latencyMs = Date.now() - started;
+    let exit = null;
+    let exitError = '';
+    try {
+      const geo = await proxyTestRequest(proxy, 'https://ipwho.is/', options);
+      const parsed = JSON.parse(geo.text || '{}');
+      if (parsed && parsed.success !== false && (parsed.ip || parsed.country)) {
+        exit = {
+          ip: typeof parsed.ip === 'string' ? parsed.ip : null,
+          country: typeof parsed.country === 'string' ? parsed.country : null,
+          country_code: typeof parsed.country_code === 'string' ? parsed.country_code : null,
+          city: typeof parsed.city === 'string' ? parsed.city : null,
+        };
+      } else {
+        exitError = upstreamMessage(parsed, `HTTP ${geo.status}`);
+      }
+    } catch (err) {
+      exitError = networkCause(err);
+    }
+    const reachable = target.status >= 200 && target.status < 500;
+    const route = proxy.configured
+      ? `${proxy.protocol} proxy ${proxy.host}:${proxy.port} (${proxy.source})`
+      : 'direct egress';
+    const message = reachable
+      ? `Income Tax reachable via ${route}: HTTP ${target.status} in ${latencyMs} ms${exit?.country ? `, exit ${exit.country}${exit.country_code ? ` (${exit.country_code})` : ''}${exit.ip ? ` ${exit.ip}` : ''}` : ''}.`
+      : `Income Tax answered via ${route} with HTTP ${target.status} in ${latencyMs} ms${exit?.country ? `, exit ${exit.country}` : ''}.`;
+    return adminResult(reachable ? 200 : 502, {
+      ...statusPayload(state, options),
+      ok: reachable,
+      transport,
+      message,
+      ...(reachable ? {} : { error: message, code: 'proxy_test_failed' }),
+      proxy_test: {
+        ok: reachable, reachable, target: targetUrl,
+        http_status: target.status, latency_ms: latencyMs,
+        transport, exit, exit_error: exitError || null,
+      },
+    });
+  } catch (err) {
+    const cause = networkCause(err);
+    const route = proxy.configured
+      ? `${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''} (${proxy.source})`
+      : 'direct egress';
+    const message = `Income Tax proxy test failed via ${route}, attempted ${new URL(targetUrl).hostname}:443${cause ? ` (${cause})` : ''}.`;
+    return adminResult(502, {
+      ...statusPayload(state, options),
+      ok: false, code: 'proxy_test_failed', transport,
+      error: message,
+      upstream: {
+        step: 'proxy test', status: 0, message: 'site unreachable',
+        cause, transport, attempted: `${new URL(targetUrl).hostname}:443`,
+      },
+      proxy_test: {
+        ok: false, reachable: false, target: targetUrl,
+        http_status: 0, latency_ms: Date.now() - started,
+        transport, exit: null, cause,
+      },
+    });
+  }
+}
+
 export async function incometaxAdminReset(options = {}) {
   try {
-    const store = requireStore(await resolveStore(options));
-    await store.deleteDoc(STATE_ID);
-    return adminResult(200, { ...statusPayload(emptyState(), options), reset: true });
+    const { store, state } = await loadState(options);
+    requireStore(store);
+    const kept = await saveState(store, normalizeState({ proxyUrl: state.proxyUrl }), options);
+    return adminResult(200, { ...statusPayload(kept, options), reset: true });
   } catch (err) {
     return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
   }

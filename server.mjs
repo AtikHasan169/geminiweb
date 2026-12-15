@@ -79,14 +79,17 @@ import {
   stopEpassportTokenWorker,
 } from './src/epassport.mjs';
 import {
+  incometaxAdminClearProxy,
   incometaxAdminLogin,
   incometaxAdminProfile,
   incometaxAdminProfiles,
   incometaxAdminResendOtp,
   incometaxAdminReset,
   incometaxAdminSaveCredentials,
+  incometaxAdminSaveProxy,
   incometaxAdminSeedRefreshToken,
   incometaxAdminStatus,
+  incometaxAdminTestProxy,
   incometaxAdminVerifyOtp,
   incometaxConfigured,
   incometaxMobileCheck,
@@ -110,6 +113,13 @@ import {
   devicesAdminUnbind,
   setDeviceLiveHooks,
 } from './src/devices.mjs';
+import {
+  FAMILY_CARD_SUBMISSION_MAX_BODY_BYTES,
+  familyCardSubmissionAdminRead,
+  familyCardSubmissionSave,
+  familyCardSubmissionsAdminExport,
+  familyCardSubmissionsAdminList,
+} from './src/family-card-submissions.mjs';
 import { createDeviceSocketHub } from './src/device-socket.mjs';
 import {
   GROUP_LIMITS,
@@ -528,6 +538,10 @@ const IDENTITY_LIMITS = {
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
+// Complete Family Card submission records are large and sensitive:
+// writes are per active device, decrypted Admin export is tighter.
+const FAMILY_CARD_SUBMISSION_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
+const FAMILY_CARD_EXPORT_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
 // Voice-message uploads are large-ish; listing/playback is cheap.
 const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
@@ -987,6 +1001,7 @@ async function route(req, res) {
     sendJson(res, status, payload, cors);
     return;
   }
+
   // -- Income Tax login session admin -------------------------------------
   // Status follows the other admin reads; anything presenting real
   // Income Tax credentials/tokens upstream requires an issued Admin
@@ -1021,6 +1036,8 @@ async function route(req, res) {
     '/api/admin/incometax/credentials',
     '/api/admin/incometax/seed',
     '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
+    '/api/admin/incometax/proxy', '/api/admin/incometax/proxy/test',
+    '/api/admin/incometax/proxy/clear',
   ].includes(pathname)) {
     if (!hasAdminSession(req)) {
       sendJson(res, 401, {
@@ -1042,7 +1059,7 @@ async function route(req, res) {
       return;
     }
     let body = {};
-    if (!pathname.endsWith('/reset') && !pathname.endsWith('/otp/resend')) {
+    if (!pathname.endsWith('/reset') && !pathname.endsWith('/otp/resend') && !pathname.endsWith('/proxy/clear')) {
       try {
         body = await readJson();
       } catch (err) {
@@ -1051,7 +1068,10 @@ async function route(req, res) {
         return;
       }
     }
-    const handler = pathname.endsWith('/login') ? incometaxAdminLogin
+    const handler = pathname.endsWith('/proxy/test') ? incometaxAdminTestProxy
+      : pathname.endsWith('/proxy/clear') ? () => incometaxAdminClearProxy()
+      : pathname.endsWith('/proxy') ? incometaxAdminSaveProxy
+      : pathname.endsWith('/login') ? incometaxAdminLogin
       : pathname.endsWith('/otp/resend') ? () => incometaxAdminResendOtp()
       : pathname.endsWith('/otp') ? incometaxAdminVerifyOtp
       : pathname.endsWith('/credentials') ? incometaxAdminSaveCredentials
@@ -1621,6 +1641,109 @@ async function route(req, res) {
       return;
     }
     sendError(res, 405, 'Method Not Allowed', {}, cors);
+    return;
+  }
+
+  // -- Family Card successful-submit records --------------------------------
+  // Write: active bookmarklet device token only (API key / Admin session
+  // do not substitute). Read/export: issued Admin session only. The
+  // service encrypts the complete payload before MongoDB storage.
+  if (method === 'POST' && pathname === '/api/family-card/submissions') {
+    if (!deviceToken) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'An active bookmarklet device token is required.',
+        code: 'device_required',
+      }, cors);
+      return;
+    }
+    const check = await deviceValidateToken(deviceToken);
+    if (!check.ok) {
+      const status = check.payload.code === 'store_unavailable' ? 503 : 403;
+      sendJson(res, status, check.payload, cors);
+      return;
+    }
+    const verdict = FAMILY_CARD_SUBMISSION_LIMIT.hit(
+      `device:${check.device?.id || 'unknown'}`,
+    );
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false,
+        error: 'Too many Family Card submission records. Wait a moment and try again.',
+        code: 'rate_limited',
+        retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (!contentType.startsWith('application/json')) {
+      sendJson(res, 415, {
+        ok: false,
+        error: 'Content-Type must be application/json.',
+        code: 'unsupported_media_type',
+      }, cors);
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonLimited(FAMILY_CARD_SUBMISSION_MAX_BODY_BYTES);
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, {
+        ok: false,
+        error: status === 413 ? 'Submitted family JSON exceeds the size limit.' : 'Invalid JSON body.',
+        code: status === 413 ? 'payload_too_large' : 'bad_request',
+      }, cors);
+      return;
+    }
+    const { status, payload } = await familyCardSubmissionSave(body, check.device);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  const adminFamilyCardSubmissionMatch = pathname.match(
+    /^\/api\/admin\/family-card\/submissions(?:\/(export|[^/]+))?$/,
+  );
+  if (adminFamilyCardSubmissionMatch
+    && ((method === 'GET' && !adminFamilyCardSubmissionMatch[1])
+      || (method === 'GET' && adminFamilyCardSubmissionMatch[1]))) {
+    if (authRequired && !hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Admin login session is required.',
+        code: 'admin_session_required',
+      }, cors);
+      return;
+    }
+    const action = adminFamilyCardSubmissionMatch[1];
+    if (!action) {
+      const { status, payload } = await familyCardSubmissionsAdminList(query);
+      sendJson(res, status, payload, cors);
+      return;
+    }
+    if (action === 'export') {
+      const verdict = FAMILY_CARD_EXPORT_LIMIT.hit(`admin:${clientIp(req)}`);
+      if (!verdict.allowed) {
+        sendJson(res, 429, {
+          ok: false,
+          error: 'Too many Family Card submission exports. Wait a moment and try again.',
+          code: 'rate_limited',
+          retry_after: verdict.retryAfter,
+        }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+        return;
+      }
+      const { status, payload } = await familyCardSubmissionsAdminExport(query);
+      sendJson(res, status, payload, {
+        ...cors,
+        ...(status === 200
+          ? { 'Content-Disposition': 'attachment; filename="family-card-submissions.json"' }
+          : {}),
+      });
+      return;
+    }
+    const { status, payload } = await familyCardSubmissionAdminRead(
+      decodeURIComponent(action),
+    );
+    sendJson(res, status, payload, cors);
     return;
   }
 
@@ -2413,6 +2536,8 @@ async function route(req, res) {
       '/api/admin/incometax/otp', '/api/admin/incometax/otp/resend',
       '/api/admin/incometax/credentials', '/api/admin/incometax/seed',
       '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
+      '/api/admin/incometax/proxy', '/api/admin/incometax/proxy/test',
+      '/api/admin/incometax/proxy/clear',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
@@ -2425,6 +2550,9 @@ async function route(req, res) {
       '/api/admin/chat/settings',
       '/api/admin/public', '/api/device/public',
       '/api/admin/dm', '/api/device/dm',
+      '/api/family-card/submissions',
+      '/api/admin/family-card/submissions',
+      '/api/admin/family-card/submissions/export',
     ]);
     if (knownPaths.has(pathname)
       || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind))?$/.test(pathname)
@@ -2432,6 +2560,7 @@ async function route(req, res) {
       || /^\/api\/device\/groups\/[^/]+(?:\/(?:voice-)?messages(?:\/.+)?)?$/.test(pathname)
       || /^\/api\/(?:admin|device)\/public\/messages(?:\/.+)?$/.test(pathname)
       || /^\/api\/(?:admin|device)\/dm\/[^/]+\/messages(?:\/.+)?$/.test(pathname)
+      || /^\/api\/admin\/family-card\/submissions\/[^/]+$/.test(pathname)
       || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {
