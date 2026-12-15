@@ -19,6 +19,8 @@ interface IncometaxStatus {
   otp_required?: boolean;
   login_ok?: boolean;
   message?: string;
+  upstream?: { step?: string; status?: number; message?: string; cause?: string } | null;
+  code?: string;
   error?: string;
   detail?: string;
 }
@@ -42,7 +44,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [otp, setOtp] = useState('');
   const [seed, setSeed] = useState('');
   const [busy, setBusy] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; raw?: unknown } | null>(null);
   const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -99,7 +101,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     if (res.status === 401) { onUnauthorized?.(); return null; }
     const data = (await res.json().catch(() => ({}))) as IncometaxStatus;
     if (!res.ok) {
-      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.' });
+      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.', raw: { http_status: res.status, code: data.code || null, error: data.error || data.detail || null, upstream: data.upstream || null } });
       void loadStatus();
       return null;
     }
@@ -249,6 +251,14 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           }`}
         >
           {feedback.text}
+          {feedback.raw != null && (
+            <details className="mt-2">
+              <summary className="cursor-pointer text-xs font-semibold">Raw error</summary>
+              <pre className="mt-2 max-h-[240px] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100 dark:bg-black/60">
+                {JSON.stringify(feedback.raw, null, 2)}
+              </pre>
+            </details>
+          )}
         </div>
       )}
 

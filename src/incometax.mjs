@@ -178,7 +178,14 @@ function statusPayload(state, options = {}) {
   };
 }
 
-async function upstreamPost(path, body, options = {}, accessToken = '') {
+function networkCause(err) {
+  const cause = err && err.cause ? err.cause : err;
+  const code = (cause && (cause.code || cause.name)) || '';
+  const message = (cause && cause.message) || (err && err.message) || '';
+  return [code, message].filter(Boolean).join(': ').slice(0, 300);
+}
+
+async function upstreamPost(path, body, options = {}, accessToken = '', step = 'request') {
   const fetchImpl = options.fetchImpl || fetch;
   let res;
   try {
@@ -195,8 +202,11 @@ async function upstreamPost(path, body, options = {}, accessToken = '') {
       body: JSON.stringify(body ?? {}),
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
-  } catch {
-    throw codedError(502, 'upstream_error', 'Income Tax site unreachable.');
+  } catch (err) {
+    const cause = networkCause(err);
+    throw Object.assign(codedError(502, 'upstream_error',
+      `Income Tax ${step} failed: site unreachable${cause ? ` (${cause})` : ''}.`),
+    { upstream: { step, status: 0, message: 'site unreachable', cause } });
   }
   const text = await res.text().catch(() => '');
   let payload = null;
@@ -264,7 +274,7 @@ async function attemptLogin(mobile, password, options = {}) {
     body.captcha = String(options.captchaAnswer);
     body.captchaAnswer = String(options.captchaAnswer);
   }
-  const { status, payload } = await upstreamPost(INCOMETAX_PATHS.login, body, options);
+  const { status, payload } = await upstreamPost(INCOMETAX_PATHS.login, body, options, '', 'login');
   const bundle = tokenBundle(payload);
   if (bundle) return { kind: 'tokens', bundle };
   const data = payload && typeof payload.data === 'object' && payload.data ? payload.data : {};
@@ -279,21 +289,24 @@ async function attemptLogin(mobile, password, options = {}) {
       message: otpMessage || upstreamMessage(payload, 'OTP sent. Enter the OTP to finish login.'),
     };
   }
-  const message = upstreamMessage(payload, `Income Tax login failed (HTTP ${status}).`);
-  const code = /captcha/i.test(message) ? 'captcha_required' : 'login_failed';
-  throw codedError(status === 401 || status === 403 ? 502 : 502, code,
+  const serverMessage = upstreamMessage(payload, 'no server message');
+  const code = /captcha/i.test(serverMessage) ? 'captcha_required' : 'login_failed';
+  throw Object.assign(codedError(502, code,
     code === 'captcha_required'
-      ? `Income Tax login needs a captcha (${message}). Log in in the browser and save the refresh token seed in Admin.`
-      : message);
+      ? `Income Tax login needs a captcha (HTTP ${status}: ${serverMessage}). Log in in the browser and save the refresh token seed in Admin.`
+      : `Income Tax login failed (HTTP ${status}: ${serverMessage}).`),
+  { upstream: { step: 'login', status, message: serverMessage } });
 }
 
 async function attemptRefresh(state, options = {}) {
   const { status, payload } = await upstreamPost(
-    INCOMETAX_PATHS.refresh, { refreshToken: state.refreshToken }, options);
+    INCOMETAX_PATHS.refresh, { refreshToken: state.refreshToken }, options, '', 'refresh');
   const bundle = tokenBundle(payload);
   if (bundle) return bundle;
-  throw codedError(502, 'refresh_failed',
-    upstreamMessage(payload, `Income Tax token refresh failed (HTTP ${status}).`));
+  const serverMessage = upstreamMessage(payload, 'no server message');
+  throw Object.assign(codedError(502, 'refresh_failed',
+    `Income Tax token refresh failed (HTTP ${status}: ${serverMessage}).`),
+  { upstream: { step: 'refresh', status, message: serverMessage } });
 }
 
 // Refresh (or re-login) under the Mongo lease. Returns fresh state.
@@ -480,7 +493,7 @@ export async function incometaxAdminLogin(body, options = {}) {
     } catch { /* status recording is best-effort */ }
     return adminResult(err.status || 502, {
       ok: false, error: err.message, code: err.code || 'login_failed',
-      needs_admin_login: true,
+      needs_admin_login: true, upstream: err.upstream || null,
     });
   }
 }
@@ -501,18 +514,20 @@ export async function incometaxAdminVerifyOtp(body, options = {}) {
       });
     }
     const { status, payload } = await upstreamPost(
-      INCOMETAX_PATHS.verifyOtp, { userName, otp }, options);
+      INCOMETAX_PATHS.verifyOtp, { userName, otp }, options, '', 'OTP verify');
     const bundle = tokenBundle(payload);
     if (!bundle) {
+      const serverMessage = upstreamMessage(payload, 'no server message');
       return adminResult(502, {
         ok: false, code: 'otp_failed', needs_admin_login: true,
-        error: upstreamMessage(payload, `Income Tax OTP verification failed (HTTP ${status}).`),
+        error: `Income Tax OTP verification failed (HTTP ${status}: ${serverMessage}).`,
+        upstream: { step: 'OTP verify', status, message: serverMessage },
       });
     }
     const saved = await saveState(store, applyBundle(state, bundle, options), options);
     return adminResult(200, { ...statusPayload(saved, options), login_ok: true });
   } catch (err) {
-    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed' });
+    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed', upstream: err.upstream || null });
   }
 }
 
@@ -528,11 +543,13 @@ export async function incometaxAdminResendOtp(options = {}) {
       });
     }
     const { status, payload } = await upstreamPost(
-      INCOMETAX_PATHS.resendOtp, { userName }, options);
+      INCOMETAX_PATHS.resendOtp, { userName }, options, '', 'OTP resend');
     if (status >= 400) {
+      const serverMessage = upstreamMessage(payload, 'no server message');
       return adminResult(502, {
         ok: false, code: 'otp_failed',
-        error: upstreamMessage(payload, `Income Tax OTP resend failed (HTTP ${status}).`),
+        error: `Income Tax OTP resend failed (HTTP ${status}: ${serverMessage}).`,
+        upstream: { step: 'OTP resend', status, message: serverMessage },
       });
     }
     return adminResult(200, {
@@ -540,7 +557,7 @@ export async function incometaxAdminResendOtp(options = {}) {
       message: upstreamMessage(payload, 'OTP resent.'),
     });
   } catch (err) {
-    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed' });
+    return adminResult(err.status || 502, { ok: false, error: err.message, code: err.code || 'otp_failed', upstream: err.upstream || null });
   }
 }
 
@@ -569,7 +586,7 @@ export async function incometaxAdminSeedRefreshToken(body, options = {}) {
   } catch (err) {
     return adminResult(err.status || 502, {
       ok: false, error: err.message, code: err.code || 'seed_failed',
-      needs_admin_login: true,
+      needs_admin_login: true, upstream: err.upstream || null,
     });
   }
 }
@@ -824,7 +841,7 @@ export async function incometaxMobileCheck(body, options = {}) {
   } catch { /* cache miss/failure falls through to upstream verify */ }
   let token = await incometaxAccessToken(options);
   let { status, payload } = await upstreamPost(
-    INCOMETAX_PATHS.verifyNidPhone, requestBody, options, token);
+    INCOMETAX_PATHS.verifyNidPhone, requestBody, options, token, 'verify');
   if (status === 401 || status === 403) {
     // Access token rejected despite a future expiry: renew once, retry once.
     const state = await renewSession({ ...options, forceRelogin: true }, { force: true });
@@ -884,13 +901,15 @@ export async function incometaxMobileCheck(body, options = {}) {
     return {
       success: false,
       belongs: false,
-      error: upstreamMessage(payload, 'NID and phone did not match.'),
+      error: `Income Tax verify failed (HTTP ${status}: ${upstreamMessage(payload, 'NID and phone did not match.')}).`,
+      upstream: { step: 'verify', status, message: upstreamMessage(payload, '') },
       source: 'income-tax',
       otp_sent: false,
     };
   }
-  throw codedError(502, 'upstream_error',
-    `Income Tax site returned an unexpected response (HTTP ${status}).`);
+  throw Object.assign(codedError(502, 'upstream_error',
+    `Income Tax verify returned an unexpected response (HTTP ${status}${payload ? '' : ', non-JSON body'}).`),
+  { upstream: { step: 'verify', status, message: upstreamMessage(payload, 'unexpected response') } });
 }
 
 // Background worker: refresh 30 s before expiry (site behaviour), on the

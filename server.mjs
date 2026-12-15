@@ -2364,6 +2364,7 @@ async function route(req, res) {
     } catch (err) {
       sendJson(res, errorStatus(err), {
         ok: false, error: errorDetail(err), code: err.code || 'upstream_error',
+        upstream: err.upstream || null,
       }, cors);
     }
     return;

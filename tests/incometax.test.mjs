@@ -316,3 +316,23 @@ test('successful verify saved encrypted in Mongo, dedupe + history, Admin read',
   assert.equal(one.payload.history[1].source, 'database');
   assert.equal(one.payload.checked_mobile, '+8801812345678');
 });
+
+test('upstream network failure shows step and cause, HTTP error shows status/message', async () => {
+  const store = memStore();
+  const down = async () => {
+    throw Object.assign(new TypeError('fetch failed'),
+      { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) });
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: down });
+  assert.match(out.payload.error, /login failed: site unreachable \(ECONNRESET: read ECONNRESET\)/);
+  assert.deepEqual(out.payload.upstream,
+    { step: 'login', status: 0, message: 'site unreachable', cause: 'ECONNRESET: read ECONNRESET' });
+  const http = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(503, { errorMessage: 'Service unavailable' }) });
+  assert.match(http.payload.error, /HTTP 503: Service unavailable/);
+  assert.equal(http.payload.upstream.step, 'login');
+  assert.equal(http.payload.upstream.status, 503);
+});
