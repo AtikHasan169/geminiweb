@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const serverSource = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+assert.equal(serverSource.includes('family-card-submissions'), false, 'held Family Card submissions backend stays out of deployed server');
 
 // Paths that must stay in knownPaths (wrong method -> 405, not 404).
 const KNOWN_PATHS = [
@@ -268,6 +269,7 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal((await call('GET', '/api/device/socket')).status, 405);
     assert.equal((await call('GET', '/api/ai/socket')).status, 405);
     assert.equal((await call('GET', '/api/generate')).status, 405);
+    assert.equal((await call('GET', '/api/family-card/submissions')).status, 404);
     // Identity guard answers before the 405 fallback anonymously;
     // past the guard the known path is 405.
     assert.equal((await call('GET', '/api/nid/mobile')).status, 401);
