@@ -28,11 +28,13 @@ import {
   decryptJsonBlob,
   encryptJsonBlob,
   getDocStore,
+  getMongoCollection,
   mongoConfigured,
   storageSecretsFromEnv,
 } from './mongo.mjs';
 
 const COLLECTION = 'incometax_session';
+const PROFILE_COLLECTION = 'incometax_profiles';
 const STATE_ID = 'active_session';
 const LEASE_ID = 'refresh_lease';
 const UPSTREAM_TIMEOUT_MS = 30_000;
@@ -592,6 +594,139 @@ export async function incometaxConfigured(options = {}) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Successful verify results saved in MongoDB (full profile + photo),
+// AES-256-GCM encrypted at rest. Lookup/dedupe by hashed nationalId/PIN/
+// mobile — no plaintext identifiers in indexes or document ids, nothing
+// logged. Admin-only read/history below.
+// ---------------------------------------------------------------------------
+function hashKey(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+let profileIndexesEnsured = false;
+async function profileStore(options = {}) {
+  if (options.profileStore) return options.profileStore;
+  if (options.store && options.storeIsProfileStore) return options.store;
+  const collection = await getMongoCollection(
+    PROFILE_COLLECTION, options.env || process.env, options);
+  if (!collection) return null;
+  if (!profileIndexesEnsured && typeof collection.createIndex === 'function') {
+    profileIndexesEnsured = true;
+    for (const field of ['nid_hash', 'pin_hash', 'mobile_hash', 'last_checked_at']) {
+      try { await collection.createIndex({ [field]: 1 }); } catch { /* index best-effort */ }
+    }
+  }
+  const { docStoreFromCollection } = await import('./mongo.mjs');
+  return docStoreFromCollection(collection);
+}
+
+async function saveVerifiedProfile(data, checkedMobile, options = {}) {
+  try {
+    const store = await profileStore(options);
+    if (!store) return false;
+    const secrets = storageSecretsFromEnv(options.env || process.env);
+    if (!secrets.length) return false;
+    const nationalId = typeof data.nationalId === 'string' ? data.nationalId : '';
+    const pin = typeof data.pin === 'string' ? data.pin : '';
+    const id = nationalId ? hashKey(`nid:${nationalId}`)
+      : pin ? hashKey(`pin:${pin}`)
+      : hashKey(`mobile:${checkedMobile}`);
+    const now = new Date(nowMs(options)).toISOString();
+    let existing = null;
+    const doc = await store.loadDoc(id);
+    if (doc && typeof doc.blob === 'string') {
+      for (const secret of secrets) {
+        try { existing = decryptJsonBlob(doc.blob, secret); break; } catch { /* next */ }
+      }
+    }
+    const history = Array.isArray(existing?.history) ? existing.history : [];
+    history.push({
+      at: now, mobile: checkedMobile, source: 'income-tax', otp_sent: true,
+    });
+    const record = {
+      profile: data,
+      checked_mobile: checkedMobile,
+      source: 'income-tax',
+      first_checked_at: existing?.first_checked_at || now,
+      last_checked_at: now,
+      check_count: (Number(existing?.check_count) || 0) + 1,
+      history: history.slice(-50),
+    };
+    await store.saveDoc(id, {
+      _id: id,
+      nid_hash: nationalId ? hashKey(`nid:${nationalId}`) : '',
+      pin_hash: pin ? hashKey(`pin:${pin}`) : '',
+      mobile_hash: hashKey(`mobile:${checkedMobile}`),
+      check_count: record.check_count,
+      first_checked_at: record.first_checked_at,
+      last_checked_at: now,
+      blob: encryptJsonBlob(record, secrets[0]),
+    });
+    return true;
+  } catch {
+    return false; // saving history must never fail the check itself
+  }
+}
+
+function decryptProfileDoc(doc, options = {}) {
+  if (!doc || typeof doc.blob !== 'string') return null;
+  for (const secret of storageSecretsFromEnv(options.env || process.env)) {
+    try { return decryptJsonBlob(doc.blob, secret); } catch { /* next */ }
+  }
+  return null;
+}
+
+export async function incometaxAdminProfiles(options = {}) {
+  try {
+    const collection = options.profileCollection
+      || await getMongoCollection(PROFILE_COLLECTION, options.env || process.env, options);
+    if (!collection) {
+      return adminResult(200, { ok: true, profiles: [], mongo_configured: false });
+    }
+    let docs = [];
+    if (typeof collection.find === 'function') {
+      docs = await collection.find({}).sort({ last_checked_at: -1 }).limit(100).toArray();
+    } else if (options.profileStore?.listDocs) {
+      docs = await options.profileStore.listDocs();
+    }
+    const profiles = docs.map((doc) => {
+      const record = decryptProfileDoc(doc, options);
+      const p = record?.profile || {};
+      return {
+        id: doc._id,
+        name: typeof p.name === 'string' ? p.name : '',
+        nameEn: typeof p.nameEn === 'string' ? p.nameEn : '',
+        checked_mobile: record?.checked_mobile || '',
+        check_count: record?.check_count || doc.check_count || 0,
+        first_checked_at: record?.first_checked_at || doc.first_checked_at || null,
+        last_checked_at: record?.last_checked_at || doc.last_checked_at || null,
+        has_photo: Boolean(p.photo),
+      };
+    });
+    return adminResult(200, { ok: true, profiles, mongo_configured: true });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
+export async function incometaxAdminProfile(id, options = {}) {
+  try {
+    const store = await profileStore(options);
+    if (!store || !/^[a-f0-9]{64}$/.test(String(id || ''))) {
+      return adminResult(404, { ok: false, code: 'not_found', error: 'Profile not found.' });
+    }
+    const record = decryptProfileDoc(await store.loadDoc(id), options);
+    if (!record) {
+      return adminResult(404, { ok: false, code: 'not_found', error: 'Profile not found.' });
+    }
+    return adminResult(200, { ok: true, id, ...record });
+  } catch (err) {
+    return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Mobile belongs-to via the new verify endpoint. Returns only the
 // minimal verdict — never the profile/photo/PIN/address payload.
@@ -625,6 +760,7 @@ export async function incometaxMobileCheck(body, options = {}) {
   if (payload && String(payload.status || '').toUpperCase() === 'SUCCESS' && data) {
     const name = (typeof data.name === 'string' && data.name.trim())
       || (typeof data.nameEn === 'string' && data.nameEn.trim()) || '';
+    await saveVerifiedProfile(data, `+88${mobileLocal}`, options);
     const result = {
       success: true,
       belongs: true,

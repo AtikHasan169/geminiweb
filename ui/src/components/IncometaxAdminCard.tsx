@@ -43,6 +43,8 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [seed, setSeed] = useState('');
   const [busy, setBusy] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
+  const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 1000);
@@ -67,7 +69,26 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     }
   }, [headers, onUnauthorized]);
 
-  useEffect(() => { void loadStatus(); }, [loadStatus]);
+  const loadProfiles = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/incometax/profiles', { headers: headers() });
+      if (res.status === 401) { onUnauthorized?.(); return; }
+      if (res.ok) {
+        const data = (await res.json()) as { profiles?: Array<Record<string, unknown>> };
+        setProfiles(data.profiles || []);
+      }
+    } catch { /* keep last list */ }
+  }, [headers, onUnauthorized]);
+
+  useEffect(() => { void loadStatus(); void loadProfiles(); }, [loadStatus, loadProfiles]);
+
+  async function viewProfile(id: string) {
+    try {
+      const res = await fetch(`/api/admin/incometax/profiles/${id}`, { headers: headers() });
+      if (res.status === 401) { onUnauthorized?.(); return; }
+      if (res.ok) setSelected((await res.json()) as Record<string, unknown>);
+    } catch { /* ignore */ }
+  }
 
   async function post(path: string, body: Record<string, unknown> | null, okText: string) {
     const res = await fetch(path, {
@@ -344,6 +365,69 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           {busy === 'seed' ? 'Verifying…' : 'Save Refresh Token Seed'}
         </button>
       </form>
+
+      <div className="mt-5 border-t border-slate-100 pt-5 dark:border-slate-800">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Saved Verify History ({profiles.length})
+          </h3>
+          <button type="button" onClick={() => void loadProfiles()} className={ghostBtn}>
+            Refresh
+          </button>
+        </div>
+        <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Every successful verify is saved encrypted in MongoDB with full profile and photo.
+        </p>
+        <div className="mt-3 space-y-2">
+          {profiles.map((item) => (
+            <button
+              key={String(item.id)}
+              type="button"
+              onClick={() => void viewProfile(String(item.id))}
+              className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left text-xs dark:border-slate-700 dark:bg-[#090D16]"
+            >
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {String(item.name || item.nameEn || 'Unknown')}
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">
+                {String(item.checked_mobile || '')} · checks {String(item.check_count || 0)}
+                {item.last_checked_at
+                  ? ` · ${new Date(String(item.last_checked_at)).toLocaleString()}` : ''}
+              </span>
+            </button>
+          ))}
+          {profiles.length === 0 && (
+            <p className="text-xs text-slate-500 dark:text-slate-400">No saved verify history yet.</p>
+          )}
+        </div>
+        {selected && (() => {
+          const profile = (selected.profile && typeof selected.profile === 'object'
+            ? selected.profile : {}) as Record<string, unknown>;
+          const photo = typeof profile.photo === 'string' ? profile.photo : '';
+          const raw = photo
+            ? { ...selected, profile: { ...profile, photo: '<base64 photo shown above>' } }
+            : selected;
+          return (
+            <div className="mt-4 space-y-3">
+              {photo && (
+                <img
+                  src={`data:image/jpeg;base64,${photo}`}
+                  alt={String(profile.nameEn || profile.name || 'Income Tax photo')}
+                  className="h-40 w-32 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+                />
+              )}
+              <details open className="group">
+                <summary className="cursor-pointer py-1 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                  Saved profile (raw)
+                </summary>
+                <pre className="mt-2 max-h-[360px] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100 dark:bg-black/60">
+                  {JSON.stringify(raw, null, 2)}
+                </pre>
+              </details>
+            </div>
+          );
+        })()}
+      </div>
     </section>
   );
 }

@@ -264,3 +264,42 @@ test('reset clears credentials and session', async () => {
   assert.equal(out.payload.configured, false);
   assert.equal(await tax.incometaxConfigured({ store, env: ENV }), false);
 });
+
+test('successful verify saved encrypted in Mongo, dedupe + history, Admin read', async () => {
+  const store = memStore();
+  const profileStore = memStore();
+  profileStore.listDocs = async () => [...profileStore.docs.values()];
+  await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+  const fetchImpl = async () => jsonRes(200, {
+    status: 'SUCCESS',
+    message: 'NID and phone verified successfully. OTP has been sent.',
+    data: {
+      name: 'SYNTHETIC PERSON', nameEn: 'SYNTHETIC PERSON',
+      nationalId: '123456789012', pin: '19901234567890123',
+      photo: 'base64photo', father: 'F', mother: 'M',
+      permanentAddress: { district: 'X' },
+    },
+  });
+  const opts = { store, profileStore, env: ENV, fetchImpl };
+  await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' }, opts);
+  await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' }, opts);
+  assert.equal(profileStore.docs.size, 1);
+  const doc = [...profileStore.docs.values()][0];
+  assert.equal(doc.check_count, 2);
+  assert.match(doc.nid_hash, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(doc).includes('123456789012'), false);
+  assert.equal(JSON.stringify(doc).includes('base64photo'), false);
+  const list = await tax.incometaxAdminProfiles(
+    { profileStore, profileCollection: { find: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [...profileStore.docs.values()] }) }) }) }, env: ENV });
+  assert.equal(list.payload.profiles.length, 1);
+  assert.equal(list.payload.profiles[0].check_count, 2);
+  assert.equal(list.payload.profiles[0].has_photo, true);
+  const one = await tax.incometaxAdminProfile(doc._id, { profileStore, env: ENV });
+  assert.equal(one.payload.profile.photo, 'base64photo');
+  assert.equal(one.payload.history.length, 2);
+  assert.equal(one.payload.checked_mobile, '+8801712345678');
+});

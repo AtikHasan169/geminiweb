@@ -80,6 +80,8 @@ import {
 } from './src/epassport.mjs';
 import {
   incometaxAdminLogin,
+  incometaxAdminProfile,
+  incometaxAdminProfiles,
   incometaxAdminResendOtp,
   incometaxAdminReset,
   incometaxAdminSaveCredentials,
@@ -995,13 +997,30 @@ async function route(req, res) {
     sendJson(res, status, payload, cors);
     return;
   }
+  if (method === 'GET' && (pathname === '/api/admin/incometax/profiles'
+    || /^\/api\/admin\/incometax\/profiles\/[a-f0-9]{64}$/.test(pathname))) {
+    if (!hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Income Tax profiles require an Admin login session.',
+        code: 'unauthorized',
+        detail: 'Income Tax profiles require an Admin login session.',
+      }, cors);
+      return;
+    }
+    const { status, payload } = pathname === '/api/admin/incometax/profiles'
+      ? await incometaxAdminProfiles()
+      : await incometaxAdminProfile(pathname.split('/').pop());
+    sendJson(res, status, payload, cors);
+    return;
+  }
   if (method === 'POST' && [
     '/api/admin/incometax/login',
     '/api/admin/incometax/otp',
     '/api/admin/incometax/otp/resend',
     '/api/admin/incometax/credentials',
     '/api/admin/incometax/seed',
-    '/api/admin/incometax/reset',
+    '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
   ].includes(pathname)) {
     if (!hasAdminSession(req)) {
       sendJson(res, 401, {
@@ -2392,7 +2411,7 @@ async function route(req, res) {
       '/api/admin/incometax', '/api/admin/incometax/login',
       '/api/admin/incometax/otp', '/api/admin/incometax/otp/resend',
       '/api/admin/incometax/credentials', '/api/admin/incometax/seed',
-      '/api/admin/incometax/reset',
+      '/api/admin/incometax/reset', '/api/admin/incometax/profiles',
       '/api/generate', '/api/generate/fast', '/v1/chat/completions',
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
