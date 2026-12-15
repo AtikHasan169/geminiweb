@@ -277,29 +277,42 @@ test('successful verify saved encrypted in Mongo, dedupe + history, Admin read',
     message: 'NID and phone verified successfully. OTP has been sent.',
     data: {
       name: 'SYNTHETIC PERSON', nameEn: 'SYNTHETIC PERSON',
+      dateOfBirth: '1990-01-15',
       nationalId: '123456789012', pin: '19901234567890123',
       photo: 'base64photo', father: 'F', mother: 'M',
       permanentAddress: { district: 'X' },
     },
   });
   const opts = { store, profileStore, env: ENV, fetchImpl };
-  await tax.incometaxMobileCheck(
+  const first = await tax.incometaxMobileCheck(
     { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' }, opts);
-  await tax.incometaxMobileCheck(
-    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' }, opts);
+  assert.equal(first.source, 'income-tax');
+  assert.equal(first.otp_sent, true);
+  // Same NID+DOB+mobile: MongoDB answer, no upstream call, no OTP.
+  const cached = await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' },
+    { ...opts, fetchImpl: async () => { throw new Error('must not call upstream'); } });
+  assert.equal(cached.source, 'database');
+  assert.equal(cached.cached, true);
+  assert.equal(cached.otp_sent, false);
+  // Different mobile: upstream verify again, same record updated.
+  const other = await tax.incometaxMobileCheck(
+    { nid: '123456789012', dob: '1990-01-15', mobile: '01812345678' }, opts);
+  assert.equal(other.source, 'income-tax');
   assert.equal(profileStore.docs.size, 1);
   const doc = [...profileStore.docs.values()][0];
-  assert.equal(doc.check_count, 2);
+  assert.equal(doc.check_count, 3);
   assert.match(doc.nid_hash, /^[a-f0-9]{64}$/);
   assert.equal(JSON.stringify(doc).includes('123456789012'), false);
   assert.equal(JSON.stringify(doc).includes('base64photo'), false);
   const list = await tax.incometaxAdminProfiles(
     { profileStore, profileCollection: { find: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [...profileStore.docs.values()] }) }) }) }, env: ENV });
   assert.equal(list.payload.profiles.length, 1);
-  assert.equal(list.payload.profiles[0].check_count, 2);
+  assert.equal(list.payload.profiles[0].check_count, 3);
   assert.equal(list.payload.profiles[0].has_photo, true);
   const one = await tax.incometaxAdminProfile(doc._id, { profileStore, env: ENV });
   assert.equal(one.payload.profile.photo, 'base64photo');
-  assert.equal(one.payload.history.length, 2);
-  assert.equal(one.payload.checked_mobile, '+8801712345678');
+  assert.equal(one.payload.history.length, 3);
+  assert.equal(one.payload.history[1].source, 'database');
+  assert.equal(one.payload.checked_mobile, '+8801812345678');
 });

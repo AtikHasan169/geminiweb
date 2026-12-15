@@ -203,7 +203,7 @@ test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () =
   // Number Belongs To is Income Tax only.
   assert.doesNotMatch(card, /fallback|recaptcha/i);
   assert.match(card, /Checking Income Tax/);
-  assert.match(card, /\['Source', 'Income Tax'\]/);
+  assert.match(card, /\['Source', data\.cached === true \? 'Database \(saved, no OTP\)' : 'Income Tax'\]/);
   // Bangla digits normalize to English in every NID/BRN input before
   // length validation (e-Passport, captcha, mobile, benefit).
   assert.match(card, /function cleanIdentityNumber/);

@@ -622,6 +622,28 @@ async function profileStore(options = {}) {
   return docStoreFromCollection(collection);
 }
 
+async function findProfileDoc(nid, options = {}) {
+  const hashes = [hashKey(`nid:${nid}`), hashKey(`pin:${nid}`)];
+  const collection = options.profileCollection
+    || await getMongoCollection(PROFILE_COLLECTION, options.env || process.env, options)
+      .catch(() => null);
+  if (collection && typeof collection.findOne === 'function') {
+    return collection.findOne({ $or: [
+      { _id: hashes[0] }, { nid_hash: hashes[0] }, { pin_hash: hashes[1] },
+    ] });
+  }
+  const store = options.profileStore;
+  if (store?.listDocs) {
+    const docs = await store.listDocs();
+    return docs.find((d) => hashes.includes(d._id)
+      || d.nid_hash === hashes[0] || d.pin_hash === hashes[1]) || null;
+  }
+  if (store) {
+    return (await store.loadDoc(hashes[0])) || (await store.loadDoc(hashes[1]));
+  }
+  return null;
+}
+
 async function saveVerifiedProfile(data, checkedMobile, options = {}) {
   try {
     const store = await profileStore(options);
@@ -630,12 +652,19 @@ async function saveVerifiedProfile(data, checkedMobile, options = {}) {
     if (!secrets.length) return false;
     const nationalId = typeof data.nationalId === 'string' ? data.nationalId : '';
     const pin = typeof data.pin === 'string' ? data.pin : '';
-    const id = nationalId ? hashKey(`nid:${nationalId}`)
+    let id = nationalId ? hashKey(`nid:${nationalId}`)
       : pin ? hashKey(`pin:${pin}`)
       : hashKey(`mobile:${checkedMobile}`);
     const now = new Date(nowMs(options)).toISOString();
     let existing = null;
-    const doc = await store.loadDoc(id);
+    // Dedupe across ID formats: a record first saved under the 17-digit
+    // PIN must update in place when later verified by 10-digit NID.
+    let doc = await store.loadDoc(id);
+    if (!doc && (nationalId || pin)) {
+      doc = await findProfileDoc(nationalId || pin, options)
+        || (pin && nationalId ? await findProfileDoc(pin, options) : null);
+      if (doc) id = doc._id;
+    }
     if (doc && typeof doc.blob === 'string') {
       for (const secret of secrets) {
         try { existing = decryptJsonBlob(doc.blob, secret); break; } catch { /* next */ }
@@ -746,6 +775,53 @@ export async function incometaxMobileCheck(body, options = {}) {
     nidDateOfBirth: dob,
     mobileNumber: `+88${mobileLocal}`,
   };
+  // Exact NID + DOB + checked-mobile match already saved: answer from
+  // MongoDB directly — no upstream call, no OTP. Count/last-checked
+  // still update on the same record.
+  try {
+    const cachedDoc = await findProfileDoc(nid, options);
+    const cached = cachedDoc ? decryptProfileDoc(cachedDoc, options) : null;
+    const profile = cached?.profile || {};
+    const mobiles = new Set([
+      cached?.checked_mobile || '',
+      ...(Array.isArray(cached?.history)
+        ? cached.history.map((h) => h.mobile || '') : []),
+    ]);
+    if (cached && String(profile.dateOfBirth || '') === dob
+      && mobiles.has(requestBody.mobileNumber)) {
+      const store = await profileStore(options);
+      const secrets = storageSecretsFromEnv(options.env || process.env);
+      const now = new Date(nowMs(options)).toISOString();
+      const updated = {
+        ...cached,
+        last_checked_at: now,
+        check_count: (Number(cached.check_count) || 0) + 1,
+        history: [...(Array.isArray(cached.history) ? cached.history : []),
+          { at: now, mobile: requestBody.mobileNumber, source: 'database', otp_sent: false }]
+          .slice(-50),
+      };
+      if (store && secrets.length) {
+        await store.saveDoc(cachedDoc._id, {
+          ...cachedDoc,
+          check_count: updated.check_count,
+          last_checked_at: now,
+          blob: encryptJsonBlob(updated, secrets[0]),
+        }).catch(() => {});
+      }
+      const name = (typeof profile.name === 'string' && profile.name.trim())
+        || (typeof profile.nameEn === 'string' && profile.nameEn.trim()) || '';
+      const result = {
+        success: true,
+        belongs: true,
+        name: name.replace(/\s+/g, ' ').trim(),
+        source: 'database',
+        cached: true,
+        otp_sent: false,
+      };
+      if (options.includeProfile) result.profile = profile;
+      return result;
+    }
+  } catch { /* cache miss/failure falls through to upstream verify */ }
   let token = await incometaxAccessToken(options);
   let { status, payload } = await upstreamPost(
     INCOMETAX_PATHS.verifyNidPhone, requestBody, options, token);

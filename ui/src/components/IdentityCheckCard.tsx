@@ -518,7 +518,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
             )}
             <ResultPanel ok={ok} title={title}
               rows={[
-                ['Source', 'Income Tax'],
+                ['Source', data.cached === true ? 'Database (saved, no OTP)' : 'Income Tax'],
                 ['Name', str(profile.name) || str(data.name)],
                 ['Name (English)', str(profile.nameEn)],
                 ['Father', str(profile.father)],
