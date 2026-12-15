@@ -511,7 +511,9 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
               <img
                 src={`data:image/jpeg;base64,${photo}`}
                 alt={str(profile.nameEn) || str(data.name) || 'Income Tax photo'}
-                className="h-40 w-32 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+                width={128}
+                height={160}
+                className="h-40 w-32 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
               />
             )}
             <ResultPanel ok={ok} title={title}

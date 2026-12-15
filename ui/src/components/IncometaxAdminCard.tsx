@@ -204,9 +204,9 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     'min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100';
   const labelClass = 'mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300';
   const primaryBtn =
-    'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50';
+    'inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50';
   const ghostBtn =
-    'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800';
+    'inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50';
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
@@ -226,7 +226,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
             </p>
           </div>
         </div>
-        <div className="flex max-w-full items-start gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs leading-relaxed font-medium break-words text-slate-600 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300">
+        <div className="flex max-w-full items-start gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs leading-relaxed font-medium break-words tabular-nums text-slate-600 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300">
           <ShieldCheck
             className={`h-4 w-4 shrink-0 ${status?.configured && !status?.needs_admin_login ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
           />
@@ -384,7 +384,8 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
               key={String(item.id)}
               type="button"
               onClick={() => void viewProfile(String(item.id))}
-              className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left text-xs dark:border-slate-700 dark:bg-[#090D16]"
+              aria-pressed={selected?.id === item.id}
+              className={`flex min-h-[44px] w-full flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 ${selected?.id === item.id ? 'border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/40' : 'border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-[#090D16]'}`}
             >
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {String(item.name || item.nameEn || 'Unknown')}
@@ -409,13 +410,39 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
             : selected;
           return (
             <div className="mt-4 space-y-3">
-              {photo && (
-                <img
-                  src={`data:image/jpeg;base64,${photo}`}
-                  alt={String(profile.nameEn || profile.name || 'Income Tax photo')}
-                  className="h-40 w-32 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
-                />
-              )}
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+                {photo && (
+                  <img
+                    src={`data:image/jpeg;base64,${photo}`}
+                    alt={String(profile.nameEn || profile.name || 'Income Tax photo')}
+                    width={128}
+                    height={160}
+                    className="h-40 w-32 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+                  />
+                )}
+                <dl className="grid flex-1 grid-cols-1 gap-x-6 gap-y-2 min-[480px]:grid-cols-2">
+                  {([
+                    ['Name', profile.name], ['Name (English)', profile.nameEn],
+                    ['Father', profile.father], ['Mother', profile.mother],
+                    ['Spouse', profile.spouse], ['Gender', profile.gender],
+                    ['Blood group', profile.bloodGroup], ['Date of birth', profile.dateOfBirth],
+                    ['National ID', profile.nationalId], ['PIN', profile.pin],
+                    ['Checked mobile', selected.checked_mobile],
+                    ['Checks', selected.check_count],
+                    ['First checked', selected.first_checked_at
+                      ? new Date(String(selected.first_checked_at)).toLocaleString() : ''],
+                    ['Last checked', selected.last_checked_at
+                      ? new Date(String(selected.last_checked_at)).toLocaleString() : ''],
+                  ] as Array<[string, unknown]>)
+                    .filter(([, v]) => v !== '' && v != null)
+                    .map(([label, value]) => (
+                      <div key={label} className="flex flex-col">
+                        <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{label}</dt>
+                        <dd className="break-words text-sm text-slate-900 dark:text-slate-100">{String(value)}</dd>
+                      </div>
+                    ))}
+                </dl>
+              </div>
               <details open className="group">
                 <summary className="cursor-pointer py-1 text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Saved profile (raw)
