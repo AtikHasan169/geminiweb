@@ -326,13 +326,27 @@ test('upstream network failure shows step and cause, HTTP error shows status/mes
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
     { store, env: ENV, fetchImpl: down });
-  assert.match(out.payload.error, /login failed: site unreachable \(ECONNRESET: read ECONNRESET\)/);
-  assert.deepEqual(out.payload.upstream,
-    { step: 'login', status: 0, message: 'site unreachable', cause: 'ECONNRESET: read ECONNRESET' });
+  assert.match(out.payload.error, /login failed: site unreachable via direct egress, attempted secure\.incometax\.gov\.bd:443 \(ECONNRESET: read ECONNRESET\)/);
+  assert.equal(out.payload.upstream.step, 'login');
+  assert.equal(out.payload.upstream.attempted, 'secure.incometax.gov.bd:443');
+  assert.equal(out.payload.upstream.transport.mode, 'direct');
   const http = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
     { store, env: ENV, fetchImpl: async () => jsonRes(503, { errorMessage: 'Service unavailable' }) });
   assert.match(http.payload.error, /HTTP 503: Service unavailable/);
   assert.equal(http.payload.upstream.step, 'login');
   assert.equal(http.payload.upstream.status, 503);
+});
+
+test('proxy config/status exact, credentials never returned', async () => {
+  const store = memStore();
+  const env = { ...ENV, INCOMETAX_PROXY_URL: 'socks5://user:secret@proxy.example:1080' };
+  assert.deepEqual(
+    (({ configured, mode, protocol, host, port, valid }) => ({ configured, mode, protocol, host, port, valid }))(tax.incometaxProxyConfig({ env })),
+    { configured: true, mode: 'proxy', protocol: 'socks5', host: 'proxy.example', port: 1080, valid: true });
+  const status = await tax.incometaxAdminStatus({ store, env });
+  assert.equal(status.payload.transport.mode, 'proxy');
+  assert.equal(JSON.stringify(status.payload).includes('secret'), false);
+  const bad = await tax.incometaxAdminStatus({ store, env: { ...ENV, INCOMETAX_PROXY_URL: 'ftp://x' } });
+  assert.equal(bad.payload.transport.valid, false);
 });

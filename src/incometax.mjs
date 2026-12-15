@@ -8,7 +8,7 @@
 //   POST /api/public-service/tin-application/individual/verify-nid-and-phone
 //        {nationalId, nidDateOfBirth, mobileNumber} + Bearer access token
 // Refresh answers data {accessToken, refreshToken, expiresAt, type}; the
-// site refreshes 30 s before expiry and so does the worker here.
+// site refreshes 30 s before expiry; server refreshes 5 min before.
 //
 // The login form also carries a captcha whose generate/validate endpoint
 // literal is not known yet, so no captcha endpoint is guessed: password
@@ -22,6 +22,10 @@
 // refresh tokens are persisted immediately, and a failed refresh falls
 // back to re-login with the stored number/password before giving up.
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
 import { TIN_BASE_URL } from './config.mjs';
 import { normalizeBanglaDigits } from './digits.mjs';
 import {
@@ -40,9 +44,9 @@ const LEASE_ID = 'refresh_lease';
 const UPSTREAM_TIMEOUT_MS = 30_000;
 // Access tokens live 90 minutes (Atik-confirmed); expiresAt from the
 // site is authoritative, 90 min is only the fallback when it is absent.
-// Refresh inside the last 2 minutes (site itself refreshes at 30 s).
+// Refresh inside the last 5 minutes for retry headroom.
 const ACCESS_TOKEN_LIFETIME_MS = 90 * 60_000;
-const REFRESH_MARGIN_MS = 120_000;
+const REFRESH_MARGIN_MS = 300_000;
 const WORKER_INTERVAL_MS = 20_000;
 const RELOGIN_BACKOFF_MS = 15 * 60_000;
 const USER_AGENT =
@@ -175,7 +179,158 @@ function statusPayload(state, options = {}) {
     otp_pending: Boolean(state.pendingOtpUserName),
     last_error: state.lastError || null,
     last_refresh_at: state.lastRefreshAt || null,
+    transport: proxyStatus(options),
   };
+}
+
+
+export function incometaxProxyConfig(options = {}) {
+  const env = options.env || process.env;
+  const raw = String(options.proxyUrl || env.INCOMETAX_PROXY_URL
+    || env.INCOMETAX_HTTPS_PROXY || env.HTTPS_PROXY || env.https_proxy || '').trim();
+  if (!raw) return { configured: false, mode: 'direct', protocol: null, host: null, port: null, valid: true };
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname) throw new Error('unsupported');
+    return {
+      configured: true, mode: 'proxy', valid: true,
+      protocol: url.protocol.replace(':', ''), host: url.hostname,
+      port: Number(url.port || (url.protocol === 'https:' ? 443 : url.protocol.startsWith('socks') ? 1080 : 8080)),
+      url,
+    };
+  } catch {
+    return { configured: true, mode: 'proxy', valid: false, protocol: null, host: null, port: null };
+  }
+}
+
+function proxyStatus(options = {}) {
+  const p = incometaxProxyConfig(options);
+  return {
+    mode: p.mode, configured: p.configured, valid: p.valid,
+    protocol: p.protocol, host: p.host, port: p.port,
+    env: 'INCOMETAX_PROXY_URL',
+    hint: p.configured
+      ? (p.valid ? 'Income Tax requests route through the configured proxy.' : 'INCOMETAX_PROXY_URL is invalid; use http://, https://, or socks5:// proxy URL.')
+      : 'Direct Railway egress. If secure.incometax.gov.bd times out, set INCOMETAX_PROXY_URL to a Bangladesh-reachable HTTP/HTTPS/SOCKS5 proxy.',
+  };
+}
+
+function tunnelSocket(proxy, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const fail = (e) => reject(Object.assign(e, { code: e.code || 'PROXY_CONNECT_FAILED' }));
+    const auth = proxy.url.username
+      ? Buffer.from(`${decodeURIComponent(proxy.url.username)}:${decodeURIComponent(proxy.url.password || '')}`).toString('base64') : '';
+    if (proxy.protocol.startsWith('socks')) {
+      const socket = net.connect(proxy.port, proxy.host);
+      socket.setTimeout(UPSTREAM_TIMEOUT_MS, () => socket.destroy(Object.assign(new Error('SOCKS proxy connect timeout'), { code: 'PROXY_TIMEOUT' })));
+      socket.once('error', fail);
+      socket.once('connect', () => {
+        socket.write(Buffer.from(auth ? [5, 2, 0, 2] : [5, 1, 0]));
+      });
+      let stage = 0; let buf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        try {
+          if (stage === 0) {
+            if (buf.length < 2) return;
+            if (buf[1] === 2) {
+              const u = Buffer.from(decodeURIComponent(proxy.url.username));
+              const pw = Buffer.from(decodeURIComponent(proxy.url.password || ''));
+              socket.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([pw.length]), pw]));
+              stage = 1; buf = buf.subarray(2); return;
+            }
+            if (buf[1] !== 0) throw new Error('SOCKS proxy rejected authentication method');
+            stage = 2; buf = buf.subarray(2);
+          }
+          if (stage === 1) {
+            if (buf.length < 2) return;
+            if (buf[1] !== 0) throw new Error('SOCKS proxy authentication failed');
+            stage = 2; buf = buf.subarray(2);
+          }
+          if (stage === 2) {
+            const host = Buffer.from(targetHost);
+            const port = Buffer.alloc(2); port.writeUInt16BE(targetPort);
+            socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, port]));
+            stage = 3; buf = Buffer.alloc(0); return;
+          }
+          if (stage === 3) {
+            if (buf.length < 4) return;
+            if (buf[1] !== 0) throw new Error(`SOCKS proxy CONNECT rejected (code ${buf[1]})`);
+            const atyp = buf[3];
+            const need = atyp === 1 ? 10 : atyp === 3 ? 5 + buf[4] + 2 : atyp === 4 ? 22 : 0;
+            if (!need || buf.length < need) return;
+            socket.removeAllListeners('data'); socket.setTimeout(0);
+            const rest = buf.subarray(need);
+            if (rest.length) socket.unshift(rest);
+            resolve(socket);
+          }
+        } catch (e) { socket.destroy(); fail(e); }
+      });
+      return;
+    }
+    const connect = () => {
+      const req = http.request({
+        host: proxy.host, port: proxy.port, method: 'CONNECT',
+        path: `${targetHost}:${targetPort}`,
+        headers: { Host: `${targetHost}:${targetPort}`, ...(auth ? { 'Proxy-Authorization': `Basic ${auth}` } : {}) },
+        timeout: UPSTREAM_TIMEOUT_MS,
+      });
+      req.once('connect', (res, socket, head) => {
+        if (res.statusCode !== 200) { socket.destroy(); fail(Object.assign(new Error(`HTTP proxy CONNECT failed with HTTP ${res.statusCode}`), { code: 'PROXY_CONNECT_FAILED' })); return; }
+        if (head?.length) socket.unshift(head);
+        resolve(socket);
+      });
+      req.once('timeout', () => req.destroy(Object.assign(new Error('HTTP proxy CONNECT timeout'), { code: 'PROXY_TIMEOUT' })));
+      req.once('error', fail);
+      req.end();
+    };
+    if (proxy.protocol === 'https') {
+      // HTTPS proxy: TLS to proxy, then CONNECT over it via raw write.
+      const socket = tls.connect({ host: proxy.host, port: proxy.port, servername: proxy.host, timeout: UPSTREAM_TIMEOUT_MS });
+      socket.once('error', fail);
+      socket.once('secureConnect', () => {
+        socket.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth ? `Proxy-Authorization: Basic ${auth}\r\n` : ''}\r\n`);
+        let buf = Buffer.alloc(0);
+        socket.on('data', (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          const end = buf.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          const head = buf.subarray(0, end).toString('latin1');
+          if (!/^HTTP\/1\.[01] 200\b/.test(head)) { socket.destroy(); fail(Object.assign(new Error(`HTTPS proxy CONNECT failed: ${head.split('\r\n')[0]}`), { code: 'PROXY_CONNECT_FAILED' })); return; }
+          socket.removeAllListeners('data'); socket.setTimeout(0);
+          const rest = buf.subarray(end + 4);
+          if (rest.length) socket.unshift(rest);
+          resolve(socket);
+        });
+      });
+    } else connect();
+  });
+}
+
+async function proxyPost(proxy, target, path, bodyText, headers) {
+  const targetPort = Number(target.port || 443);
+  const raw = await tunnelSocket(proxy, target.hostname, targetPort);
+  const socket = tls.connect({ socket: raw, servername: target.hostname });
+  await new Promise((resolve, reject) => {
+    socket.once('secureConnect', resolve);
+    socket.once('error', reject);
+    socket.setTimeout(UPSTREAM_TIMEOUT_MS, () => socket.destroy(Object.assign(new Error('Income Tax TLS timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
+  });
+  socket.setTimeout(0);
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      host: target.hostname, port: targetPort, path, method: 'POST',
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(bodyText) },
+      agent: false, createConnection: () => socket, timeout: UPSTREAM_TIMEOUT_MS,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.once('timeout', () => req.destroy(Object.assign(new Error('Income Tax request timeout through proxy'), { code: 'PROXY_TIMEOUT' })));
+    req.once('error', reject);
+    req.end(bodyText);
+  });
 }
 
 function networkCause(err) {
@@ -186,32 +341,44 @@ function networkCause(err) {
 }
 
 async function upstreamPost(path, body, options = {}, accessToken = '', step = 'request') {
-  const fetchImpl = options.fetchImpl || fetch;
-  let res;
+  const target = new URL(baseUrl(options));
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/plain, */*',
+    Origin: baseUrl(options),
+    Referer: `${baseUrl(options)}/`,
+    'User-Agent': USER_AGENT,
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+  };
+  const bodyText = JSON.stringify(body ?? {});
+  const proxy = options.fetchImpl ? { configured: false, mode: 'direct', valid: true } : incometaxProxyConfig(options);
+  let status; let text;
   try {
-    res = await fetchImpl(`${baseUrl(options)}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/plain, */*',
-        Origin: baseUrl(options),
-        Referer: `${baseUrl(options)}/`,
-        'User-Agent': USER_AGENT,
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      },
-      body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
+    if (proxy.configured && !proxy.valid) {
+      throw Object.assign(new Error('INCOMETAX_PROXY_URL is invalid; use http://, https://, or socks5:// proxy URL'), { code: 'PROXY_CONFIG_INVALID' });
+    }
+    if (proxy.configured) {
+      ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers));
+    } else {
+      const fetchImpl = options.fetchImpl || fetch;
+      const res = await fetchImpl(`${baseUrl(options)}${path}`, {
+        method: 'POST', headers, body: bodyText,
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+      status = res.status;
+      text = await res.text().catch(() => '');
+    }
   } catch (err) {
     const cause = networkCause(err);
+    const route = proxy.configured
+      ? ` via ${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''}` : ' via direct egress';
     throw Object.assign(codedError(502, 'upstream_error',
-      `Income Tax ${step} failed: site unreachable${cause ? ` (${cause})` : ''}.`),
-    { upstream: { step, status: 0, message: 'site unreachable', cause } });
+      `Income Tax ${step} failed: site unreachable${route}, attempted ${target.hostname}:${target.port || 443}${cause ? ` (${cause})` : ''}.`),
+    { upstream: { step, status: 0, message: 'site unreachable', cause, transport: proxyStatus(options), attempted: `${target.hostname}:${target.port || 443}` } });
   }
-  const text = await res.text().catch(() => '');
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
-  return { status: res.status, payload, text };
+  return { status, payload, text };
 }
 
 function upstreamMessage(payload, fallback) {
@@ -725,6 +892,8 @@ function decryptProfileDoc(doc, options = {}) {
 }
 
 export async function incometaxAdminProfiles(options = {}) {
+  const query = String(options.query || '').trim().toLowerCase();
+  const queryDigits = query.replace(/\D+/g, '');
   try {
     const collection = options.profileCollection
       || await getMongoCollection(PROFILE_COLLECTION, options.env || process.env, options);
@@ -749,8 +918,14 @@ export async function incometaxAdminProfiles(options = {}) {
         first_checked_at: record?.first_checked_at || doc.first_checked_at || null,
         last_checked_at: record?.last_checked_at || doc.last_checked_at || null,
         has_photo: Boolean(p.photo),
+        national_id_masked: p.nationalId ? `••••${String(p.nationalId).slice(-4)}` : '',
+        pin_masked: p.pin ? `••••${String(p.pin).slice(-4)}` : '',
+        _search: [p.name, p.nameEn, p.nationalId, p.pin, record?.checked_mobile]
+          .filter(Boolean).join(' ').toLowerCase(),
       };
-    });
+    }).filter((item) => !query || item._search.includes(query)
+      || (queryDigits && item._search.replace(/\D+/g, '').includes(queryDigits)))
+      .map(({ _search, ...item }) => item);
     return adminResult(200, { ok: true, profiles, mongo_configured: true });
   } catch (err) {
     return adminResult(err.status || 500, { ok: false, error: err.message, code: err.code || 'error' });
@@ -912,7 +1087,7 @@ export async function incometaxMobileCheck(body, options = {}) {
   { upstream: { step: 'verify', status, message: upstreamMessage(payload, 'unexpected response') } });
 }
 
-// Background worker: refresh 30 s before expiry (site behaviour), on the
+// Background worker: refresh 5 min before expiry, on the
 // same lease as checks so rotation never doubles. Failures are recorded
 // in state; re-login backoff prevents hammering a captcha/OTP wall.
 let workerTimer = null;
@@ -925,8 +1100,9 @@ export function startIncometaxTokenWorker(options = {}) {
     workerRunning = true;
     try {
       const { state, present } = await loadState(options);
-      if (!present || !state.refreshToken) return;
-      if (expiryMs(state) - nowMs(options) <= REFRESH_MARGIN_MS + WORKER_INTERVAL_MS) {
+      if (!present || (!state.refreshToken && !(state.mobile && state.password))) return;
+      if (!accessUsable(state, options)
+        || expiryMs(state) - nowMs(options) <= REFRESH_MARGIN_MS + WORKER_INTERVAL_MS) {
         await renewSession(options);
       }
     } catch { /* recorded in state; next tick retries within backoff */ } finally {

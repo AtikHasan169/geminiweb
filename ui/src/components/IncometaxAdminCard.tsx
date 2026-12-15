@@ -20,6 +20,7 @@ interface IncometaxStatus {
   login_ok?: boolean;
   message?: string;
   upstream?: { step?: string; status?: number; message?: string; cause?: string } | null;
+  transport?: { mode?: string; configured?: boolean; valid?: boolean; protocol?: string | null; host?: string | null; port?: number | null; hint?: string };
   code?: string;
   error?: string;
   detail?: string;
@@ -32,7 +33,7 @@ interface IncometaxAdminCardProps {
 
 // Income Tax (eTIN) login session for the Number Belongs To check.
 // Number + password are stored only encrypted in MongoDB and never shown
-// again; the server refreshes the token 30 s before expiry and re-logs in
+// again; the server refreshes the token 5 min before expiry and re-logs in
 // with the stored number/password if refresh fails. If the site demands
 // captcha/OTP, status says exactly that and the refresh-token seed
 // (copied from the browser localStorage after a manual login) is the
@@ -47,6 +48,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; raw?: unknown } | null>(null);
   const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
+  const [profileQuery, setProfileQuery] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 1000);
@@ -73,14 +75,14 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
 
   const loadProfiles = useCallback(async () => {
     try {
-      const res = await fetch('/api/admin/incometax/profiles', { headers: headers() });
+      const res = await fetch(`/api/admin/incometax/profiles${profileQuery.trim() ? `?q=${encodeURIComponent(profileQuery.trim())}` : ''}`, { headers: headers() });
       if (res.status === 401) { onUnauthorized?.(); return; }
       if (res.ok) {
         const data = (await res.json()) as { profiles?: Array<Record<string, unknown>> };
         setProfiles(data.profiles || []);
       }
     } catch { /* keep last list */ }
-  }, [headers, onUnauthorized]);
+  }, [headers, onUnauthorized, profileQuery]);
 
   useEffect(() => { void loadStatus(); void loadProfiles(); }, [loadStatus, loadProfiles]);
 
@@ -192,6 +194,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           ? `last refresh ${new Date(status.last_refresh_at).toLocaleTimeString()}`
           : 'last refresh: —',
         status.needs_admin_login ? 'needs Admin login' : 'auto-refresh on',
+        status.transport?.configured ? `transport: ${status.transport.protocol || 'invalid'} proxy ${status.transport.host || ''}:${status.transport.port || ''}` : 'transport: direct',
       ].join(' · ');
 
   const warning = !status
@@ -222,7 +225,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
               Income Tax (Number Belongs To)
             </h2>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              Log in with mobile number + password. Tokens refresh automatically 30 s before
+              Log in with mobile number + password. Tokens refresh automatically 5 min before
               expiry; if refresh fails the server re-logs in with the saved number/password.
               Credentials are stored only encrypted in MongoDB, never shown again.
             </p>
@@ -388,6 +391,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
         <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
           Every successful verify is saved encrypted in MongoDB with full profile and photo.
         </p>
+        <input aria-label="Search saved Income Tax data" value={profileQuery} onChange={(e) => setProfileQuery(e.target.value)} placeholder="Search name, NID, PIN or mobile…" className={`${inputClass} mt-3`} />
         <div className="mt-3 space-y-2">
           {profiles.map((item) => (
             <button
@@ -401,7 +405,7 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
                 {String(item.name || item.nameEn || 'Unknown')}
               </span>
               <span className="font-mono text-slate-500 dark:text-slate-400">
-                {String(item.checked_mobile || '')} · checks {String(item.check_count || 0)}
+                {String(item.national_id_masked || item.pin_masked || '')} · {String(item.checked_mobile || '')} · checks {String(item.check_count || 0)}
                 {item.last_checked_at
                   ? ` · ${new Date(String(item.last_checked_at)).toLocaleString()}` : ''}
               </span>
@@ -453,6 +457,13 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
                     ))}
                 </dl>
               </div>
+              {(['permanentAddress', 'presentAddress'] as const).map((key) => {
+                const a = profile[key] && typeof profile[key] === 'object' ? profile[key] as Record<string, unknown> : null;
+                if (!a) return null;
+                const text = [a.homeOrHoldingNo, a.additionalVillageOrRoad, a.additionalMouzaOrMoholla, a.unionOrWard, a.wardForUnionPorishod ? `Ward ${String(a.wardForUnionPorishod)}` : '', a.upozila, a.postOffice, a.postalCode, a.district, a.division].map((v) => String(v || '')).filter((v) => v && v !== '-').join(', ');
+                return text ? <p key={key} className="text-sm text-slate-700 dark:text-slate-300"><b>{key === 'permanentAddress' ? 'Permanent address: ' : 'Present address: '}</b>{text}</p> : null;
+              })}
+              {photo && <a className={ghostBtn} href={`data:image/jpeg;base64,${photo}`} download="incometax-photo.jpg">Download photo</a>}
               <details open className="group">
                 <summary className="cursor-pointer py-1 text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Saved profile (raw)

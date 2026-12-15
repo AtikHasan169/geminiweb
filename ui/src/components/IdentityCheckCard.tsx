@@ -516,6 +516,7 @@ function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
                 className="h-40 w-32 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
               />
             )}
+            {photo && <a className={primaryBtnClass} href={`data:image/jpeg;base64,${photo}`} download="incometax-photo.jpg">Download photo</a>}
             <ResultPanel ok={ok} title={title}
               rows={[
                 ['Source', data.cached === true ? 'Database (saved, no OTP)' : 'Income Tax'],

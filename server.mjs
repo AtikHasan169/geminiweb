@@ -1009,7 +1009,7 @@ async function route(req, res) {
       return;
     }
     const { status, payload } = pathname === '/api/admin/incometax/profiles'
-      ? await incometaxAdminProfiles()
+      ? await incometaxAdminProfiles({ query: url.searchParams.get('q') || '' })
       : await incometaxAdminProfile(pathname.split('/').pop());
     sendJson(res, status, payload, cors);
     return;
