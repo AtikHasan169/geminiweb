@@ -68,6 +68,7 @@ import {
 } from './src/http.mjs';
 import { clientIp, createRateLimiter } from './src/rate-limit.mjs';
 import {
+  EPASSPORT_HCAPTCHA_SITEKEY,
   epassportAdminLogin,
   epassportAdminRemoveCredentials,
   epassportAdminReset,
@@ -75,6 +76,8 @@ import {
   epassportAdminSave,
   epassportAdminStatus,
   epassportNidCheck,
+  epassportPanelLogin,
+  epassportPanelSession,
   startEpassportTokenWorker,
   stopEpassportTokenWorker,
 } from './src/epassport.mjs';
@@ -531,6 +534,12 @@ const IDENTITY_LIMITS = {
 // e-Passport portal login from Admin: tight per-admin+IP limit, since
 // each attempt presents real portal credentials upstream.
 const EPASSPORT_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
+// Panel saved-credentials login: same tight budget, per authorized
+// actor (device id, or admin+IP) — each attempt presents the saved
+// portal credentials upstream. Session status is a cheap read with
+// its own budget so polling it never eats the check budget.
+const EPASSPORT_PANEL_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
+const EPASSPORT_SESSION_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 // Bulk proxy checker: each run tests up to 200 proxies from Railway, so
 // it gets its own small budget instead of eating Income Tax login tries.
@@ -589,6 +598,7 @@ async function route(req, res) {
   // either password sent directly, and activation keys alone get 401.
   const deviceToken = req.headers['x-device-token'];
   const identityPath = /^\/api\/(?:nid|brn)(?:\/|$)/.test(pathname);
+  let identityActor = null;
   const guardedPath = method === 'POST' && (
     pathname === '/api/generate' || pathname === '/api/generate/fast'
     || pathname === '/v1/chat/completions'
@@ -596,7 +606,6 @@ async function route(req, res) {
     || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
   );
   if (identityPath) {
-    let identityActor = null;
     if (hasAdminSession(req)) {
       identityActor = `admin:${clientIp(req)}`;
     } else {
@@ -616,6 +625,29 @@ async function route(req, res) {
         return;
       }
       identityActor = `device:${check.device?.id || 'unknown'}`;
+    }
+    // Panel e-Passport session/login: authorized by the identity guard
+    // above (Admin session or active device token), rate limited per
+    // actor before any credential is presented upstream.
+    if ((method === 'GET' && pathname === '/api/nid/epassport/session')
+      || (method === 'POST' && pathname === '/api/nid/epassport/login')) {
+      const isLogin = pathname.endsWith('/login');
+      const verdict = (isLogin ? EPASSPORT_PANEL_LOGIN_LIMIT : EPASSPORT_SESSION_LIMIT)
+        .hit(identityActor);
+      if (!verdict.allowed) {
+        sendJson(res, 429, {
+          ok: false,
+          error: isLogin
+            ? 'Too many e-Passport login attempts. Wait a few minutes and try again.'
+            : 'Too many e-Passport session checks. Wait a moment and try again.',
+          code: 'rate_limited',
+          retry_after: verdict.retryAfter,
+          ...(isLogin
+            ? { login_needed: true, sitekey: EPASSPORT_HCAPTCHA_SITEKEY }
+            : {}),
+        }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+        return;
+      }
     }
     const bucket = method === 'POST' ? identityLimitBucket(pathname) : null;
     if (bucket) {
@@ -2339,9 +2371,42 @@ async function route(req, res) {
     }
     return;
   }
+  // Panel e-Passport session: login_needed / sitekey / credentials_saved
+  // / verification_required for the shared portal session. Identity
+  // guard above (Admin session or active panel device token only) +
+  // per-actor rate limit; no username/phone/token detail is returned.
+  if (pathname === '/api/nid/epassport/session' && method === 'GET') {
+    const { status, payload } = await epassportPanelSession();
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  // Panel e-Passport login: {captcha_token, verification_code?} only,
+  // refreshing the shared session with the saved credentials. A
+  // username/password field is rejected, never accepted or logged.
+  if (pathname === '/api/nid/epassport/login' && method === 'POST') {
+    let body;
+    try {
+      body = await readJson();
+    } catch (err) {
+      const status = err && err.status === 413 ? 413 : 400;
+      sendJson(res, status, {
+        ok: false,
+        error: 'Invalid JSON body.',
+        code: 'bad_request',
+        login_needed: true,
+        sitekey: EPASSPORT_HCAPTCHA_SITEKEY,
+        verification_required: false,
+      }, cors);
+      return;
+    }
+    const { status, payload } = await epassportPanelLogin(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
   // e-Passport NID check: {nid, dob} or {nid, day, month, year}. Optional
   // x-epassport-key gate (panel check key, else EPASSPORT_CHECK_KEY);
-  // panel config + session state in MongoDB.
+  // panel config + session state in MongoDB. Failures a fresh login
+  // can fix carry login_needed:true + sitekey for the panel login.
   if (pathname === '/api/nid/epassport' && method === 'POST') {
     let body;
     try {
@@ -2443,7 +2508,9 @@ async function route(req, res) {
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
-      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport', '/api/nid/mobile', '/api/nid/benefit',
+      '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+      '/api/nid/epassport/session', '/api/nid/epassport/login',
+      '/api/nid/mobile', '/api/nid/benefit',
       '/api/device/activate', '/api/device/status', '/api/device/event',
       '/api/device/heartbeat', '/api/device/socket', '/api/ai/socket',
       '/api/admin/devices', '/api/admin/device-groups', '/api/device/groups',

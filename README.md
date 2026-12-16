@@ -24,10 +24,13 @@ whole point — the Python reimplementation's image path hangs.
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot (auth required), limits config, reset |
 | `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
 | `GET /api/nid/health`, `POST /api/nid/start\|guess\|validate`, `GET /api/brn/health`, `POST /api/brn/start\|guess\|validate` | NID/BRN identity check (Admin session or valid panel `x-device-token` only; stateless HMAC sessions, OCR via the wrapper itself) |
-| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate) |
+| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate; failures a fresh login can fix carry `login_needed: true` + `sitekey`) |
+| `GET /api/nid/epassport/session`, `POST /api/nid/epassport/login` | Panel shared-session status/login (Admin session or valid panel `x-device-token` only, rate limited per actor). Session returns only `configured`/`login_needed`/`sitekey`/`credentials_saved`/`verification_required`. Login body is exactly `{captcha_token, verification_code?}` and refreshes the shared session with the saved credentials only — a `username`/`password` field is rejected, never accepted, returned or logged; exact codes include `credentials_not_saved`, `verification_required`/`verification_invalid`, `captcha_failed`, `account_locked`, `login_failed` |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset`, `POST /api/admin/epassport/login`, `POST /api/admin/epassport/credentials[/remove]` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values). Login is Admin-session only + rate limited: username + password + hCaptcha token, fresh tokens saved to the session state. Saved login credentials are optional, always AES-256-GCM encrypted in MongoDB, and the password is never returned |
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
+| `POST /api/family-card/submissions` | Successful Family Card Submit record from the bookmarklet (active `x-device-token` only; complete family JSON + Family ID + official score, photo binary/data URLs and credential fields stripped, payload AES-256-GCM encrypted in MongoDB `family_card_submissions`, deduped by Family ID + device + bhata user) |
+| `GET /api/admin/family-card/submissions`, `GET /api/admin/family-card/submissions/:id`, `GET /api/admin/family-card/submissions/export` | Family Card submission records (issued Admin session only; list is metadata-only, read/export decrypt complete records, export capped at 100) |
 | `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
 | `POST /api/nid/benefit` | FC Bhata benefit check (`{type:"nid\|brn", id, dob}` dob YYYY-MM-DD; Admin session or valid panel `x-device-token` only; returns benefit/programme/applied verdict) |
 | `WS /api/ai/socket` | AI generation socket (first-message auth: API key / admin session, plus active device token from panel origins; HTTP generate remains the fallback) |
@@ -106,6 +109,10 @@ Configuration: in Railway, set only these variables for this route (see
   chain: `COOKIE_ENCRYPTION_SECRET` / `SESSION_SECRET` /
   `EPASSPORT_STATE_SECRET` / `APP_PASSWORD`); without any secret they
   are stored plain in your own MongoDB.
+  Family Card submission payloads are always encrypted with a
+  server-only secret (never the panel-held `APP_PASSWORD`) and the write
+  is refused when none is configured; optionally set
+  `FAMILY_CARD_SUBMISSION_SECRET` to give that collection its own secret.
 
 Everything else is set in the admin panel (Admin → e-Passport NID, or
 `GET/POST /api/admin/epassport` + `POST /api/admin/epassport/reset`,
@@ -138,6 +145,20 @@ phone/check key kept) and the background worker owns rotation from
 there. If hCaptcha restricts its sitekey to the e-Passport domain, the
 widget/login fails with a clear `captcha_failed` error and the manual
 refresh-token save below it remains the fallback.
+
+Authorized panel devices can refresh the same shared session without
+Admin: `GET /api/nid/epassport/session` reports `login_needed` (no
+usable/refreshable session), the public hCaptcha `sitekey`,
+`credentials_saved` and `verification_required`, and
+`POST /api/nid/epassport/login` with exactly
+`{captcha_token, verification_code?}` runs the same login with the
+saved credentials only (10 attempts per 10 minutes per device/admin;
+a `username`/`password` field is rejected outright). Without saved
+credentials it answers `409 credentials_not_saved` without calling
+the portal. Check failures a fresh login can fix (dead/uncertain
+refresh token, no session, access token rejected after a refresh)
+carry `login_needed: true` + `sitekey` so the panel can offer the
+captcha; other failures do not.
 
 `EPASSPORT_REFRESH_TOKEN`, `EPASSPORT_PHONE` and `EPASSPORT_CHECK_KEY`
 still work as env fallback: a non-empty panel value wins per-field, and
@@ -257,6 +278,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/identity.mjs` — NID/BRN start/guess/validate, AES-256-GCM encrypted session blobs, one OCR guess per session
 - `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
 - `src/devices.mjs` — activation-key device control + bhata progress/daily stats (MongoDB `bookmarklet_devices`)
+- `src/family-card-submissions.mjs` — encrypted complete successful-submit records + official score (MongoDB `family_card_submissions`)
 - `src/http.mjs` — small HTTP helpers, narrowed credentialed CORS
 - `src/rate-limit.mjs` — per-actor fixed-window limiter (identity/mobile/e-Passport)
 - `src/ai-socket.mjs` / `src/device-socket.mjs` — AI generation socket / live Admin Devices socket

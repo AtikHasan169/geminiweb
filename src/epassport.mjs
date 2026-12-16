@@ -52,7 +52,12 @@
 // The returned
 // access + refresh tokens replace the stored session (check draft id
 // preserved, panel refresh-token seed cleared), and the worker owns
-// rotation from there.
+// rotation from there. Authorized panel devices get the same shared
+// session through a saved-credentials-only login: the panel sends only
+// an hCaptcha token (plus an optional verification code), never a
+// username/password, and receives only login_needed / sitekey /
+// credentials_saved / verification_required state — no username,
+// password, phone, check key or token values.
 // Nothing here logs NIDs, DOBs, passwords, tokens or the phone number.
 import crypto from 'node:crypto';
 import { normalizeBanglaDigits } from './digits.mjs';
@@ -103,6 +108,17 @@ const TOKEN_WORKER_FAILURE_BACKOFF_MS = 15 * 60_000;
 
 function codedError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
+}
+
+// A failure a fresh portal login can fix (dead/uncertain refresh token,
+// no session at all, access token rejected even after a refresh, or an
+// undecryptable stored session the login replaces). The check route
+// surfaces these as login_needed:true + the public hCaptcha sitekey so
+// the panel can offer its saved-credentials login; failures a login
+// cannot fix (bad input, check key, phone/MongoDB/config problems,
+// draft limit, queue busy) are never tagged.
+function loginNeededError(status, code, message, extra = {}) {
+  return Object.assign(codedError(status, code, message), { loginNeeded: true }, extra);
 }
 
 function errorPayload(status, code, message) {
@@ -243,12 +259,12 @@ export function decodeStateDoc(doc, secret) {
   if (!doc || typeof doc !== 'object') return normalizeState(null);
   if (typeof doc.blob === 'string' && doc.blob) {
     if (!secret) {
-      throw codedError(500, 'not_configured', 'e-Passport check not configured (EPASSPORT_STATE_SECRET is required to read the stored session).');
+      throw loginNeededError(500, 'not_configured', 'e-Passport check not configured (EPASSPORT_STATE_SECRET is required to read the stored session).');
     }
     try {
       return decryptStateBlob(doc.blob, secret);
     } catch {
-      throw codedError(500, 'not_configured', 'e-Passport check not configured (stored session cannot be decrypted; check EPASSPORT_STATE_SECRET, or save a fresh refresh token in Admin to replace the session).');
+      throw loginNeededError(500, 'not_configured', 'e-Passport check not configured (stored session cannot be decrypted; check EPASSPORT_STATE_SECRET, or log in again to replace the session).');
     }
   }
   if (doc.state && typeof doc.state === 'object') return normalizeState(doc.state);
@@ -529,8 +545,10 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
     });
   } catch {
     // Ambiguous: upstream may have rotated before the response was lost.
-    throw Object.assign(
-      codedError(502, 'upstream_error', 'e-Passport token refresh result is uncertain (response lost); the same refresh token will not be retried automatically. Log in again in Admin -> e-Passport NID.'),
+    throw loginNeededError(
+      502,
+      'upstream_error',
+      'e-Passport token refresh result is uncertain (response lost); the same refresh token will not be retried automatically. Log in again with hCaptcha to refresh the shared session.',
       { ambiguousRefresh: true },
     );
   }
@@ -539,8 +557,10 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
   try {
     ({ status, body } = await readJsonResponse(res));
   } catch {
-    throw Object.assign(
-      codedError(502, 'upstream_error', 'e-Passport token refresh result is uncertain (response lost); the same refresh token will not be retried automatically. Log in again in Admin -> e-Passport NID.'),
+    throw loginNeededError(
+      502,
+      'upstream_error',
+      'e-Passport token refresh result is uncertain (response lost); the same refresh token will not be retried automatically. Log in again with hCaptcha to refresh the shared session.',
       { ambiguousRefresh: true },
     );
   }
@@ -548,25 +568,25 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
   if (status < 200 || status >= 300 || !accessToken) {
     // 400/401 from the token endpoint means the refresh token itself is
     // dead (rotated elsewhere, revoked, or never valid) — distinct from
-    // a portal/network failure, and only a fresh seed can fix it.
+    // a portal/network failure, and only a fresh login/seed can fix it.
     if (status === 400 || status === 401) {
-      throw codedError(
+      throw loginNeededError(
         502,
         'upstream_error',
         'e-Passport refresh token is no longer valid (it may have rotated elsewhere). '
-        + 'Log in again in Admin -> e-Passport NID (username + password + hCaptcha), or '
-        + 'copy the fresh auth.refreshToken from the portal and save it there; after '
-        + 'that, do not use the token in the browser or any script, the server owns '
-        + 'its rotation.',
+        + 'Log in again with hCaptcha to refresh the shared session, or save a fresh '
+        + 'auth.refreshToken in Admin -> e-Passport NID; after that, do not use the '
+        + 'token in the browser or any script, the server owns its rotation.',
       );
     }
+    const ambiguousRefresh = status >= 500 || status === 0 || status >= 200;
     throw Object.assign(
       codedError(
         502,
         'upstream_error',
-        status ? `e-Passport token refresh failed (HTTP ${status}); the same refresh token will not be retried automatically. Log in again in Admin -> e-Passport NID.` : 'e-Passport token refresh failed.',
+        status ? `e-Passport token refresh failed (HTTP ${status}); the same refresh token will not be retried automatically. Log in again with hCaptcha to refresh the shared session.` : 'e-Passport token refresh failed.',
       ),
-      { ambiguousRefresh: status >= 500 || status === 0 || status >= 200 },
+      { ambiguousRefresh, loginNeeded: ambiguousRefresh },
     );
   }
   const parsedExpires = Number.parseInt(body.expires_in, 10);
@@ -1127,6 +1147,9 @@ function getEpassportCache(env, options) {
       // the cache identity changes (process restart / different store).
       tokenWorker: {
         lastOkAt: null, lastErrorAt: null, lastError: null, nextAttemptAtMs: 0,
+        // Set when a refresh/check failure proves a fresh portal login
+        // is needed, cleared by any successful exchange/login/seed.
+        loginNeeded: false,
       },
     };
   }
@@ -1303,7 +1326,8 @@ async function exchangeForAccessToken({
     const firstCandidate = cache.state.value.refresh_token
       || storedRefreshToken || seedRefreshToken;
     if (!firstCandidate) {
-      throw codedError(
+      if (cache.tokenWorker) cache.tokenWorker.loginNeeded = true;
+      throw loginNeededError(
         500,
         'not_configured',
         'e-Passport check not configured (no stored session and no refresh token configured).',
@@ -1314,12 +1338,13 @@ async function exchangeForAccessToken({
     // it can revoke the grant, so require a fresh portal login.
     const attemptDoc = await loadDocOr502(store, ATTEMPT_ID).catch(() => null);
     if (attemptDoc && attemptDoc.refresh_hash === refreshHash(firstCandidate)) {
-      throw codedError(
+      if (cache.tokenWorker) cache.tokenWorker.loginNeeded = true;
+      throw loginNeededError(
         502,
         'upstream_error',
         'e-Passport token refresh result is uncertain from a previous attempt; '
         + 'the same refresh token will not be retried automatically. '
-        + 'Log in again in Admin -> e-Passport NID.',
+        + 'Log in again with hCaptcha to refresh the shared session.',
       );
     }
     // Marker first: if this process dies after upstream rotation but
@@ -1345,6 +1370,7 @@ async function exchangeForAccessToken({
       if (cache.tokenWorker) {
         cache.tokenWorker.lastErrorAt = Date.now() / 1000;
         cache.tokenWorker.lastError = err.message;
+        if (err.loginNeeded) cache.tokenWorker.loginNeeded = true;
       }
       if (!err.ambiguousRefresh) {
         // Definitive rejection (400/401): token is dead, marker moot.
@@ -1354,7 +1380,10 @@ async function exchangeForAccessToken({
         const reread = await fetchStateEntry(store, stateSecret).catch(() => null);
         if (reread && !reread.error) {
           cache.state = reread;
-          if (hasUsableAccessToken(reread.value)) return reread.value.access_token;
+          if (hasUsableAccessToken(reread.value)) {
+            if (cache.tokenWorker) cache.tokenWorker.loginNeeded = false;
+            return reread.value.access_token;
+          }
           if (reread.value.refresh_token
             && reread.value.refresh_token !== firstCandidate) {
             return exchangeForAccessToken({
@@ -1392,6 +1421,7 @@ async function exchangeForAccessToken({
       cache.tokenWorker.lastErrorAt = null;
       cache.tokenWorker.lastError = null;
       cache.tokenWorker.nextAttemptAtMs = 0;
+      cache.tokenWorker.loginNeeded = false;
     }
     return exchanged.accessToken;
   };
@@ -1558,13 +1588,13 @@ export async function epassportNidCheck(body, options = {}) {
           );
         } catch (retryErr) {
           if (retryErr && retryErr.portalAuth) {
-            throw codedError(
+            if (cache.tokenWorker) cache.tokenWorker.loginNeeded = true;
+            throw loginNeededError(
               502,
               'upstream_error',
               'e-Passport access token was rejected again after a token refresh. '
-              + 'Log in again in Admin -> e-Passport NID (username + password + '
-              + 'hCaptcha), or copy the fresh auth.refreshToken from the portal and '
-              + 'save it there.',
+              + 'Log in again with hCaptcha to refresh the shared session, or save '
+              + 'a fresh auth.refreshToken in Admin -> e-Passport NID.',
             );
           }
           throw retryErr;
@@ -1572,7 +1602,14 @@ export async function epassportNidCheck(body, options = {}) {
       }
     } catch (err) {
       if (err && Number.isInteger(err.status) && err.code) {
-        return errorPayload(err.status, err.code, err.message);
+        const result = errorPayload(err.status, err.code, err.message);
+        // Only failures a fresh login can fix carry the panel-login
+        // signal; the sitekey is public, no session detail is exposed.
+        if (err.loginNeeded) {
+          result.payload.login_needed = true;
+          result.payload.sitekey = EPASSPORT_HCAPTCHA_SITEKEY;
+        }
+        return result;
       }
       return errorPayload(502, 'upstream_error', 'e-Passport check failed.');
     }
@@ -1667,6 +1704,7 @@ export async function epassportTokenWorkerTick(options = {}) {
         cache.tokenWorker.lastErrorAt = Date.now() / 1000;
         cache.tokenWorker.lastError = err && err.message ? err.message : 'token refresh failed';
         cache.tokenWorker.nextAttemptAtMs = Date.now() + TOKEN_WORKER_FAILURE_BACKOFF_MS;
+        if (err && err.loginNeeded) cache.tokenWorker.loginNeeded = true;
       }
       console.error(
         '[epassport] background token refresh failed:',
@@ -1703,6 +1741,51 @@ export function stopEpassportTokenWorker() {
 // Admin-panel configuration. Status never contains secret values: only
 // presence flags, sources, the effective phone and timestamps.
 // ---------------------------------------------------------------------------
+// Reload config/state/credentials into the cache once past the config
+// TTL (cold start included). Returns true on a MongoDB transport
+// failure; previously loaded values are kept then, a cold-load failure
+// leaves the cache empty. Callers run inside the shared queue.
+async function refreshStatusCache(cache, store, env, stateSecret) {
+  const configStale = configEntryStale(cache.config);
+  const stateStale = !cache.state || configStale;
+  let transportFailed = false;
+  // Credentials too: a check primes config/state without ever loading
+  // them, and status must not report credentials_saved from a null entry.
+  if (configStale || stateStale || !cache.credentials) {
+    const hadCache = Boolean(cache.config || cache.state);
+    let freshConfig = null;
+    let freshState = null;
+    let freshCredentials = null;
+    if (configStale) {
+      try {
+        freshConfig = await fetchConfigEntry(store, stateSecret);
+      } catch {
+        transportFailed = true;
+      }
+    }
+    if (stateStale) {
+      try {
+        freshState = await fetchStateEntry(store, stateSecret);
+      } catch {
+        transportFailed = true;
+      }
+    }
+    if (configStale || !cache.credentials) {
+      try {
+        freshCredentials = await fetchCredentialsEntry(store, env);
+      } catch {
+        transportFailed = true;
+      }
+    }
+    if (!transportFailed || hadCache) {
+      if (freshConfig) cache.config = freshConfig;
+      if (freshState) cache.state = freshState;
+      if (freshCredentials) cache.credentials = freshCredentials;
+    }
+  }
+  return transportFailed;
+}
+
 async function buildAdminStatus(env, options) {
   const mongoUri = mongoUriFromEnv(env);
   const stateSecret = envString(env, 'EPASSPORT_STATE_SECRET');
@@ -1729,41 +1812,7 @@ async function buildAdminStatus(env, options) {
     const cache = getEpassportCache(env, options);
     tokenWorker = cache.tokenWorker || null;
     const store = resolveDocStore(env, options);
-    const configStale = configEntryStale(cache.config);
-    const stateStale = !cache.state || configStale;
-    let transportFailed = false;
-    if (configStale || stateStale) {
-      const hadCache = Boolean(cache.config || cache.state);
-      let freshConfig = null;
-      let freshState = null;
-      let freshCredentials = null;
-      if (configStale) {
-        try {
-          freshConfig = await fetchConfigEntry(store, stateSecret);
-        } catch {
-          transportFailed = true;
-        }
-      }
-      if (stateStale) {
-        try {
-          freshState = await fetchStateEntry(store, stateSecret);
-        } catch {
-          transportFailed = true;
-        }
-      }
-      if (configStale || !cache.credentials) {
-        try {
-          freshCredentials = await fetchCredentialsEntry(store, env);
-        } catch {
-          transportFailed = true;
-        }
-      }
-      if (!transportFailed || hadCache) {
-        if (freshConfig) cache.config = freshConfig;
-        if (freshState) cache.state = freshState;
-        if (freshCredentials) cache.credentials = freshCredentials;
-      }
-    }
+    const transportFailed = await refreshStatusCache(cache, store, env, stateSecret);
     mongoReachable = !transportFailed;
     if (transportFailed) {
       error = 'MongoDB state store is unreachable.';
@@ -1861,6 +1910,110 @@ export async function epassportAdminStatus(options = {}) {
   return enqueueCheck(() => buildAdminStatus(env, options));
 }
 
+// ---------------------------------------------------------------------------
+// Panel session status (authorized panel device / Admin session route).
+// Minimal disclosure: only whether a fresh hCaptcha login is needed,
+// the public sitekey to render it with, whether saved credentials exist
+// for that login, and whether the check is configured. No username,
+// phone, check key, draft id or token detail ever leaves here.
+// login_needed means the shared session cannot be used or refreshed
+// as-is: no usable access token and (no refresh token/seed, a refresh
+// failure already proved the token dead/uncertain, or the stored
+// session is undecryptable and a login would replace it). An expired
+// access token with a refresh token is NOT login_needed — the check /
+// worker refreshes it. This never calls the portal: a refresh token
+// that died elsewhere is only proven by the next check/worker tick,
+// whose failure then carries login_needed and flips this status.
+// ---------------------------------------------------------------------------
+function panelSessionPayload(fields) {
+  return {
+    ok: fields.ok,
+    ...(fields.error ? { error: fields.error } : {}),
+    ...(fields.code ? { code: fields.code } : {}),
+    configured: Boolean(fields.configured),
+    login_needed: Boolean(fields.loginNeeded),
+    sitekey: EPASSPORT_HCAPTCHA_SITEKEY,
+    credentials_saved: Boolean(fields.credentialsSaved),
+    verification_required: Boolean(fields.verificationRequired),
+  };
+}
+
+export async function epassportPanelSession(options = {}) {
+  const env = options.env || process.env;
+  if (!mongoUriFromEnv(env)) {
+    return {
+      status: 500,
+      payload: panelSessionPayload({
+        ok: false,
+        error: 'e-Passport check is not configured. Ask Admin to configure it.',
+        code: 'not_configured',
+      }),
+    };
+  }
+  const stateSecret = envString(env, 'EPASSPORT_STATE_SECRET');
+  const store = resolveDocStore(env, options);
+  return enqueueCheck(async () => {
+    const cache = getEpassportCache(env, options);
+    const transportFailed = await refreshStatusCache(cache, store, env, stateSecret);
+    const credentials = cache.credentials;
+    const credentialsSaved = Boolean(
+      credentials && !credentials.error && credentials.present
+      && credentials.value.username && credentials.value.password,
+    );
+    if (transportFailed) {
+      // Status would be stale and a login could not be stored either:
+      // do not prompt for a captcha that cannot succeed.
+      return {
+        status: 502,
+        payload: panelSessionPayload({
+          ok: false,
+          error: 'e-Passport session store is unreachable. Try again shortly.',
+          code: 'upstream_error',
+          credentialsSaved,
+        }),
+      };
+    }
+    if (cache.config && cache.config.error) {
+      // A login cannot preserve an undecryptable panel config; Admin
+      // must fix the secret/config first.
+      return {
+        status: 500,
+        payload: panelSessionPayload({
+          ok: false,
+          error: 'e-Passport check is not configured. Ask Admin to configure it.',
+          code: 'not_configured',
+          credentialsSaved,
+        }),
+      };
+    }
+    const panelConfig = cache.config && cache.config.panel
+      ? cache.config.panel : normalizeConfig(null);
+    const effective = effectiveConfig(panelConfig, env);
+    const state = cache.state ? cache.state.value : normalizeState(null);
+    const stateError = Boolean(cache.state && cache.state.error);
+    const usable = !stateError && hasUsableAccessToken(state);
+    const hasRefresh = !stateError && Boolean(state.refresh_token || effective.refresh_token);
+    const knownDead = Boolean(cache.tokenWorker && cache.tokenWorker.loginNeeded);
+    const loginNeeded = !usable && (stateError || !hasRefresh || knownDead);
+    const configured = Boolean(
+      effective.phone && normalizePhone(effective.phone)
+      && (usable || hasRefresh) && !loginNeeded,
+    );
+    return {
+      status: 200,
+      payload: panelSessionPayload({
+        ok: true,
+        // Exact branch for the panel: a login is needed but cannot be
+        // run until Admin saves credentials.
+        code: loginNeeded && !credentialsSaved ? 'credentials_not_saved' : null,
+        configured,
+        loginNeeded,
+        credentialsSaved,
+      }),
+    };
+  });
+}
+
 function badAdminRequest(message) {
   return errorPayload(400, 'bad_request', message);
 }
@@ -1956,6 +2109,7 @@ export async function epassportAdminSave(body, options = {}) {
           cache.tokenWorker.lastErrorAt = null;
           cache.tokenWorker.lastError = null;
           cache.tokenWorker.nextAttemptAtMs = 0;
+          cache.tokenWorker.loginNeeded = false;
         }
       }
       const configDoc = encodeConfigDoc(next, stateSecret);
@@ -1996,6 +2150,7 @@ export async function epassportAdminReset(options = {}) {
         cache.tokenWorker.lastErrorAt = null;
         cache.tokenWorker.lastError = null;
         cache.tokenWorker.nextAttemptAtMs = 0;
+        cache.tokenWorker.loginNeeded = false;
       }
       return await buildAdminStatus(env, options);
     } catch (err) {
@@ -2228,9 +2383,16 @@ async function loginWithPassword(fetchImpl, values) {
   );
 }
 
+// options.savedCredentialsOnly (panel login): username/password in the
+// body are ignored by construction — the wrapper never forwards them —
+// and the login runs only with the encrypted saved credentials, or
+// fails credentials_not_saved before any upstream call (the one-shot
+// captcha is not burned). Everything else (queue, lease, preflight,
+// shared-session store, seed clear, worker handover) is identical.
 export async function epassportAdminLogin(body, options = {}) {
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
+  const savedCredentialsOnly = options.savedCredentialsOnly === true;
   const { values, error } = parseAdminLoginBody(body);
   if (error) return error;
   if (!mongoUriFromEnv(env)) {
@@ -2242,6 +2404,7 @@ export async function epassportAdminLogin(body, options = {}) {
   return enqueueCheck(async () => {
     const cache = getEpassportCache(env, options);
     let lease = null;
+    let credentialsSavedKnown = null;
     try {
       lease = await acquireStateLease(store);
       // Preflight MongoDB before burning the one-shot captcha/login:
@@ -2257,18 +2420,45 @@ export async function epassportAdminLogin(body, options = {}) {
       const credentialsFresh = await fetchCredentialsEntry(store, env);
       cache.credentials = credentialsFresh;
       const saved = credentialsFresh.value;
-      const hasSaved = Boolean(credentialsFresh.present && saved.username && saved.password);
-      if (!values.username && hasSaved) values.username = saved.username;
-      if (!values.password && hasSaved && values.username === saved.username) {
-        // Blank password + fresh hCaptcha + admin session (route gate):
-        // the saved password is used server-side only.
+      const hasSaved = Boolean(
+        !credentialsFresh.error && credentialsFresh.present
+        && saved.username && saved.password,
+      );
+      credentialsSavedKnown = hasSaved;
+      if (savedCredentialsOnly) {
+        if (credentialsFresh.error) {
+          throw loginFailure(
+            500,
+            'not_configured',
+            'Saved e-Passport login cannot be decrypted. Ask Admin to save it again.',
+            { credentialsSaved: false },
+          );
+        }
+        if (!hasSaved) {
+          throw loginFailure(
+            409,
+            'credentials_not_saved',
+            'No saved e-Passport login. Admin must save the login credentials first.',
+            { credentialsSaved: false, loginNeeded: true },
+          );
+        }
+        values.username = saved.username;
         values.password = saved.password;
         values.usedSavedPassword = true;
-      }
-      if (!values.username || !values.password) {
-        if (credentialsFresh.error && !values.password) throw credentialsFresh.error;
-        throw loginFailure(400, 'bad_request',
-          'username and password are required (or save the login first, then leave the password blank).');
+        values.saveCredentials = false;
+      } else {
+        if (!values.username && hasSaved) values.username = saved.username;
+        if (!values.password && hasSaved && values.username === saved.username) {
+          // Blank password + fresh hCaptcha + admin session (route gate):
+          // the saved password is used server-side only.
+          values.password = saved.password;
+          values.usedSavedPassword = true;
+        }
+        if (!values.username || !values.password) {
+          if (credentialsFresh.error && !values.password) throw credentialsFresh.error;
+          throw loginFailure(400, 'bad_request',
+            'username and password are required (or save the login first, then leave the password blank).');
+        }
       }
 
       const exchanged = await loginWithPassword(fetchImpl, values);
@@ -2286,6 +2476,9 @@ export async function epassportAdminLogin(body, options = {}) {
       } catch {
         cache.state = stateEntry(nextState, true, Date.now() / 1000);
         cache.pendingStatePersist = true;
+        // Tokens are retained in memory and usable; only the persist
+        // is outstanding, so no fresh login is needed for this session.
+        if (cache.tokenWorker) cache.tokenWorker.loginNeeded = false;
         throw loginFailure(
           502,
           'storage_failed',
@@ -2301,6 +2494,7 @@ export async function epassportAdminLogin(body, options = {}) {
         cache.tokenWorker.lastErrorAt = null;
         cache.tokenWorker.lastError = null;
         cache.tokenWorker.nextAttemptAtMs = 0;
+        cache.tokenWorker.loginNeeded = false;
       }
       // Clear the panel refresh-token seed so a dead seed can never be
       // exchanged if the stored session is later lost; phone and check
@@ -2339,6 +2533,9 @@ export async function epassportAdminLogin(body, options = {}) {
       }
       const result = await buildAdminStatus(env, options);
       result.payload.login_ok = true;
+      result.payload.credentials_saved = Boolean(
+        result.payload.has_saved_login || values.usedSavedPassword,
+      );
       if (seedClearFailed) result.payload.seed_clear_failed = true;
       if (credentialsSaveFailed) result.payload.credentials_save_failed = true;
       return result;
@@ -2346,6 +2543,12 @@ export async function epassportAdminLogin(body, options = {}) {
       if (err && Number.isInteger(err.status) && err.code) {
         const payload = { ok: false, error: err.message, code: err.code };
         if (err.verificationRequired) payload.verification_required = true;
+        if (err.loginNeeded) payload.login_needed = true;
+        if (typeof err.credentialsSaved === 'boolean') {
+          payload.credentials_saved = err.credentialsSaved;
+        } else if (credentialsSavedKnown !== null) {
+          payload.credentials_saved = credentialsSavedKnown;
+        }
         return { status: err.status, payload };
       }
       return errorPayload(502, 'upstream_error', 'e-Passport login failed. Solve hCaptcha again and retry.');
@@ -2356,4 +2559,137 @@ export async function epassportAdminLogin(body, options = {}) {
       values.verificationCode = '';
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Panel login (authorized panel device / Admin session route): refresh
+// the ONE shared portal session with the saved credentials only. The
+// body is exactly {captcha_token, verification_code?} — a username or
+// password field is rejected outright, never accepted, used, returned
+// or logged, and no other field is forwarded. The actual login is
+// epassportAdminLogin in savedCredentialsOnly mode (same queue, lease,
+// preflight, session store and worker handover); this wrapper only
+// validates the panel body and sanitizes the answer to the panel
+// contract, so Admin status detail (phone, saved username, sources,
+// timestamps) never reaches a panel device. Exact failure codes are
+// preserved: credentials_not_saved, verification_required,
+// verification_invalid, captcha_failed, account_locked, login_failed,
+// upstream_error, storage_failed, not_configured, bad_request.
+// ---------------------------------------------------------------------------
+const PANEL_LOGIN_ERRORS = {
+  credentials_not_saved: 'No saved e-Passport login. Admin must save the login credentials first.',
+  verification_required: 'e-Passport needs a verification code for this login. Enter it, solve hCaptcha again, and retry.',
+  verification_invalid: 'e-Passport verification code is invalid. Enter a fresh code, solve hCaptcha again, and retry.',
+  captcha_failed: 'e-Passport rejected the hCaptcha token. The hCaptcha sitekey may be restricted to the e-Passport domain, so the widget here may not be accepted; solve it again and retry once, or ask Admin to log in.',
+  account_locked: 'e-Passport account is locked. Wait for the lock to clear, then solve hCaptcha and retry.',
+  login_failed: 'Saved e-Passport login was rejected. Ask Admin to update the saved login, then solve hCaptcha again and retry.',
+  upstream_error: 'e-Passport login failed (portal unreachable or error). Solve hCaptcha again and retry.',
+  storage_failed: 'e-Passport login succeeded but the session could not be stored. Try the check again, or ask Admin to check the server.',
+  not_configured: 'e-Passport login is not configured. Ask Admin to configure it.',
+  bad_request: 'Solve the hCaptcha, then log in.',
+};
+
+async function panelLoginBadRequest(message, options) {
+  // Fill the state fields from the session status (authorized caller
+  // can read them there anyway) so a validation answer never guesses
+  // credentials_saved. The supplied body is never forwarded.
+  let loginNeeded = true;
+  let credentialsSaved = false;
+  try {
+    const session = await epassportPanelSession(options);
+    if (session && session.payload) {
+      loginNeeded = Boolean(session.payload.login_needed);
+      credentialsSaved = Boolean(session.payload.credentials_saved);
+    }
+  } catch { /* keep the defaults */ }
+  return {
+    status: 400,
+    payload: {
+      ...panelSessionPayload({
+        ok: false, error: message, code: 'bad_request', loginNeeded, credentialsSaved,
+      }),
+    },
+  };
+}
+
+export async function epassportPanelLogin(body, options = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return panelLoginBadRequest(
+      'Request body must be a JSON object with captcha_token.', options,
+    );
+  }
+  const keys = Object.keys(body);
+  if (keys.includes('username') || keys.includes('password')) {
+    return panelLoginBadRequest(
+      'username and password are not accepted here; the saved e-Passport login is used.',
+      options,
+    );
+  }
+  if (keys.some((key) => key !== 'captcha_token' && key !== 'verification_code')) {
+    return panelLoginBadRequest(
+      'Request body must only contain captcha_token and optional verification_code.',
+      options,
+    );
+  }
+  const captchaToken = typeof body.captcha_token === 'string'
+    ? body.captcha_token.trim() : '';
+  if (!captchaToken || captchaToken.length < 10 || captchaToken.length > 8192) {
+    return panelLoginBadRequest('Solve the hCaptcha, then log in.', options);
+  }
+  let verificationCode = '';
+  if (body.verification_code !== undefined && body.verification_code !== null
+    && body.verification_code !== '') {
+    verificationCode = typeof body.verification_code === 'string'
+      ? body.verification_code.trim() : '';
+    if (![6, 8].includes(verificationCode.length)) {
+      return panelLoginBadRequest(
+        'verification_code must be 6 or 8 characters.', options,
+      );
+    }
+  }
+
+  const result = await epassportAdminLogin(
+    {
+      username: '',
+      password: '',
+      captcha_token: captchaToken,
+      ...(verificationCode ? { verification_code: verificationCode } : {}),
+    },
+    { ...options, savedCredentialsOnly: true },
+  );
+  const payload = result.payload || {};
+  if (result.status >= 200 && result.status < 300 && payload.login_ok) {
+    return {
+      status: 200,
+      payload: {
+        ...panelSessionPayload({
+          ok: true,
+          configured: payload.configured,
+          loginNeeded: false,
+          credentialsSaved: true,
+        }),
+        login_ok: true,
+      },
+    };
+  }
+  const code = typeof payload.code === 'string' && PANEL_LOGIN_ERRORS[payload.code]
+    ? payload.code : 'upstream_error';
+  const status = Number.isInteger(result.status) ? result.status : 502;
+  return {
+    status,
+    payload: panelSessionPayload({
+      ok: false,
+      error: PANEL_LOGIN_ERRORS[code],
+      code,
+      // storage_failed retained usable tokens in memory and
+      // not_configured cannot be fixed by another captcha; every
+      // other failure leaves the shared session still needing login.
+      loginNeeded: code !== 'storage_failed' && code !== 'not_configured',
+      credentialsSaved: typeof payload.credentials_saved === 'boolean'
+        ? payload.credentials_saved
+        : code !== 'credentials_not_saved' && code !== 'not_configured',
+      verificationRequired: Boolean(payload.verification_required)
+        || code === 'verification_required' || code === 'verification_invalid',
+    }),
+  };
 }

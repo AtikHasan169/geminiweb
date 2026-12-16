@@ -31,6 +31,7 @@ const KNOWN_PATHS = [
   '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
   '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
   '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+  '/api/nid/epassport/session', '/api/nid/epassport/login',
   '/api/nid/mobile', '/api/nid/benefit', '/api/device/activate', '/api/device/status',
   '/api/device/event', '/api/device/heartbeat', '/api/device/socket',
   '/api/ai/socket', '/api/admin/devices',
@@ -83,6 +84,13 @@ const ROUTER_SNIPPETS = [
   "pathname === '/api/nid/validate'",
   "pathname === '/api/brn/validate'",
   "pathname === '/api/nid/epassport'",
+  // Panel saved-credentials session/login stays, rate limited per actor.
+  "pathname === '/api/nid/epassport/session'",
+  "pathname === '/api/nid/epassport/login'",
+  'epassportPanelSession()',
+  'epassportPanelLogin(body)',
+  'EPASSPORT_PANEL_LOGIN_LIMIT',
+  'EPASSPORT_SESSION_LIMIT',
   // Number-belongs-to check stays.
   "pathname === '/api/nid/mobile'",
   'mobileNidCheck(body)',
@@ -240,6 +248,19 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
       });
       assert.equal(withApiKey.status, 401, `${pathname} API key alone`);
     }
+    // Panel e-Passport session/login: same identity guard, API key
+    // alone never counts.
+    assert.equal((await call('GET', '/api/nid/epassport/session')).status, 401);
+    assert.equal((await call('GET', '/api/nid/epassport/session', {
+      headers: { Authorization: 'Bearer app-pass-test' },
+    })).status, 401);
+    assert.equal((await call('POST', '/api/nid/epassport/login', {
+      body: { captcha_token: 'fake-captcha-token' },
+    })).status, 401);
+    assert.equal((await call('POST', '/api/nid/epassport/login', {
+      headers: { Authorization: 'Bearer app-pass-test' },
+      body: { captcha_token: 'fake-captcha-token' },
+    })).status, 401);
     // Identity health probes sit behind the same identity guard.
     assert.equal((await call('GET', '/api/nid/health')).status, 401);
     assert.equal((await call('GET', '/api/brn/health')).status, 401);
@@ -263,6 +284,60 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal(mobile.status, 400, 'number-belongs-to route exists past the guard');
     const benefit = await call('POST', '/api/nid/benefit', { headers: adminHeaders, body: {} });
     assert.equal(benefit.status, 400, 'benefit route exists past the guard');
+
+    // Panel e-Passport session/login past the guard (no MongoDB in
+    // this server): exact not_configured contract, username/password
+    // rejected and never echoed, wrong methods are 405.
+    const panelSession = await call('GET', '/api/nid/epassport/session', {
+      headers: adminHeaders,
+    });
+    assert.equal(panelSession.status, 500);
+    assert.equal(panelSession.json.code, 'not_configured');
+    assert.equal(panelSession.json.login_needed, false);
+    assert.equal(panelSession.json.credentials_saved, false);
+    assert.equal(panelSession.json.verification_required, false);
+    assert.ok(panelSession.json.sitekey);
+    const panelLogin = await call('POST', '/api/nid/epassport/login', {
+      headers: adminHeaders, body: { captcha_token: 'fake-captcha-token' },
+    });
+    assert.equal(panelLogin.status, 500);
+    assert.equal(panelLogin.json.code, 'not_configured');
+    assert.equal(panelLogin.json.login_needed, false);
+    assert.equal(panelLogin.json.credentials_saved, false);
+    assert.equal(panelLogin.json.verification_required, false);
+    assert.equal(panelLogin.json.sitekey, panelSession.json.sitekey);
+    const panelLoginCreds = await call('POST', '/api/nid/epassport/login', {
+      headers: adminHeaders,
+      body: {
+        username: 'someone@example.com',
+        password: 'supplied-password-marker',
+        captcha_token: 'fake-captcha-token',
+      },
+    });
+    assert.equal(panelLoginCreds.status, 400);
+    assert.equal(panelLoginCreds.json.code, 'bad_request');
+    assert.ok(!panelLoginCreds.text.includes('supplied-password-marker'));
+    assert.ok(!panelLoginCreds.text.includes('someone@example.com'));
+    assert.equal((await call('POST', '/api/nid/epassport/session', {
+      headers: adminHeaders, body: {},
+    })).status, 405);
+    assert.equal((await call('GET', '/api/nid/epassport/login', {
+      headers: adminHeaders,
+    })).status, 405);
+    // Panel login is rate limited per actor (10 per 10 minutes; the
+    // attempts above already count, so a short burst must hit 429).
+    let rateLimited = null;
+    for (let i = 0; i < 12 && !rateLimited; i++) {
+      const attempt = await call('POST', '/api/nid/epassport/login', {
+        headers: adminHeaders, body: { captcha_token: 'fake-captcha-token' },
+      });
+      if (attempt.status === 429) rateLimited = attempt;
+    }
+    assert.ok(rateLimited, 'panel login rate limit hits');
+    assert.equal(rateLimited.json.code, 'rate_limited');
+    assert.equal(rateLimited.json.login_needed, true);
+    assert.equal(rateLimited.json.sitekey, panelSession.json.sitekey);
+    assert.ok(rateLimited.json.retry_after > 0);
 
     // Known paths with the wrong method are 405 (both sockets
     // included); unknown API paths stay 404.

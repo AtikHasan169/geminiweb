@@ -15,6 +15,8 @@ import {
   epassportAdminStatus,
   EPASSPORT_HCAPTCHA_SITEKEY,
   epassportNidCheck,
+  epassportPanelLogin,
+  epassportPanelSession,
   epassportTokenWorkerTick,
   startEpassportTokenWorker,
   stopEpassportTokenWorker,
@@ -267,7 +269,10 @@ test('stored refresh failure never reuses the consumed seed; refresh-dead error'
   assert.equal(status, 502);
   assert.equal(payload.code, 'upstream_error');
   assert.match(payload.error, /refresh token is no longer valid/);
-  assert.match(payload.error, /Admin -> e-Passport NID/);
+  assert.match(payload.error, /Log in again with hCaptcha/);
+  // A dead refresh token is exactly what the panel login fixes.
+  assert.equal(payload.login_needed, true);
+  assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
   assert.equal(h.tokenCalls().length, 1);
 });
 
@@ -2173,4 +2178,370 @@ test('persist failure after rotation retains new tokens, never reuses old', asyn
   assert.equal(second.refreshed, true);
   assert.equal(h.tokenCalls().length, 1, 'old token exchanged only once');
   assert.equal(store.docs.get('active_session').state.refresh_token, 'refresh-rotated');
+});
+
+// ---------------------------------------------------------------------------
+// Panel session + saved-credentials-only login (authorized panel route)
+// ---------------------------------------------------------------------------
+const PANEL_ENV = {
+  ...MONGO_ENV,
+  EPASSPORT_STATE_SECRET: 'fake-panel-state-secret',
+  EPASSPORT_PHONE: '01700000000',
+};
+
+async function storeWithSavedLogin(initial = {}) {
+  const store = makeStore(initial);
+  const options = { env: { ...PANEL_ENV }, store };
+  const saved = await epassportAdminSaveCredentials(
+    { username: LOGIN_BODY.username, password: LOGIN_BODY.password }, options,
+  );
+  assert.equal(saved.status, 200);
+  return { store, options };
+}
+
+test('panel session: usable/refreshable needs no login, dead/no session does', async () => {
+  // Usable access token.
+  {
+    const store = makeStore({ active_session: validAccessDoc('77') });
+    const { status, payload } = await epassportPanelSession(
+      { env: { ...PANEL_ENV }, store },
+    );
+    assert.equal(status, 200);
+    assert.deepEqual(payload, {
+      ok: true,
+      configured: true,
+      login_needed: false,
+      sitekey: EPASSPORT_HCAPTCHA_SITEKEY,
+      credentials_saved: false,
+      verification_required: false,
+    });
+  }
+  // Expired access + refresh token: check/worker refreshes, no captcha.
+  {
+    const store = makeStore({ active_session: expiredAccessDoc('refresh-stored') });
+    const { payload } = await epassportPanelSession({ env: { ...PANEL_ENV }, store });
+    assert.equal(payload.login_needed, false);
+    assert.equal(payload.configured, true);
+  }
+  // No session, no seed, saved credentials: login needed and runnable.
+  {
+    const { options } = await storeWithSavedLogin();
+    const { status, payload } = await epassportPanelSession(options);
+    assert.equal(status, 200);
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.credentials_saved, true);
+    assert.equal(payload.configured, false);
+    assert.equal(payload.code, undefined);
+    const text = JSON.stringify(payload);
+    assert.ok(!text.includes(LOGIN_BODY.username));
+    assert.ok(!text.includes(LOGIN_BODY.password));
+    assert.ok(!text.includes('01700000000'));
+  }
+  // No session and no saved credentials: exact credentials_not_saved code.
+  {
+    const store = makeStore();
+    const { payload } = await epassportPanelSession({ env: { ...PANEL_ENV }, store });
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.credentials_saved, false);
+    assert.equal(payload.code, 'credentials_not_saved');
+    assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+    assert.equal(payload.verification_required, false);
+  }
+  // No MongoDB / unreachable store: no captcha prompt that cannot work.
+  {
+    const noMongo = await epassportPanelSession({ env: {} });
+    assert.equal(noMongo.status, 500);
+    assert.equal(noMongo.payload.code, 'not_configured');
+    assert.equal(noMongo.payload.login_needed, false);
+    assert.equal(noMongo.payload.credentials_saved, false);
+    assert.equal(noMongo.payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+
+    const store = {
+      loadDoc: async () => { throw new Error('connect failed'); },
+      saveDoc: async () => {},
+      deleteDoc: async () => {},
+    };
+    const down = await epassportPanelSession({ env: { ...PANEL_ENV }, store });
+    assert.equal(down.status, 502);
+    assert.equal(down.payload.code, 'upstream_error');
+    assert.equal(down.payload.login_needed, false);
+  }
+});
+
+test('panel session: credentials load even when a check primed config/state', async () => {
+  // Saved-login document from a donor store, so this store's cache is
+  // primed by the check alone (config/state only, credentials null).
+  const donor = await storeWithSavedLogin();
+  const store = makeStore({
+    login_credentials: donor.store.docs.get('login_credentials'),
+    active_session: encodeStateDoc({
+      refresh_token: 'refresh-stored',
+      access_token: 'access-valid',
+      access_expires_at: Date.now() / 1000 + 600,
+      check_draft_id: '77',
+    }, PANEL_ENV.EPASSPORT_STATE_SECRET),
+  });
+  const options = { env: { ...PANEL_ENV }, store };
+  const h = makeHarness();
+  const check = await epassportNidCheck(
+    { nid: FAKE_NID, dob: FAKE_DOB },
+    { ...options, fetchImpl: h.options.fetchImpl },
+  );
+  assert.equal(check.status, 200);
+  const session = await epassportPanelSession(options);
+  assert.equal(session.payload.login_needed, false);
+  assert.equal(session.payload.credentials_saved, true);
+  assert.ok(store.docs.has('login_credentials'));
+});
+
+test('panel login: captcha only refreshes the shared session via saved credentials', async () => {
+  const { store, options } = await storeWithSavedLogin({
+    config: encodeConfigDoc(
+      { refresh_token: 'old-panel-seed', phone: '8801711111111', check_key: 'panel-check-key' },
+      PANEL_ENV.EPASSPORT_STATE_SECRET,
+    ),
+    active_session: {
+      _id: 'active_session',
+      state: {
+        refresh_token: 'refresh-dead',
+        access_token: 'access-old',
+        access_expires_at: Date.now() / 1000 - 10,
+        check_draft_id: '77',
+      },
+      updated_at: Date.now() / 1000,
+    },
+  });
+  // Re-encode the session in the encrypted shape the secret implies.
+  store.docs.set('active_session', encodeStateDoc(
+    store.docs.get('active_session').state, PANEL_ENV.EPASSPORT_STATE_SECRET,
+  ));
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const result = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token },
+    { ...options, fetchImpl },
+  );
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.payload, {
+    ok: true,
+    configured: true,
+    login_needed: false,
+    sitekey: EPASSPORT_HCAPTCHA_SITEKEY,
+    credentials_saved: true,
+    verification_required: false,
+    login_ok: true,
+  });
+  // Saved credentials presented upstream server-side only.
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].form.get('grant_type'), 'password');
+  assert.equal(calls[0].form.get('username'), LOGIN_BODY.username);
+  assert.equal(calls[0].form.get('password'), LOGIN_BODY.password);
+  assert.equal(calls[0].form.get('recaptcha'), LOGIN_BODY.captcha_token);
+  assert.equal(calls[0].form.get('verificationCode'), null);
+  // Shared session replaced, draft preserved, seed cleared.
+  const state = decodeStateDoc(
+    store.docs.get('active_session'), PANEL_ENV.EPASSPORT_STATE_SECRET,
+  );
+  assert.equal(state.access_token, 'login-access-marker');
+  assert.equal(state.refresh_token, 'login-refresh-marker');
+  assert.equal(state.check_draft_id, '77');
+  assert.equal(
+    decodeConfigDoc(store.docs.get('config'), PANEL_ENV.EPASSPORT_STATE_SECRET).refresh_token,
+    '',
+  );
+  const text = JSON.stringify(result.payload);
+  for (const secret of [
+    LOGIN_BODY.username, LOGIN_BODY.password, LOGIN_BODY.captcha_token,
+    'login-access-marker', 'login-refresh-marker', '8801711111111', 'panel-check-key',
+  ]) {
+    assert.ok(!text.includes(secret), `panel login payload leaks ${secret}`);
+  }
+  // Session status now reports no login needed.
+  const session = await epassportPanelSession({ ...options, fetchImpl });
+  assert.equal(session.payload.login_needed, false);
+  assert.equal(session.payload.credentials_saved, true);
+});
+
+test('panel login: username/password and other fields are rejected, never used', async () => {
+  const { options } = await storeWithSavedLogin();
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const opts = { ...options, fetchImpl };
+  for (const body of [
+    { username: 'attacker@example.com', captcha_token: LOGIN_BODY.captcha_token },
+    { password: 'supplied-password-marker', captcha_token: LOGIN_BODY.captcha_token },
+    { username: '', password: '', captcha_token: LOGIN_BODY.captcha_token },
+    { captcha_token: LOGIN_BODY.captcha_token, save_credentials: true },
+    { captcha_token: LOGIN_BODY.captcha_token, recaptcha: LOGIN_BODY.captcha_token },
+    { verification_code: '123456' },
+    { captcha_token: 'short' },
+    { captcha_token: LOGIN_BODY.captcha_token, verification_code: '12345' },
+    { captcha_token: LOGIN_BODY.captcha_token, verification_code: 123456 },
+    'not-an-object',
+    null,
+  ]) {
+    const result = await epassportPanelLogin(body, opts);
+    assert.equal(result.status, 400, JSON.stringify(body));
+    assert.equal(result.payload.code, 'bad_request');
+    assert.equal(result.payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+    assert.equal(result.payload.credentials_saved, true);
+    assert.equal(result.payload.verification_required, false);
+    assert.ok(!JSON.stringify(result.payload).includes('supplied-password-marker'));
+    assert.ok(!JSON.stringify(result.payload).includes('attacker@example.com'));
+  }
+  assert.equal(calls.length, 0, 'rejected bodies never reach the portal');
+});
+
+test('panel login: no saved credentials is 409 credentials_not_saved, captcha unburned', async () => {
+  const store = makeStore();
+  const { calls, fetchImpl } = makeLoginFetch(() => loginSuccessResponse());
+  const result = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token },
+    { env: { ...PANEL_ENV }, store, fetchImpl },
+  );
+  assert.equal(result.status, 409);
+  assert.equal(result.payload.code, 'credentials_not_saved');
+  assert.equal(result.payload.login_needed, true);
+  assert.equal(result.payload.credentials_saved, false);
+  assert.equal(result.payload.verification_required, false);
+  assert.equal(result.payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+  assert.equal(calls.length, 0);
+  assert.ok(!store.docs.has('active_session'));
+});
+
+test('panel login: verification/captcha/login failures keep exact codes, sanitized', async () => {
+  const { options } = await storeWithSavedLogin();
+  const answers = [
+    jsonResponse(400, { error_description: 'Verification code required raw-marker' }),
+    jsonResponse(400, { error_description: 'Invalid verification code raw-marker' }),
+    jsonResponse(400, { error_description: 'Invalid captcha response raw-marker' }),
+    jsonResponse(401, { error_description: 'Bad credentials raw-marker' }),
+    loginSuccessResponse(),
+  ];
+  const { calls, fetchImpl } = makeLoginFetch(() => answers.shift());
+  const opts = { ...options, fetchImpl };
+
+  const required = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token }, opts,
+  );
+  assert.equal(required.status, 422);
+  assert.equal(required.payload.code, 'verification_required');
+  assert.equal(required.payload.verification_required, true);
+  assert.equal(required.payload.login_needed, true);
+  assert.equal(required.payload.credentials_saved, true);
+
+  const invalid = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token, verification_code: '123456' }, opts,
+  );
+  assert.equal(invalid.status, 422);
+  assert.equal(invalid.payload.code, 'verification_invalid');
+  assert.equal(invalid.payload.verification_required, true);
+  assert.equal(calls[1].form.get('verificationCode'), '123456');
+
+  const captcha = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token }, opts,
+  );
+  assert.equal(captcha.status, 422);
+  assert.equal(captcha.payload.code, 'captcha_failed');
+  assert.equal(captcha.payload.verification_required, false);
+  assert.match(captcha.payload.error, /restricted/);
+
+  const rejected = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token }, opts,
+  );
+  assert.equal(rejected.status, 422);
+  assert.equal(rejected.payload.code, 'login_failed');
+  assert.match(rejected.payload.error, /saved e-Passport login was rejected/i);
+
+  for (const result of [required, invalid, captcha, rejected]) {
+    const text = JSON.stringify(result.payload);
+    assert.ok(!text.includes('raw-marker'));
+    assert.ok(!text.includes(LOGIN_BODY.username));
+    assert.ok(!text.includes(LOGIN_BODY.password));
+    assert.equal(result.payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+  }
+
+  const ok = await epassportPanelLogin(
+    { captcha_token: LOGIN_BODY.captcha_token, verification_code: '12345678' }, opts,
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(ok.payload.login_needed, false);
+  assert.equal(calls[4].form.get('verificationCode'), '12345678');
+});
+
+test('check failures: login_needed only where a fresh login can fix it', async () => {
+  // No stored session and no seed.
+  {
+    const h = makeHarness({ env: { EPASSPORT_REFRESH_TOKEN: '' } });
+    const { status, payload } = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+    );
+    assert.equal(status, 500);
+    assert.equal(payload.code, 'not_configured');
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+    assert.equal(h.calls.length, 0);
+    // Session status agrees afterwards.
+    const session = await epassportPanelSession(h.options);
+    assert.equal(session.payload.login_needed, true);
+    assert.equal(session.payload.credentials_saved, false);
+  }
+  // Ambiguous refresh response: quarantined, login needed.
+  {
+    const store = makeStore({ active_session: expiredAccessDoc('refresh-ambiguous') });
+    const fetchImpl = async () => { throw new Error('socket reset'); };
+    const { status, payload } = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB },
+      { fetchImpl, env: { ...BASE_ENV }, store },
+    );
+    assert.equal(status, 502);
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+    const session = await epassportPanelSession(
+      { fetchImpl, env: { ...BASE_ENV }, store },
+    );
+    assert.equal(session.payload.login_needed, true);
+  }
+  // Access token rejected again after a forced refresh.
+  {
+    const h = makeHarness({
+      doc: validAccessDoc('77'),
+      listResult: { status: 401, body: { error: 'unauthorized' } },
+    });
+    const { status, payload } = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+    );
+    assert.equal(status, 502);
+    assert.equal(payload.code, 'upstream_error');
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+  }
+  // Undecryptable stored session: a login replaces it.
+  {
+    const h = makeHarness({ doc: { _id: 'active_session', blob: 'not-a-real-blob' } });
+    const { status, payload } = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, h.options,
+    );
+    assert.equal(status, 500);
+    assert.equal(payload.code, 'not_configured');
+    assert.equal(payload.login_needed, true);
+    assert.equal(payload.sitekey, EPASSPORT_HCAPTCHA_SITEKEY);
+  }
+  // Bad input and check-key failures never prompt a login.
+  {
+    const h = makeHarness({ doc: validAccessDoc() });
+    const bad = await epassportNidCheck({ nid: '123', dob: FAKE_DOB }, h.options);
+    assert.equal(bad.status, 400);
+    assert.equal(bad.payload.login_needed, undefined);
+    assert.equal(bad.payload.sitekey, undefined);
+
+    const gated = makeHarness({
+      doc: validAccessDoc(),
+      env: { EPASSPORT_CHECK_KEY: 'env-check-key' },
+    });
+    const unauthorized = await epassportNidCheck(
+      { nid: FAKE_NID, dob: FAKE_DOB }, gated.options,
+    );
+    assert.equal(unauthorized.status, 401);
+    assert.equal(unauthorized.payload.login_needed, undefined);
+    assert.equal(unauthorized.payload.sitekey, undefined);
+  }
 });
