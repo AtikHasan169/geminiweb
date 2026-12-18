@@ -156,6 +156,8 @@ import {
 import { createAiSocketHub } from './src/ai-socket.mjs';
 import {
   FAMILY_CARD_REGISTRY_MAX_BODY_BYTES,
+  familyCardRegistryAdminGet,
+  familyCardRegistryAdminJson,
   familyCardRegistryAdminList,
   familyCardRegistryCheck,
   familyCardRegistrySave,
@@ -555,6 +557,7 @@ const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 
 // Check/save per authorized actor; Admin list metadata only.
 const FAMILY_CARD_CHECK_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 const FAMILY_CARD_SAVE_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
+const FAMILY_CARD_ADMIN_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 
 // Voice-message uploads are large-ish; listing/playback is cheap.
 const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
@@ -827,7 +830,56 @@ async function route(req, res) {
   if (method === 'GET' && pathname === '/api/admin/family-card') {
     if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
     const { status, payload } = await familyCardRegistryAdminList(query);
-    sendJson(res, status, payload, cors);
+    sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
+    return;
+  }
+  // Saved-family Profile / JSON: full citizen data, so an
+  // issued Admin session only (same strict gate as Income Tax
+  // profiles) — API key, device token and passwords alone get 401.
+  const fcAdminMatch = method === 'GET'
+    && pathname.match(/^\/api\/admin\/family-card\/(fcfam_[a-f0-9]{64})(?:\/(json))?$/);
+  if (fcAdminMatch) {
+    if (!hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Saved Family Card data requires an Admin login session.',
+        code: 'unauthorized',
+        detail: 'Saved Family Card data requires an Admin login session.',
+      }, cors);
+      return;
+    }
+    const verdict = FAMILY_CARD_ADMIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false, error: 'Too many saved-family requests. Wait a moment and try again.',
+        code: 'rate_limited', retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
+    }
+    const [, fcId, fcKind] = fcAdminMatch;
+    if (!fcKind) {
+      const { status, payload } = await familyCardRegistryAdminGet(fcId);
+      sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
+      return;
+    }
+    const { status, payload } = await familyCardRegistryAdminJson(fcId);
+    if (status !== 200 || !payload.data) {
+      sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
+      return;
+    }
+    const asciiName = payload.fileName.replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': payload.mimeType,
+      'Content-Length': payload.data.length,
+      'Content-Disposition': `attachment; filename="${asciiName}"; `
+        + `filename*=UTF-8''${encodeURIComponent(payload.fileName)}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      ...cors,
+    });
+    res.end(payload.data);
     return;
   }
 
@@ -2596,6 +2648,8 @@ async function route(req, res) {
       || /^\/api\/(?:admin|device)\/public\/messages(?:\/.+)?$/.test(pathname)
       || /^\/api\/(?:admin|device)\/dm\/[^/]+\/messages(?:\/.+)?$/.test(pathname)
       || /^\/api\/admin\/family-card\/submissions\/[^/]+$/.test(pathname)
+      || pathname === '/api/admin/family-card'
+      || /^\/api\/admin\/family-card\/fcfam_[a-f0-9]{64}(?:\/json)?$/.test(pathname)
       || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {

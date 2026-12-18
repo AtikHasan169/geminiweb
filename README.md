@@ -31,6 +31,7 @@ whole point — the Python reimplementation's image path hangs.
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
 | `POST /api/family-card/submissions` | Successful Family Card Submit record from the bookmarklet (active `x-device-token` only; complete family JSON + Family ID + official score, photo binary/data URLs and credential fields stripped, payload AES-256-GCM encrypted in MongoDB `family_card_submissions`, deduped by Family ID + device + bhata user) |
 | `GET /api/admin/family-card/submissions`, `GET /api/admin/family-card/submissions/:id`, `GET /api/admin/family-card/submissions/export` | Family Card submission records (issued Admin session only; list is metadata-only, read/export decrypt complete records, export capped at 100) |
+| `POST /api/family-card/check\|save`, `GET /api/admin/family-card`, `GET /api/admin/family-card/:id[/json]` | Saved-family checker (Admin session or active panel device for check/save; full family + photos AES-256-GCM encrypted in MongoDB `family_card_families`, HMAC lookup keys). Admin → Family Card Saved Families lists name/Draft/status, Profile shows applicant photo + signature and full JSON, Download JSON only (existing panel-import shape); Profile/JSON require an issued Admin session |
 | `POST /api/nid/mobile` | Number-belongs-to check (`{nid, dob, mobile}`; Admin session or valid panel `x-device-token` only) |
 | `POST /api/nid/benefit` | FC Bhata benefit check (`{type:"nid\|brn", id, dob}` dob YYYY-MM-DD; Admin session or valid panel `x-device-token` only; returns benefit/programme/applied verdict) |
 | `WS /api/ai/socket` | AI generation socket (first-message auth: API key / admin session, plus active device token from panel origins; HTTP generate remains the fallback) |
@@ -279,6 +280,7 @@ npm test   # node --test, offline/mocked — no Gemini calls, no binary needed
 - `src/epassport.mjs` — e-Passport NID check + admin panel config, MongoDB config/session state (plain or AES-256-GCM encrypted)
 - `src/devices.mjs` — activation-key device control + bhata progress/daily stats (MongoDB `bookmarklet_devices`)
 - `src/family-card-submissions.mjs` — encrypted complete successful-submit records + official score (MongoDB `family_card_submissions`)
+- `src/family-card-registry.mjs` — encrypted saved-family checker + Admin Profile/JSON (MongoDB `family_card_families`)
 - `src/http.mjs` — small HTTP helpers, narrowed credentialed CORS
 - `src/rate-limit.mjs` — per-actor fixed-window limiter (identity/mobile/e-Passport)
 - `src/ai-socket.mjs` / `src/device-socket.mjs` — AI generation socket / live Admin Devices socket

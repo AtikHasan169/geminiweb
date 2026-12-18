@@ -147,12 +147,31 @@ test('validation: head exact, status, ids, photo shape', async () => {
   assert.equal((await service.save(saveBody(HEAD_A), null)).status, 401);
 });
 
-test('admin list is metadata only', async () => {
+test('admin list labels only, profile/json full saved family', async () => {
   const { service } = makeService();
   await service.save(saveBody(HEAD_A), DEVICE);
   const list = await service.adminList({});
   assert.equal(list.status, 200);
   assert.equal(list.payload.families.length, 1);
-  assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_nid));
-  assert.ok(!JSON.stringify(list.payload).includes('draft-1'));
+  assert.equal(list.payload.families[0].head_name_en, 'TEST');
+  assert.equal(list.payload.families[0].draft_id, 'draft-1');
+  assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_nid),
+    'list has no NID/DOB/photos');
+  assert.ok(!JSON.stringify(list.payload).includes('/9j/4AAQ'));
+  const id = list.payload.families[0].id;
+  const profile = await service.adminGet(id);
+  assert.equal(profile.status, 200);
+  assert.equal(profile.payload.profile.head_nid, HEAD_A.head_nid);
+  assert.equal(profile.payload.profile.family.head.name_en, 'TEST');
+  assert.equal(profile.payload.profile.photos.pulled[0].dataUrl, PHOTO);
+  const json = await service.adminJson(id);
+  assert.equal(json.status, 200);
+  assert.match(json.payload.fileName, /\.json$/);
+  const imported = JSON.parse(json.payload.data.toString('utf8'));
+  assert.equal(imported.head.name_en, 'TEST');
+  assert.equal(imported.images.pulled[0].dataUrl, PHOTO,
+    'JSON is existing panel-import shape');
+  assert.equal(imported._family_card_saved.draft_id, 'draft-1');
+  assert.equal((await service.adminGet('../etc')).status, 400);
 });
+

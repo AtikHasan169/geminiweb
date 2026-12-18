@@ -360,6 +360,20 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     if (fcCheck.status === 503) {
       assert.equal(fcCheck.json.code, 'store_unavailable');
     }
+    // Saved-family Profile/JSON: issued Admin session only.
+    const fcId = 'fcfam_' + 'a'.repeat(64);
+    for (const suffix of ['', '/json']) {
+      assert.equal((await call('GET',
+        `/api/admin/family-card/${fcId}${suffix}`)).status, 401);
+      const adminRead = await call('GET',
+        `/api/admin/family-card/${fcId}${suffix}`,
+        { headers: adminHeaders });
+      assert.ok([404, 503].includes(adminRead.status),
+        `admin family-card${suffix} reaches registry`);
+    }
+    assert.equal((await call('POST',
+      `/api/admin/family-card/${fcId}/json`,
+      { headers: adminHeaders })).status, 405);
     // Identity guard answers before the 405 fallback anonymously;
     // past the guard the known path is 405.
     assert.equal((await call('GET', '/api/nid/mobile')).status, 401);

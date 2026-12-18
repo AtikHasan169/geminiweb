@@ -30,6 +30,8 @@ const EpassportAdminCard = lazy(() =>
   import('./components/EpassportAdminCard.tsx').then((m) => ({ default: m.EpassportAdminCard })));
 const IncometaxAdminCard = lazy(() =>
   import('./components/IncometaxAdminCard.tsx').then((m) => ({ default: m.IncometaxAdminCard })));
+const FamilyCardAdminCard = lazy(() =>
+  import('./components/FamilyCardAdminCard.tsx').then((m) => ({ default: m.FamilyCardAdminCard })));
 const DocsView = lazy(() =>
   import('./components/DocsView.tsx').then((m) => ({ default: m.DocsView })));
 const ModelsView = lazy(() =>
@@ -1439,6 +1441,13 @@ for block in msg.content:
 
               <Suspense fallback={null}>
                 <IncometaxAdminCard
+                  adminToken={adminToken}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </Suspense>
+
+              <Suspense fallback={null}>
+                <FamilyCardAdminCard
                   adminToken={adminToken}
                   onUnauthorized={handleUnauthorized}
                 />

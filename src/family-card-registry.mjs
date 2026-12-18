@@ -241,16 +241,71 @@ export function createFamilyCardRegistryService(options = {}) {
     return col.findOne({ [field]: { $in: variants } });
   }
   function metaView(doc, payload) {
+    const head = payload && isPlainObject(payload.family)
+      && isPlainObject(payload.family.head) ? payload.family.head : {};
+    const text = (v) => (typeof v === 'string' && v.length <= 200 ? v : '');
     return {
       status: doc.status,
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
+      head_name_bn: text(head.name_bn || head.nameBn),
+      head_name_en: text(head.name_en || head.nameEn),
       source: doc.source || null,
       panel_version: doc.panelVersion || null,
       updated_at: doc.updatedAt,
       created_at: doc.createdAt,
       photo_count: doc.photoCount || 0,
     };
+  }
+  function profileView(doc, payload) {
+    return {
+      id: doc._id,
+      ...metaView(doc, payload),
+      head_nid: payload.head_nid || '',
+      head_dob: payload.head_dob || '',
+      family: payload.family,
+      photos: payload.photos || { head: [], other: [], pulled: [] },
+      result: payload.result || null,
+      bhata_user: payload.bhata_user || null,
+    };
+  }
+  // Direct panel-import shape: the family record itself, photos in
+  // the existing `images` carrier, saved metadata beside it. The
+  // panel Import button loads this without any conversion.
+  function importView(doc, payload) {
+    const family = isPlainObject(payload.family) ? payload.family : {};
+    return {
+      ...family,
+      images: payload.photos || { head: [], other: [], pulled: [] },
+      _family_card_saved: {
+        id: doc._id,
+        status: doc.status,
+        draft_id: payload.draft_id || '',
+        family_id: payload.family_id || '',
+        head_nid: payload.head_nid || '',
+        head_dob: payload.head_dob || '',
+        source: doc.source || null,
+        panel_version: doc.panelVersion || null,
+        updated_at: doc.updatedAt,
+        created_at: doc.createdAt,
+        result: payload.result || null,
+        bhata_user: payload.bhata_user || null,
+      },
+    };
+  }
+  async function loadAdminDoc(id) {
+    if (!/^fcfam_[a-f0-9]{64}$/.test(String(id || ''))) {
+      return { error: validationError('Saved family id is invalid.') };
+    }
+    return withStore(async (col) => {
+      const secrets = requireSecrets();
+      const doc = await col.findOne({ _id: id });
+      if (!doc) {
+        return { error: errorResult(404, 'not_found',
+          'Saved family not found.') };
+      }
+      return { doc, payload: decryptPayload(doc, secrets) };
+    });
   }
 
   async function check(body) {
@@ -419,20 +474,57 @@ export function createFamilyCardRegistryService(options = {}) {
       if (cursor && typeof cursor.skip === 'function') cursor = cursor.skip(offsetRaw);
       if (cursor && typeof cursor.limit === 'function') cursor = cursor.limit(limitRaw);
       const docs = await cursor.toArray();
+      const secrets = requireSecrets();
       return result(200, {
         ok: true, limit: limitRaw, offset: offsetRaw,
-        families: docs.map((doc) => ({
-          id: doc._id, ...metaView(doc, null),
-          device_id: doc.deviceId || null,
-        })),
+        families: docs.map((doc) => {
+          let payload = null;
+          try { payload = decryptPayload(doc, secrets); } catch { /* label only */ }
+          return {
+            id: doc._id, ...metaView(doc, payload),
+            device_id: doc.deviceId || null,
+          };
+        }),
       });
     });
   }
 
-  return { check, save, adminList };
+  async function adminGet(id) {
+    const loaded = await loadAdminDoc(id);
+    if (loaded.error) return loaded.error;
+    if (loaded.status) return loaded;
+    return result(200, {
+      ok: true, profile: profileView(loaded.doc, loaded.payload),
+    });
+  }
+  async function adminJson(id) {
+    const loaded = await loadAdminDoc(id);
+    if (loaded.error) return loaded.error;
+    if (loaded.status) return loaded;
+    const body = Buffer.from(
+      JSON.stringify(importView(loaded.doc, loaded.payload), null, 2), 'utf8');
+    return result(200, {
+      fileName: exportFileName(loaded.doc, loaded.payload, 'json'),
+      mimeType: 'application/json',
+      data: body,
+    });
+  }
+
+  return { check, save, adminList, adminGet, adminJson };
+}
+
+
+function exportFileName(doc, payload, ext) {
+  const label = String(payload.draft_id || payload.family_id
+    || String(doc._id || '').slice(-8))
+    .replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+    || 'saved';
+  return `family-card-${label}.${ext}`;
 }
 
 const defaultService = createFamilyCardRegistryService();
 export const familyCardRegistryCheck = (body) => defaultService.check(body);
 export const familyCardRegistrySave = (body, actor) => defaultService.save(body, actor);
 export const familyCardRegistryAdminList = (query) => defaultService.adminList(query);
+export const familyCardRegistryAdminGet = (id) => defaultService.adminGet(id);
+export const familyCardRegistryAdminJson = (id) => defaultService.adminJson(id);
