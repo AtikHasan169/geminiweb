@@ -450,3 +450,26 @@ test('fast list/thumb: thumbBlob saved, legacy label+thumb self-heal once', asyn
   const thumb2 = await service.adminThumb(list.payload.families[0].id);
   assert.equal(thumb2.status, 200);
 });
+
+test('application id + PMT score exact visible, preserved on snapshot', async () => {
+  const { service } = makeService();
+  await service.save(saveBody(HEAD_A, {
+    result: { status: 'submitted', applicationId: 'app-77', score: '812' },
+  }), DEVICE);
+  let list = await service.adminList({});
+  assert.equal(list.payload.families[0].application_id, 'app-77');
+  assert.equal(list.payload.families[0].helping.pmt_score, 812);
+  const profile = await service.adminGet(list.payload.families[0].id);
+  assert.equal(profile.payload.profile.application_id, 'app-77');
+  assert.equal(profile.payload.profile.helping.pmt_score, 812);
+  // Autofill snapshot without IDs/score never erases them.
+  await service.save(saveBody(HEAD_A, {
+    status: 'autofill', draft_id: '', family_id: '',
+    result: { status: 'autofill', applicationId: '', score: null },
+  }), DEVICE);
+  list = await service.adminList({});
+  assert.equal(list.payload.families[0].application_id, 'app-77');
+  assert.equal(list.payload.families[0].family_id, 'fam-1');
+  assert.equal(list.payload.families[0].draft_id, 'draft-1');
+  assert.equal(list.payload.families[0].helping.pmt_score, 812);
+});

@@ -143,14 +143,43 @@ function submittedBy466(actor, bhataUser, previous) {
   };
   return Object.values(out).some(Boolean) ? out : null;
 }
+// Application ID + PMT score exact visible in Admin like bhata.
+// Panel saves applicationId/score inside result; older/autofill
+// saves may carry them on family/head or as numeric strings.
+function deriveApplicationId(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  const head = isPlainObject(fam.head) ? fam.head : {};
+  const res = payload && isPlainObject(payload.result) ? payload.result : {};
+  const cands = [payload && payload.application_id, payload && payload.applicationId,
+    res.applicationId, res.application_id, fam.application_id, fam.applicationId,
+    head.application_id, head.applicationId];
+  for (const c of cands) {
+    if ((typeof c === 'string' || typeof c === 'number') && String(c).trim()) {
+      return String(c).trim().slice(0, 128);
+    }
+  }
+  return '';
+}
+function derivePmtScore(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  const head = isPlainObject(fam.head) ? fam.head : {};
+  const res = payload && isPlainObject(payload.result) ? payload.result : {};
+  const cands = [res.score, res.pmt_score, res.pmtScore,
+    payload && payload.pmt_score, fam.pmt_score, fam.pmtScore, fam.score,
+    head.pmt_score, head.pmtScore, head.pmt_score_total, head.score];
+  for (const c of cands) {
+    if (typeof c === 'number' && Number.isFinite(c)) return c;
+    if (typeof c === 'string' && /^-?\d+(\.\d+)?$/.test(c.trim())) return Number(c);
+  }
+  return null;
+}
 function helping466(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
   const head = isPlainObject(fam.head) ? fam.head : {};
   const members = Array.isArray(fam.family_members) ? fam.family_members : [];
   const text = (v) => (typeof v === 'string' || typeof v === 'number'
     ? String(v).slice(0, 120) : '');
-  const score = payload && isPlainObject(payload.result)
-    && typeof payload.result.score === 'number' ? payload.result.score : null;
+  const score = derivePmtScore(payload);
   return {
     member_count: members.length + (Object.keys(head).length ? 1 : 0),
     ward_no: text(fam.ward_no || head.ward_no),
@@ -371,6 +400,8 @@ export function createFamilyCardRegistryService(options = {}) {
     return {
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
+      application_id: payload ? deriveApplicationId(payload) : '',
+      ids_checked: true,
       // Head NID lives only inside this encrypted label (and the
       // encrypted full payload); Admin list/profile may show it,
       // plaintext storage/logs never carry it.
@@ -399,6 +430,7 @@ export function createFamilyCardRegistryService(options = {}) {
       status: doc.status,
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
+      application_id: payload ? deriveApplicationId(payload) : '',
       head_name_bn: text(payload?.head_name_bn || head.name_bn || head.nameBn),
       head_name_en: text(payload?.head_name_en || head.name_en || head.nameEn),
       source: doc.source || null,
@@ -412,8 +444,11 @@ export function createFamilyCardRegistryService(options = {}) {
         || submittedBy466(
           doc.deviceId ? { type: 'device', id: doc.deviceId } : null,
           payload && payload.bhata_user, null),
-      helping: (payload && payload.helping) || (payload && payload.family
-        ? helping466(payload) : null),
+      helping: payload ? { ...(payload.helping || {}),
+        ...(payload.family ? helping466(payload) : {}),
+        pmt_score: derivePmtScore(payload)
+          ?? (payload.helping ? payload.helping.pmt_score ?? null : null),
+      } : null,
       photo_count: doc.photoCount || 0,
     };
   }
@@ -443,6 +478,7 @@ export function createFamilyCardRegistryService(options = {}) {
         status: doc.status,
         draft_id: payload.draft_id || '',
         family_id: payload.family_id || '',
+        application_id: deriveApplicationId(payload),
         head_nid: payload.head_nid || '',
         head_dob: payload.head_dob || '',
         source: doc.source || null,
@@ -591,10 +627,20 @@ export function createFamilyCardRegistryService(options = {}) {
     }
     const photoCount = PHOTO_CATEGORIES
       .reduce((n, cat) => n + photos[cat].length, 0);
+    const applicationId = parseRecordId(
+      body.application_id ?? body.applicationId
+      ?? (isPlainObject(body.result)
+        ? (body.result.applicationId ?? body.result.application_id) : undefined)
+      ?? (isPlainObject(family)
+        ? (family.application_id ?? family.applicationId) : undefined));
+    if (applicationId === null) {
+      return validationError('application_id is invalid.');
+    }
     const payload = {
       version: 1,
       head_nid: head.nid, head_dob: head.dob,
-      draft_id: draftId, family_id: familyId, status,
+      draft_id: draftId, family_id: familyId,
+      application_id: applicationId, status,
       family, photos, result: resultPayload,
       bhata_user: sanitizeBhataUser(body.bhata_user ?? body.bhataUser),
       submitted_by: null, submitted_at: null, first_saved_at: null,
@@ -632,6 +678,14 @@ export function createFamilyCardRegistryService(options = {}) {
           const old = decryptPayload(existing, secrets);
           if (!payload.draft_id && old.draft_id) payload.draft_id = old.draft_id;
           if (!payload.family_id && old.family_id) payload.family_id = old.family_id;
+          if (!payload.application_id) {
+            payload.application_id = deriveApplicationId(old);
+          }
+          // Snapshot without a score never erases a saved PMT score.
+          if (derivePmtScore(payload) === null && derivePmtScore(old) !== null) {
+            payload.result = { ...(isPlainObject(payload.result)
+              ? payload.result : {}), score: derivePmtScore(old) };
+          }
           previousSubmittedBy = old.submitted_by
             || submittedBy466(existing.deviceId
               ? { type: 'device', id: existing.deviceId } : null,
@@ -747,7 +801,7 @@ export function createFamilyCardRegistryService(options = {}) {
           if (doc.labelBlob) {
             payload = decryptBlob(doc.labelBlob, secrets);
           }
-          if (!payload || !payload.head_nid) {
+          if (!payload || !payload.head_nid || !payload.ids_checked) {
             const legacy = doc.blob ? doc : await col.findOne(
               { _id: doc._id }, { projection: { blob: 1 } });
             if (!legacy || !legacy.blob) {

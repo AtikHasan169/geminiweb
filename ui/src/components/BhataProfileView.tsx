@@ -14,6 +14,8 @@ export interface BhataProfileData {
   status?: string;
   draft_id?: string;
   family_id?: string;
+  application_id?: string;
+  result?: Record<string, unknown> | null;
   head_name_bn?: string;
   head_name_en?: string;
   head_nid?: string;
@@ -131,7 +133,18 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
   const dob = profile.head_dob || pick(head, ['dob', 'date_of_birth']);
   const age = txt(head.age) || ageFromDob(dob);
   const cashTotal = cash.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-  const pmtScore = typeof profile.helping?.pmt_score === 'number' ? profile.helping.pmt_score : null;
+  const result = rec(profile.result);
+  const applicationId = profile.application_id
+    || pick(result, ['applicationId', 'application_id'])
+    || pick(fam, ['application_id', 'applicationId'])
+    || pick(head, ['application_id', 'applicationId']);
+  const familyId = profile.family_id || pick(result, ['familyId', 'family_id']);
+  const draftId = profile.draft_id || pick(result, ['draftId', 'draft_id']);
+  const scoreRaw = profile.helping?.pmt_score ?? result.score
+    ?? result.pmt_score ?? fam.pmt_score ?? head.pmt_score;
+  const pmtScore = typeof scoreRaw === 'number' ? scoreRaw
+    : (typeof scoreRaw === 'string' && /^-?\d+(\.\d+)?$/.test(scoreRaw.trim())
+      ? Number(scoreRaw) : null);
 
   const memberRows = [
     { r: head, relation: 'নিজ (খানাপ্রধান)' },
@@ -149,9 +162,13 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
           <p className="text-lg font-bold" style={{ color: NAVY }}>গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</p>
           <p className="text-[15px] font-semibold text-slate-800">সমাজসেবা অধিদপ্তর</p>
           <p className="mt-1 text-base font-bold" style={{ color: NAVY }}>পরিবার কার্ড অনলাইন আবেদনপত্র</p>
-          <p className="mt-1 text-xs text-slate-600">
-            {profile.family_id ? <>পরিবার আইডি: <b>{profile.family_id}</b>{' · '}</> : null}
-            {profile.draft_id ? <>খসড়া আইডি: <b>{profile.draft_id}</b>{' · '}</> : null}
+          <p className="mt-1.5 text-[13px] leading-relaxed text-slate-700">
+            আবেদন আইডি: <b>{applicationId || '—'}</b>{' · '}
+            পরিবার আইডি: <b>{familyId || '—'}</b>{' · '}
+            খসড়া আইডি: <b>{draftId || '—'}</b>
+          </p>
+          <p className="mt-0.5 text-[13px] text-slate-700">
+            PMT স্কোর: <b>{pmtScore !== null ? pmtScore : '—'}</b>{' · '}
             অবস্থা: <b>{statusText}</b>
             {savedText ? <>{' · '}সংরক্ষিত: {savedText}</> : null}
           </p>
@@ -219,7 +236,7 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
 
       <Section title="PMT তথ্য">
         <Rows rows={[
-          ['PMT স্কোর', pmtScore !== null ? String(pmtScore) : ''],
+          ['PMT স্কোর', pmtScore !== null ? String(pmtScore) : '—'],
           ['ঘরের সংখ্যা', txt(head.no_of_room) || txt(head.no_of_room_name)],
         ]} />
       </Section>

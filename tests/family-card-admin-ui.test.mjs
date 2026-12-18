@@ -94,7 +94,7 @@ test('head NID in list row, profile and search', () => {
   assert.match(card, /head_nid\?: string/);
   assert.match(card, /<CopyNid nid=\{family\.head_nid\} \/>/);
   assert.match(card, /<CopyNid nid=\{profile\.head_nid\} \/>/);
-  assert.match(card, /f\.head_name_en, f\.head_nid, f\.draft_id/);
+  assert.match(card, /f\.head_name_en, f\.head_nid, f\.application_id, f\.draft_id/);
   assert.match(card, /Search name, NID, Draft\/Family ID/);
 });
 
@@ -134,4 +134,11 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
   assert.match(card, /Minimize profile/);
   assert.match(card, /Expand profile/);
   assert.match(card, /aria-expanded=\{!profileMinimized\}/);
+  // Application/Family/Draft IDs + PMT score exact visible like bhata.
+  for (const label of ['আবেদন আইডি', 'পরিবার আইডি', 'খসড়া আইডি', 'PMT স্কোর']) {
+    assert.ok(view.includes(label), `missing ID/PMT label ${label}`);
+  }
+  assert.match(view, /applicationId \|\| '—'/);
+  assert.match(card, /Application \$\{family\.application_id\}/);
+  assert.match(card, /PMT \$\{family\.helping\.pmt_score\}/);
 });

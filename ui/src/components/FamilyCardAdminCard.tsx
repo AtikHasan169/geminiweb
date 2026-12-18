@@ -29,6 +29,7 @@ interface SavedFamilyMeta {
   status?: string;
   draft_id?: string;
   family_id?: string;
+  application_id?: string;
   head_name_bn?: string;
   head_name_en?: string;
   head_nid?: string;
@@ -372,12 +373,12 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
       }
       if (!q) return true;
       return [
-        f.head_name_bn, f.head_name_en, f.head_nid, f.draft_id, f.family_id, f.status, f.source,
+        f.head_name_bn, f.head_name_en, f.head_nid, f.application_id, f.draft_id, f.family_id, f.status, f.source,
         f.submitted_by?.device_assigned_name, f.submitted_by?.device_id,
         f.submitted_by?.bhata_username, f.submitted_by?.bhata_full_name,
         f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
         f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
-        f.helping?.ward_no, f.helping?.village, f.helping?.post_code,
+        f.helping?.ward_no, f.helping?.village, f.helping?.post_code, f.helping?.pmt_score,
         f.first_saved_at, f.last_saved_at, f.submitted_at,
         fmtDate(f.first_saved_at), fmtDate(f.last_saved_at), fmtDate(f.submitted_at),
       ].some((v) => text(v).toLowerCase().includes(q));
@@ -576,8 +577,11 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 {family.head_name_bn && family.head_name_en ? `${family.head_name_bn} · ` : ''}
                 {family.status || 'saved'}
                 {family.head_nid ? <> · <CopyNid nid={family.head_nid} /></> : ''}
-                {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
+                {family.application_id ? ` · Application ${family.application_id}` : ''}
                 {family.family_id ? ` · Family ${family.family_id}` : ''}
+                {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
+                {typeof family.helping?.pmt_score === 'number'
+                  ? ` · PMT ${family.helping.pmt_score}` : ''}
                 {` · ${family.photo_count || 0} photos`}
                 {family.updated_at ? ` · ${fmtDate(family.updated_at)}` : ''}
                 {family.label_error ? ' · label could not be decrypted — tap Profile for exact error' : ''}
