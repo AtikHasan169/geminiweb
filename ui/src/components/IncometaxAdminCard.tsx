@@ -75,6 +75,8 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   const [profiles, setProfiles] = useState<Array<Record<string, unknown>>>([]);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [profileQuery, setProfileQuery] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyVisibleCount, setHistoryVisibleCount] = useState(10);
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 1000);
@@ -113,6 +115,10 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
   useEffect(() => { void loadStatus(); void loadProfiles(); }, [loadStatus, loadProfiles]);
 
   async function viewProfile(id: string) {
+    if (selected && String(selected.id) === id) {
+      setSelected(null);
+      return;
+    }
     try {
       const res = await fetch(`/api/admin/incometax/profiles/${id}`, { headers: headers() });
       if (res.status === 401) { onUnauthorized?.(); return; }
@@ -669,9 +675,16 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
 
       <div className="mt-5 border-t border-slate-100 pt-5 dark:border-slate-800">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <button
+            type="button"
+            aria-expanded={historyOpen}
+            aria-controls="saved-verify-history-list"
+            onClick={() => setHistoryOpen((open) => !open)}
+            className="flex min-h-[44px] items-center gap-2 text-left text-sm font-semibold text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 dark:text-slate-100"
+          >
+            <span aria-hidden="true">{historyOpen ? '▾' : '▸'}</span>
             Saved Verify History ({profiles.length})
-          </h3>
+          </button>
           <button type="button" onClick={() => void loadProfiles()} className={ghostBtn}>
             Refresh
           </button>
@@ -679,17 +692,30 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
         <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
           Every successful verify is saved encrypted in MongoDB with full profile and photo.
         </p>
-        <input aria-label="Search saved Income Tax data" value={profileQuery} onChange={(e) => setProfileQuery(e.target.value)} placeholder="Search name, NID, PIN or mobile…" className={`${inputClass} mt-3`} />
-        <div className="mt-3 space-y-2">
-          {profiles.map((item) => (
+        <input
+          aria-label="Search saved Income Tax data"
+          value={profileQuery}
+          onChange={(e) => {
+            setProfileQuery(e.target.value);
+            setHistoryVisibleCount(10);
+            if (e.target.value.trim()) setHistoryOpen(true);
+          }}
+          placeholder="Search name, NID, PIN or mobile…"
+          className={`${inputClass} mt-3`}
+        />
+        {historyOpen && (
+        <div id="saved-verify-history-list" className="mt-3 space-y-2">
+          {profiles.slice(0, historyVisibleCount).map((item) => (
             <button
               key={String(item.id)}
               type="button"
               onClick={() => void viewProfile(String(item.id))}
+              aria-expanded={selected?.id === item.id}
               aria-pressed={selected?.id === item.id}
               className={`flex min-h-[44px] w-full flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 ${selected?.id === item.id ? 'border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/40' : 'border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-[#090D16]'}`}
             >
               <span className="font-semibold text-slate-900 dark:text-slate-100">
+                <span aria-hidden="true">{selected?.id === item.id ? '▾ ' : '▸ '}</span>
                 {String(item.name || item.nameEn || 'Unknown')}
               </span>
               <span className="font-mono text-slate-500 dark:text-slate-400">
@@ -702,7 +728,35 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           {profiles.length === 0 && (
             <p className="text-xs text-slate-500 dark:text-slate-400">No saved verify history yet.</p>
           )}
+          {profiles.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Showing {Math.min(historyVisibleCount, profiles.length)} of {profiles.length}
+              </span>
+              <span className="flex flex-wrap gap-2">
+                {historyVisibleCount > 10 && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryVisibleCount(10)}
+                    className={ghostBtn}
+                  >
+                    Show less
+                  </button>
+                )}
+                {historyVisibleCount < profiles.length && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryVisibleCount((count) => count + 10)}
+                    className={ghostBtn}
+                  >
+                    Show more
+                  </button>
+                )}
+              </span>
+            </div>
+          )}
         </div>
+        )}
         {selected && (() => {
           const profile = (selected.profile && typeof selected.profile === 'object'
             ? selected.profile : {}) as Record<string, unknown>;
