@@ -18,7 +18,7 @@ test('saved families fetch times out with exact Refresh status', () => {
 
 test('saved families auth, empty and count states are exact', () => {
   assert.match(card, /requires an Admin login session\. Sign in again, then tap Refresh/);
-  assert.match(card, /saved \$\{families\.length === 1 \? 'family' : 'families'\} in MongoDB/);
+  assert.match(card, /saved \$\{total === 1 \? 'family' : 'families'\} in MongoDB/);
   assert.match(card, /No saved family in MongoDB yet/);
   assert.match(card, /Saved to MongoDB family checker/);
   assert.match(card, /Manual website submit alone does not save here/);
@@ -32,4 +32,13 @@ test('profile loading is visible and profile scrolls into view', () => {
   assert.match(card, /Applicant photo/);
   assert.match(card, /Signature/);
   assert.match(card, /Download JSON/);
+});
+
+test('saved families card is stable: memo, load once, no lock loop', () => {
+  assert.match(card, /export const FamilyCardAdminCard = memo\(/);
+  assert.match(card, /loadInFlightRef/);
+  assert.match(card, /tokenRef\.current/);
+  assert.doesNotMatch(card, /onUnauthorized\?\.\(\)/);
+  assert.match(card, /refreshing…/);
+  assert.match(card, /showing latest/);
 });

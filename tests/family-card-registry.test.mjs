@@ -17,6 +17,7 @@ class FakeCollection {
     });
   }
   async createIndex() { return 'idx'; }
+  async countDocuments() { return this.docs.size; }
   async findOne(query) {
     for (const doc of this.docs.values()) {
       if (this.matches(doc, query)) return structuredClone(doc);
@@ -153,6 +154,8 @@ test('admin list labels only, profile/json full saved family', async () => {
   const list = await service.adminList({});
   assert.equal(list.status, 200);
   assert.equal(list.payload.families.length, 1);
+  assert.equal(list.payload.count, 1, 'exact total count');
+  assert.equal(list.payload.returned, 1);
   assert.equal(list.payload.families[0].head_name_en, 'TEST');
   assert.equal(list.payload.families[0].draft_id, 'draft-1');
   assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_nid),

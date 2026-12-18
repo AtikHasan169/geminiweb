@@ -548,9 +548,17 @@ export function createFamilyCardRegistryService(options = {}) {
           ...(labelError ? { label_error: true } : {}),
         });
       }
+      // Exact total in MongoDB, not just this page: the Admin
+      // status must never show a page size (or a stale 0) as
+      // the saved-family count.
+      let total = null;
+      if (typeof col.countDocuments === 'function') {
+        total = await col.countDocuments({});
+      }
       return result(200, {
         ok: true, limit: limitRaw, offset: offsetRaw,
-        count: families.length,
+        count: typeof total === 'number' ? total : families.length,
+        returned: families.length,
         families,
       });
     }, { timeoutMs: adminTimeoutMs });

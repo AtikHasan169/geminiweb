@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FileJson, RefreshCw, ShieldCheck, UserRound } from 'lucide-react';
 
 interface SavedFamilyMeta {
@@ -79,7 +79,7 @@ function photoSrc(photo: SavedPhoto): string {
 // List shows name/Draft/status labels; Profile and JSON load
 // the full encrypted record only after an explicit Admin click.
 // JSON is the direct panel-import shape (family + images).
-export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
+export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToken }: Props) {
   const [families, setFamilies] = useState<SavedFamilyMeta[]>([]);
   const [profile, setProfile] = useState<SavedFamilyProfile | null>(null);
   const [query, setQuery] = useState('');
@@ -87,42 +87,61 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [loadedAt, setLoadedAt] = useState('');
+  const [total, setTotal] = useState(0);
   const profileRef = useRef<HTMLDivElement | null>(null);
+  // Stable load: parent Admin re-renders (usage poll, device
+  // updates) and sliding-token rotation must not retrigger the
+  // list fetch or remount/flicker this card. Token is read from
+  // a ref; the effect below runs once per mount.
+  const tokenRef = useRef(adminToken);
+  tokenRef.current = adminToken;
+  const loadInFlightRef = useRef<Promise<void> | null>(null);
 
   const headers = useCallback((): Record<string, string> => (
-    adminToken ? { Authorization: `Bearer ${adminToken}` } : {}
-  ), [adminToken]);
+    tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}
+  ), []);
 
-  const load = useCallback(async () => {
-    setBusy('list'); setError('');
-    try {
-      const res = await fetchWithTimeout('/api/admin/family-card?limit=100', {
-        headers: headers(), cache: 'no-store',
-      }, 'Saved families list');
-      const data = await res.json().catch(() => ({})) as {
-        families?: SavedFamilyMeta[]; count?: number;
-        error?: string; detail?: string;
-      };
-      if (res.status === 401) {
-        setError(data.error || data.detail
-          || 'Saved Family Card list requires an Admin login session. Sign in again, then tap Refresh.');
-        onUnauthorized?.();
-        return;
-      }
-      if (!res.ok) {
-        throw new Error(data.error || data.detail
-          || `Saved families could not load (HTTP ${res.status}).`);
-      }
-      if (!Array.isArray(data.families)) {
-        throw new Error('Saved families list returned an invalid response. Tap Refresh.');
-      }
-      setFamilies(data.families);
-      setLoaded(true);
-      setLoadedAt(new Date().toLocaleTimeString());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Saved families could not load.');
-    } finally { setBusy(''); }
-  }, [headers, onUnauthorized]);
+  const load = useCallback((): Promise<void> => {
+    if (loadInFlightRef.current) return loadInFlightRef.current;
+    const run = (async () => {
+      setBusy('list'); setError('');
+      try {
+        const res = await fetchWithTimeout('/api/admin/family-card?limit=100', {
+          headers: headers(), cache: 'no-store',
+        }, 'Saved families list');
+        const data = await res.json().catch(() => ({})) as {
+          families?: SavedFamilyMeta[]; count?: number; returned?: number;
+          error?: string; detail?: string;
+        };
+        if (res.status === 401) {
+          // Exact status only. Calling onUnauthorized here locked
+          // the whole Admin view, remounted every card on unlock,
+          // refetched, and looped (visible flicker).
+          setError(data.error || data.detail
+            || 'Saved Family Card list requires an Admin login session. Sign in again, then tap Refresh.');
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || data.detail
+            || `Saved families could not load (HTTP ${res.status}).`);
+        }
+        if (!Array.isArray(data.families)) {
+          throw new Error('Saved families list returned an invalid response. Tap Refresh.');
+        }
+        setFamilies(data.families);
+        setTotal(typeof data.count === 'number' ? data.count : data.families.length);
+        setLoaded(true);
+        setLoadedAt(new Date().toLocaleTimeString());
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Saved families could not load.');
+      } finally { setBusy(''); }
+    })();
+    loadInFlightRef.current = run;
+    void run.finally(() => {
+      if (loadInFlightRef.current === run) loadInFlightRef.current = null;
+    });
+    return run;
+  }, [headers]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -146,7 +165,6 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
       if (res.status === 401) {
         setError(data.error || data.detail
           || 'Saved Family Card profile requires an Admin login session. Sign in again.');
-        onUnauthorized?.();
         return;
       }
       if (!res.ok || !data.profile) {
@@ -172,7 +190,6 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
         const data = await res.json().catch(() => ({})) as { error?: string; detail?: string };
         setError(data.error || data.detail
           || 'Saved Family Card JSON requires an Admin login session. Sign in again.');
-        onUnauthorized?.();
         return;
       }
       if (!res.ok) {
@@ -244,17 +261,17 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
       )}
 
       <p role="status" className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-        {busy === 'list'
-          ? 'Loading saved families…'
-          : loaded
-            ? `${families.length} saved ${families.length === 1 ? 'family' : 'families'} in MongoDB${loadedAt ? ` · checked ${loadedAt}` : ''}`
+        {loaded
+          ? `${total} saved ${total === 1 ? 'family' : 'families'} in MongoDB${families.length < total ? ` · showing latest ${families.length}` : ''}${loadedAt ? ` · checked ${loadedAt}` : ''}${busy === 'list' ? ' · refreshing…' : ''}`
+          : busy === 'list'
+            ? 'Loading saved families…'
             : 'Saved families not loaded yet.'}
       </p>
 
       <div className="mt-4 space-y-2">
         {visible.length === 0 && (
           <div className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-            {busy === 'list'
+            {busy === 'list' && !loaded
               ? 'Loading saved families…'
               : error
                 ? 'Saved families could not be shown. Fix the error above, then tap Refresh.'
@@ -383,4 +400,4 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
       )}
     </section>
   );
-}
+});
