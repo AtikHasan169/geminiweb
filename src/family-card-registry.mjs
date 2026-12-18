@@ -183,6 +183,12 @@ export function createFamilyCardRegistryService(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const adminTimeoutMs = Number.isFinite(options.adminTimeoutMs)
     && options.adminTimeoutMs > 0 ? options.adminTimeoutMs : 12_000;
+  // Panel fetch aborts at 12s and then shows a generic
+  // "MongoDB unreachable". Bound check/save server-side well
+  // inside that, retry one transient store failure, and return
+  // the exact reason instead of hanging past the panel abort.
+  const storeTimeoutMs = Number.isFinite(options.storeTimeoutMs)
+    && options.storeTimeoutMs > 0 ? options.storeTimeoutMs : 7_000;
 
   async function collection() {
     if (options.collection) return options.collection;
@@ -202,52 +208,100 @@ export function createFamilyCardRegistryService(options = {}) {
   }
   async function withStore(fn, storeOptions = {}) {
     const timeoutMs = Number(storeOptions.timeoutMs || 0);
-    const run = async () => {
-    let col;
-    try { col = await collection(); } catch { col = null; }
-    if (!col) {
-      return errorResult(503, 'store_unavailable',
-        'Family checker unavailable — MongoDB is not configured or unreachable. '
-        + 'Saved-family check could not run.');
-    }
-    try {
-      if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
-        indexedCollections.add(col);
-        Promise.allSettled([
-          col.createIndex({ headHashes: 1 }),
-          col.createIndex({ draftHashes: 1 }),
-          col.createIndex({ familyHashes: 1 }),
-          col.createIndex({ updatedAt: -1 }),
-        ]).catch(() => {});
-      }
-      return await fn(col);
-    } catch (err) {
-      if (err && err.code === 'validation_error') return validationError(err.message);
-      if (err && err.code === 'encryption_not_configured') {
-        return errorResult(503, 'encryption_not_configured', err.message);
-      }
-      if (err && err.code === 'decryption_failed') {
-        return errorResult(500, 'decryption_failed', err.message);
-      }
-      return errorResult(503, 'store_unavailable',
-        'Family checker unavailable — MongoDB is not configured or unreachable. '
-        + 'Saved-family check could not run.');
-    }
+    const action = storeOptions.action || 'check';
+    const retryDelayMs = Number.isFinite(options.retryDelayMs)
+      ? options.retryDelayMs : 400;
+    const logStoreError = (stage, err) => {
+      // Exact server log for diagnosis; never citizen data/payload.
+      try {
+        console.error('[family-card-registry] store error', {
+          action, stage,
+          name: err && err.name ? String(err.name).slice(0, 80) : 'Error',
+          code: err && err.code ? String(err.code).slice(0, 80) : '',
+          message: String((err && err.message) || err || '')
+            .slice(0, 240),
+        });
+      } catch { /* logging must never break the response */ }
     };
-    if (!timeoutMs) return run();
-    let timer = null;
-    try {
-      return await Promise.race([
-        run(),
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(errorResult(503, 'store_timeout',
-            `Saved families timed out after ${Math.ceil(timeoutMs / 1000)} seconds `
-            + '— MongoDB did not answer. Tap Refresh to try again.')), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+    const runOnce = async () => {
+      let col;
+      try {
+        col = await collection();
+      } catch (err) {
+        logStoreError('connect', err);
+        return errorResult(503, 'store_unavailable',
+          `Family checker ${action} failed on server — MongoDB `
+          + 'connection failed (unreachable). Press Auto-Fill again '
+          + 'to retry.');
+      }
+      if (!col) {
+        logStoreError('connect', new Error('MongoDB not configured'));
+        return errorResult(503, 'store_unavailable',
+          `Family checker ${action} failed on server — MongoDB is `
+          + 'not configured on the backend.');
+      }
+      try {
+        if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
+          indexedCollections.add(col);
+          Promise.allSettled([
+            col.createIndex({ headHashes: 1 }),
+            col.createIndex({ draftHashes: 1 }),
+            col.createIndex({ familyHashes: 1 }),
+            col.createIndex({ updatedAt: -1 }),
+          ]).catch(() => {});
+        }
+        return await fn(col);
+      } catch (err) {
+        if (err && err.code === 'validation_error') return validationError(err.message);
+        if (err && err.code === 'encryption_not_configured') {
+          return errorResult(503, 'encryption_not_configured', err.message);
+        }
+        if (err && err.code === 'decryption_failed') {
+          return errorResult(500, 'decryption_failed', err.message);
+        }
+        logStoreError('operation', err);
+        return errorResult(503, 'store_unavailable',
+          `Family checker ${action} failed on server — MongoDB `
+          + 'operation failed (unreachable or rejected). Press '
+          + 'Auto-Fill again to retry.');
+      }
+    };
+    const runTimed = async () => {
+      if (!timeoutMs) return runOnce();
+      let timer = null;
+      try {
+        return await Promise.race([
+          runOnce(),
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              logStoreError('timeout',
+                new Error(`no answer in ${timeoutMs}ms`));
+              resolve(errorResult(503, 'store_timeout',
+                action === 'list'
+                  ? `Saved families timed out after ${Math.ceil(timeoutMs / 1000)} seconds `
+                    + '— MongoDB did not answer. Tap Refresh to try again.'
+                  : `Family checker ${action} timed out on server after `
+                    + `${Math.ceil(timeoutMs / 1000)} seconds — MongoDB did not `
+                    + 'answer. Press Auto-Fill again to retry.'));
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    let out = await runTimed();
+    // One automatic retry for a transient store failure/timeout
+    // (the one-time save failure Atik saw). Save is an upsert of
+    // the same head record, so retrying cannot duplicate it.
+    if (storeOptions.retryOnce && out && out.status === 503
+        && ['store_unavailable', 'store_timeout'].includes(out.payload?.code)) {
+      if (retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+      out = await runTimed();
     }
+    return out;
   }
   function decryptBlob(blob, secrets) {
     for (const secret of secrets) {
@@ -342,7 +396,7 @@ export function createFamilyCardRegistryService(options = {}) {
           'Saved family not found.') };
       }
       return { doc, payload: decryptPayload(doc, secrets) };
-    }, { timeoutMs: adminTimeoutMs });
+    }, { timeoutMs: adminTimeoutMs, action: 'list' });
   }
 
   async function check(body) {
@@ -384,7 +438,7 @@ export function createFamilyCardRegistryService(options = {}) {
           result: payload.result || null,
         },
       });
-    });
+    }, { timeoutMs: storeTimeoutMs, action: 'check', retryOnce: true });
   }
 
   async function save(body, actor) {
@@ -515,7 +569,7 @@ export function createFamilyCardRegistryService(options = {}) {
         ok: true, created: !existing,
         saved: metaView({ ...doc, createdAt: existing?.createdAt || nowIso }, payload),
       });
-    });
+    }, { timeoutMs: storeTimeoutMs, action: 'save', retryOnce: true });
   }
 
   async function adminList(query = {}) {
@@ -584,7 +638,7 @@ export function createFamilyCardRegistryService(options = {}) {
         returned: families.length,
         families,
       });
-    }, { timeoutMs: adminTimeoutMs });
+    }, { timeoutMs: adminTimeoutMs, action: 'list' });
   }
 
   async function adminGet(id) {

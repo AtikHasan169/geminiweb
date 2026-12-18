@@ -267,3 +267,45 @@ test('v459 every-click overwrite: snapshot no ID, refill, consent, submit, no do
   assert.equal(check.payload.saved.family.head.name_en, 'V5', 'data still latest');
   assert.equal(collection.docs.size, 1);
 });
+
+test('save retries one transient Mongo failure and succeeds', async () => {
+  const collection = new FakeCollection();
+  const realFindOne = collection.findOne.bind(collection);
+  let calls = 0;
+  collection.findOne = async (q) => {
+    calls += 1;
+    if (calls === 1) throw new Error('connection reset (synthetic)');
+    return realFindOne(q);
+  };
+  const service = createFamilyCardRegistryService({
+    collection, secret: 'test-registry-secret', retryDelayMs: 0,
+  });
+  const saved = await service.save(saveBody(HEAD_A), DEVICE);
+  assert.equal(saved.status, 201);
+  assert.ok(calls >= 2, 'retried after transient failure');
+});
+
+test('hanging Mongo save returns exact store_timeout, never hangs', async () => {
+  const hanging = {
+    async createIndex() { return 'idx'; },
+    findOne() { return new Promise(() => {}); },
+  };
+  const service = createFamilyCardRegistryService({
+    collection: hanging, secret: 'test-registry-secret',
+    storeTimeoutMs: 25, retryDelayMs: 0,
+  });
+  const saved = await service.save(saveBody(HEAD_A), DEVICE);
+  assert.equal(saved.status, 503);
+  assert.equal(saved.payload.code, 'store_timeout');
+  assert.match(saved.payload.error, /save timed out on server/);
+  assert.match(saved.payload.error, /Press Auto-Fill again/);
+});
+
+test('mongo not configured is exact, distinct from unreachable', async () => {
+  const service = createFamilyCardRegistryService({
+    getCollection: async () => null, secret: 'x', retryDelayMs: 0,
+  });
+  const saved = await service.save(saveBody(HEAD_A), DEVICE);
+  assert.equal(saved.status, 503);
+  assert.match(saved.payload.error, /not configured on the backend/);
+});
