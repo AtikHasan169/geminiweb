@@ -79,3 +79,11 @@ test('device filter/visit and date filters with AM/PM exact time', () => {
   assert.match(card, /hour12: true/);
   assert.match(card, /Clear filters/);
 });
+
+test('head NID in list row, profile and search', () => {
+  assert.match(card, /head_nid\?: string/);
+  assert.match(card, /family\.head_nid \? ` · NID \$\{family\.head_nid\}`/);
+  assert.match(card, /profile\.head_nid \? ` · NID \$\{profile\.head_nid\}`/);
+  assert.match(card, /f\.head_name_en, f\.head_nid, f\.draft_id/);
+  assert.match(card, /Search name, NID, Draft\/Family ID/);
+});

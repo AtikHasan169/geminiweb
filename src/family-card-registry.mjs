@@ -371,6 +371,10 @@ export function createFamilyCardRegistryService(options = {}) {
     return {
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
+      // Head NID lives only inside this encrypted label (and the
+      // encrypted full payload); Admin list/profile may show it,
+      // plaintext storage/logs never carry it.
+      head_nid: payload ? (payload.head_nid || '') : '',
       head_name_bn: text(head.name_bn || head.nameBn),
       head_name_en: text(head.name_en || head.nameEn),
       // (v4.9.466) Encrypted label carries submitted-by + helping
@@ -710,8 +714,23 @@ export function createFamilyCardRegistryService(options = {}) {
           // count; Profile then names the decryption failure.
           labelError = true;
         }
+        if (payload && !payload.head_nid && doc.labelBlob) {
+          // Older label has no head NID yet: read it once from
+          // the encrypted full payload so the existing record
+          // shows NID immediately; next save writes it into the
+          // encrypted label. Failure keeps the row, NID blank.
+          try {
+            const legacy = await col.findOne(
+              { _id: doc._id }, { projection: { blob: 1 } });
+            if (legacy && legacy.blob) {
+              payload = { ...payload,
+                head_nid: decryptPayload(legacy, secrets).head_nid || '' };
+            }
+          } catch { /* Profile names the exact failure */ }
+        }
         families.push({
           id: doc._id, ...metaView(doc, payload),
+          head_nid: payload ? (payload.head_nid || '') : '',
           device_id: doc.deviceId || null,
           ...(labelError ? { label_error: true } : {}),
         });

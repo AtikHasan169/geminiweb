@@ -159,8 +159,10 @@ test('admin list labels only, profile/json full saved family', async () => {
   assert.equal(list.payload.returned, 1);
   assert.equal(list.payload.families[0].head_name_en, 'TEST');
   assert.equal(list.payload.families[0].draft_id, 'draft-1');
-  assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_nid),
-    'list has no NID/DOB/photos');
+  assert.equal(list.payload.families[0].head_nid, HEAD_A.head_nid,
+    'Admin list shows head NID from encrypted label');
+  assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_dob),
+    'list has no DOB');
   assert.ok(!JSON.stringify(list.payload).includes('/9j/4AAQ'));
   const id = list.payload.families[0].id;
   const profile = await service.adminGet(id);

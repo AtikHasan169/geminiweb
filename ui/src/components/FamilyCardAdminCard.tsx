@@ -27,6 +27,7 @@ interface SavedFamilyMeta {
   family_id?: string;
   head_name_bn?: string;
   head_name_en?: string;
+  head_nid?: string;
   source?: string | null;
   panel_version?: string | null;
   updated_at?: string;
@@ -48,7 +49,6 @@ interface SavedPhoto {
 }
 
 interface SavedFamilyProfile extends SavedFamilyMeta {
-  head_nid?: string;
   head_dob?: string;
   family?: Record<string, unknown>;
   photos?: Record<string, SavedPhoto[]>;
@@ -321,7 +321,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
       }
       if (!q) return true;
       return [
-        f.head_name_bn, f.head_name_en, f.draft_id, f.family_id, f.status, f.source,
+        f.head_name_bn, f.head_name_en, f.head_nid, f.draft_id, f.family_id, f.status, f.source,
         f.submitted_by?.device_assigned_name, f.submitted_by?.device_id,
         f.submitted_by?.bhata_username, f.submitted_by?.bhata_full_name,
         f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
@@ -431,7 +431,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         aria-label="Search saved Family Card families"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search name, Draft/Family ID, device, bhata username, user ID, ward, village or date…"
+        placeholder="Search name, NID, Draft/Family ID, device, bhata username, user ID, ward, village or date…"
         className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
       />
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -524,6 +524,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 {family.head_name_bn && family.head_name_en ? `${family.head_name_bn} · ` : ''}
                 {family.status || 'saved'}
+                {family.head_nid ? ` · NID ${family.head_nid}` : ''}
                 {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
                 {family.family_id ? ` · Family ${family.family_id}` : ''}
                 {` · ${family.photo_count || 0} photos`}
