@@ -1,0 +1,294 @@
+import type { ReactNode } from 'react';
+
+/**
+ * Saved Family profile rendered like the bhata website profile / official
+ * application PDF: white sheet, Nikosh Bangla font (Hind Siliguri web
+ * fallback), navy #1c3b68 section bars, bordered label/value tables,
+ * sections in bhata order, exact photo slots
+ * (image = applicant, signature, house_image = home/house).
+ * Bangla option labels come from the bhata offline reference lookups.
+ */
+
+export interface BhataPhoto { name?: string; slot?: string; base64?: string; dataUrl?: string }
+export interface BhataProfileData {
+  status?: string;
+  draft_id?: string;
+  family_id?: string;
+  head_name_bn?: string;
+  head_name_en?: string;
+  head_nid?: string;
+  head_dob?: string;
+  family?: Record<string, unknown>;
+  photos?: Record<string, BhataPhoto[]>;
+  helping?: {
+    member_count?: number; ward_no?: string; village?: string;
+    post_code?: string; head_mobile_masked?: string; pmt_score?: number | null;
+  } | null;
+}
+
+const EDU: Record<string, string> = { '88': 'নিরক্ষর', '188': 'প্রাক-প্রাথমিক', '189': '১ম শ্রেণি', '190': '১ম–৪র্থ শ্রেণি পাশ', '191': '৫ম/পিইসি/ইবতেদায়ী', '192': '৬ষ্ঠ–৭ম', '89': 'অষ্টম শ্রেণি/জেএসসি', '193': '৯ম', '90': 'এসএসসি/দাখিল', '91': 'এইচএসসি/আলিম', '92': 'স্নাতক (সম্মান)', '93': 'স্নাতকোত্তর/কামিল', '194': 'পিএইচডি', '195': 'এমবিবিএস/বিডিএস', '196': 'নার্সিং/মিডওয়াইফারি', '197': 'ইঞ্জিনিয়ারিং (বিএসসি+)', '198': 'ডিপ্লোমা', '199': 'উপানুষ্ঠানিক', '94': 'অন্যান্য' };
+const PROF: Record<string, string> = { '210': 'কৃষিকাজ', '211': 'ব্যবসা', '212': 'বেসরকারি চাকরি', '213': 'সরকারি চাকরি', '214': 'কৃষি/অকৃষি দিনমজুর', '215': 'গার্মেন্টস কর্মী', '216': 'রিকশা/ভ্যানচালক', '217': 'পরিবহন শ্রমিক', '218': 'হোটেল/রেস্টুরেন্ট কর্মী', '219': 'গৃহকর্মী', '220': 'ছাত্র/ছাত্রী', '221': 'শিক্ষানবিশ', '222': 'বেকার', '223': 'অবসরপ্রাপ্ত/পেনশনভোগী', '224': 'বয়স্ক/অক্ষম/অসুস্থ', '225': 'গৃহিণী', '275': 'প্রযোজ্য নয়', '226': 'অন্যান্য' };
+const REL: Record<string, string> = { '260': 'নিজ', '157': 'পিতা', '158': 'মাতা', '159': 'স্বামী', '160': 'পুত্র', '161': 'কন্যা', '173': 'দাদা', '174': 'দাদী', '175': 'ভাই', '176': 'বোন', '177': 'শ্বশুর', '178': 'শ্বাশুড়ি', '179': 'দেবর', '180': 'ননদ', '182': 'ছেলের বউ', '183': 'নাতি', '184': 'নাতিন', '186': 'স্ত্রী', '187': 'জামাতা', '262': 'বেতনভুক্ত গৃহকর্মী', '263': 'অন্যান্য আত্মীয়', '264': 'অনাত্মীয়', '265': 'শ্যালক/শ্যালিকা' };
+const CASH: Record<string, string> = { '266': 'খাদ্য ও পরিবারের ভরণপোষণ', '267': 'চিকিৎসা', '268': 'সন্তানের শিক্ষা', '269': 'বাসস্থান নির্মান/মেরামত', '270': 'পোশাক/বস্ত্র/কাপড় ক্রয়', '271': 'আয়বর্ধক কর্মসূচি', '272': 'সঞ্চয়', '273': 'ঋণ পরিশোধ', '274': 'অন্যান্য' };
+const RELIGION: Record<string, string> = { '96': 'ইসলাম', '97': 'হিন্দু', '98': 'বৌদ্ধ', '99': 'খ্রিষ্টান', '100': 'অন্যান্য' };
+const GENDER: Record<string, string> = { '23': 'পুরুষ', '24': 'নারী', '95': 'হিজড়া', '1': 'পুরুষ', '2': 'নারী', '3': 'হিজড়া' };
+const MARITAL: Record<string, string> = { '1': 'বিবাহিত', '2': 'অবিবাহিত', '3': 'বিধবা/বিপত্নীক', '4': 'তালাকপ্রাপ্ত', '5': 'পৃথক' };
+
+type Rec = Record<string, unknown>;
+const rec = (v: unknown): Rec => (v && typeof v === 'object' && !Array.isArray(v) ? v as Rec : {});
+const txt = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
+const pick = (o: Rec, keys: string[]): string => {
+  for (const k of keys) { const v = txt(o[k]); if (v) return v; }
+  return '';
+};
+const label = (map: Record<string, string>, v: unknown): string => {
+  const s = txt(v);
+  return s ? (map[s] || '') : '';
+};
+const yesNo = (v: unknown): string => (v === 1 || v === '1' || v === true ? 'হ্যাঁ'
+  : v === 2 || v === '2' || v === 0 || v === '0' || v === false ? 'না' : '');
+function ageFromDob(dob: string): string {
+  const m = dob.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return '';
+  const now = new Date();
+  let age = now.getFullYear() - Number(m[1]);
+  if (now.getMonth() + 1 < Number(m[2])
+    || (now.getMonth() + 1 === Number(m[2]) && now.getDate() < Number(m[3]))) age -= 1;
+  return age >= 0 && age < 130 ? String(age) : '';
+}
+export function bhataPhotoSrc(photo?: BhataPhoto): string {
+  if (!photo) return '';
+  if (photo.dataUrl) return photo.dataUrl;
+  if (photo.base64) return `data:image/jpeg;base64,${photo.base64}`;
+  return '';
+}
+
+const FONT = "'Nikosh','Hind Siliguri','Noto Sans Bengali','Segoe UI',sans-serif";
+const NAVY = '#1c3b68';
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="mt-4">
+      <h4 className="px-3 py-1.5 text-[15px] font-bold text-white" style={{ background: NAVY }}>
+        {title}
+      </h4>
+      <div className="border border-t-0 border-slate-400">{children}</div>
+    </section>
+  );
+}
+
+function Rows({ rows }: { rows: [string, ReactNode][] }) {
+  const shown = rows.filter(([, v]) => v !== '' && v !== null && v !== undefined);
+  if (!shown.length) return <p className="px-3 py-2 text-sm text-slate-500">তথ্য সংরক্ষিত নেই</p>;
+  return (
+    <table className="w-full border-collapse text-sm">
+      <tbody>
+        {shown.map(([k, v]) => (
+          <tr key={k} className="border-b border-slate-300 last:border-b-0">
+            <th className="w-[38%] border-r border-slate-300 bg-[#eef2f7] px-3 py-1.5 text-left align-top font-semibold text-slate-700 sm:w-[30%]">{k}</th>
+            <td className="px-3 py-1.5 align-top text-slate-900">{v}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function PhotoBox({ title, photo, tall }: { title: string; photo?: BhataPhoto; tall?: boolean }) {
+  const src = bhataPhotoSrc(photo);
+  return (
+    <figure className="border border-slate-400 bg-white p-1.5 text-center">
+      {src
+        ? <img src={src} alt={title} className={`w-full object-cover ${tall ? 'h-36' : 'h-24'}`} />
+        : <div className={`flex w-full items-center justify-center bg-slate-50 text-xs text-slate-400 ${tall ? 'h-36' : 'h-24'}`}>ছবি নেই</div>}
+      <figcaption className="pt-1 text-xs font-semibold text-slate-700">{title}</figcaption>
+    </figure>
+  );
+}
+
+export function BhataProfileView({ profile, nidNode, statusText, savedText, footer }: {
+  profile: BhataProfileData;
+  nidNode?: ReactNode;
+  statusText: string;
+  savedText?: string;
+  footer?: ReactNode;
+}) {
+  const fam = rec(profile.family);
+  const head = rec(fam.head);
+  const defaults = rec(fam.form_defaults);
+  const members = (Array.isArray(fam.family_members) ? fam.family_members : []).map(rec);
+  const cash = (Array.isArray(fam.cash_usages) ? fam.cash_usages : []).map(rec);
+  const pulled = Array.isArray(profile.photos?.pulled) ? profile.photos.pulled : [];
+  const allPhotos = Object.values(profile.photos || {}).flat();
+  const bySlot = (slots: string[]) => pulled.find((p) => slots.includes(String(p.slot || '').toLowerCase()))
+    || allPhotos.find((p) => slots.includes(String(p.slot || '').toLowerCase()));
+  const applicantPhoto = bySlot(['image', 'applicant', 'applicant_photo', 'photo']);
+  const signaturePhoto = bySlot(['signature']);
+  const housePhoto = bySlot(['house_image', 'house', 'home', 'house_photo']);
+
+  const headNameBn = txt(head.name_bn) || profile.head_name_bn || '';
+  const headNameEn = txt(head.name_en) || profile.head_name_en || '';
+  const dob = profile.head_dob || pick(head, ['dob', 'date_of_birth']);
+  const age = txt(head.age) || ageFromDob(dob);
+  const cashTotal = cash.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+  const pmtScore = typeof profile.helping?.pmt_score === 'number' ? profile.helping.pmt_score : null;
+
+  const memberRows = [
+    { r: head, relation: 'নিজ (খানাপ্রধান)' },
+    ...members.map((r) => ({
+      r,
+      relation: label(REL, r.relationship_id) || pick(r, ['relation', 'relationship', 'relation_name']) || 'সদস্য',
+    })),
+  ];
+
+  return (
+    <div className="bg-white px-4 py-5 text-slate-900 sm:px-6" style={{ fontFamily: FONT }}>
+      {/* Official header, photo top-right like bhata PDF */}
+      <div className="flex items-start gap-4">
+        <div className="min-w-0 flex-1 text-center">
+          <p className="text-lg font-bold" style={{ color: NAVY }}>গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</p>
+          <p className="text-[15px] font-semibold text-slate-800">সমাজসেবা অধিদপ্তর</p>
+          <p className="mt-1 text-base font-bold" style={{ color: NAVY }}>পরিবার কার্ড অনলাইন আবেদনপত্র</p>
+          <p className="mt-1 text-xs text-slate-600">
+            {profile.family_id ? <>পরিবার আইডি: <b>{profile.family_id}</b>{' · '}</> : null}
+            {profile.draft_id ? <>খসড়া আইডি: <b>{profile.draft_id}</b>{' · '}</> : null}
+            অবস্থা: <b>{statusText}</b>
+            {savedText ? <>{' · '}সংরক্ষিত: {savedText}</> : null}
+          </p>
+        </div>
+        <div className="w-24 shrink-0 sm:w-28">
+          <PhotoBox title="আবেদনকারীর ছবি" photo={applicantPhoto} tall />
+        </div>
+      </div>
+
+      <Section title="ব্যক্তিগত তথ্য">
+        <Rows rows={[
+          ['নাম (বাংলা)', headNameBn],
+          ['নাম (ইংরেজি)', headNameEn],
+          ['জাতীয় পরিচয়পত্র নম্বর', nidNode || profile.head_nid || pick(head, ['nid', 'nid_or_brn'])],
+          ['জন্ম তারিখ', dob ? `${dob}${age ? ` (বয়স ${age})` : ''}` : ''],
+          ['পিতার নাম', pick(head, ['father_name_bn', 'father_name_en'])],
+          ['মাতার নাম', pick(head, ['mother_name_bn', 'mother_name_en'])],
+          ['স্বামী/স্ত্রীর নাম', pick(head, ['spouse_name_bn', 'husband_name_bn', 'spouse_name', 'husband_name'])],
+          ['লিঙ্গ', label(GENDER, head.gender_id) || txt(head.gender)],
+          ['ধর্ম', label(RELIGION, head.religion_id) || txt(head.religion) || txt(defaults.religion_label)],
+          ['বৈবাহিক অবস্থা', label(MARITAL, head.maritial_status_id ?? head.marital_status)],
+          ['শিক্ষাগত যোগ্যতা', label(EDU, head.education_status_id)],
+          ['পেশা', label(PROF, head.livelihood_profession_id ?? head.profession)
+            || pick(head, ['profession_alias', 'profession_name'])],
+          ['মোবাইল নম্বর', profile.helping?.head_mobile_masked || ''],
+          ['বার্ষিক আয় (টাকা)', txt(head.estimate_annual_income)],
+          ['প্রতিবন্ধী কি না', yesNo(head.is_disabled)],
+          ['সামাজিক নিরাপত্তা কর্মসূচির আওতাভুক্ত', yesNo(head.is_ssnp_covered)],
+          ['সমাজসেবা অধিদপ্তরের সুবিধাভোগী', yesNo(head.is_dss_training_or_financial_benefit)],
+        ]} />
+      </Section>
+
+      <Section title="ঠিকানার তথ্য">
+        <Rows rows={[
+          ['গ্রাম/মহল্লা', profile.helping?.village || pick(defaults, ['village', 'gram']) || pick(fam, ['village', 'gram'])],
+          ['ওয়ার্ড নং', profile.helping?.ward_no || txt(defaults.ward_no)],
+          ['ইউনিয়ন/পৌরসভা', pick(fam, ['permanent_address_union_name', 'address_union_name', 'union_name'])],
+          ['উপজেলা/থানা', pick(fam, ['permanent_address_thana_name', 'address_thana_name', 'thana_name', 'upazila_name'])],
+          ['জেলা', pick(fam, ['permanent_address_district_name', 'address_district_name', 'district_name'])],
+          ['বিভাগ', pick(fam, ['permanent_address_division_name', 'address_division_name', 'division_name'])],
+          ['পোস্ট কোড', profile.helping?.post_code || txt(defaults.post_code) || txt(fam.post_code)],
+        ]} />
+      </Section>
+
+      <Section title="কর্মসূচির তথ্য">
+        <Rows rows={[
+          ['কর্মসূচি', pick(fam, ['program_name', 'programme_name', 'current_program']) || 'পরিবার কার্ড'],
+          ['খানার মোট সদস্য', txt(defaults.total_members) || String(memberRows.length)],
+          ['পুরুষ সদস্য', txt(defaults.male_count)],
+          ['নারী সদস্য', txt(defaults.female_count)],
+          ['১৮ বছরের নিচে শিশু', txt(defaults.children_under_18)],
+          ['প্রবাসী সদস্য', txt(defaults.bidesh_count)],
+          ['ক্ষুদ্র নৃগোষ্ঠী', yesNo(defaults.is_ethnic)],
+        ]} />
+      </Section>
+
+      <Section title="ব্যাংক তথ্য">
+        <Rows rows={[
+          ['ব্যাংকের নাম', pick(fam, ['bank_name']) || pick(head, ['bank_name'])],
+          ['শাখার নাম', pick(fam, ['branch_name']) || pick(head, ['branch_name'])],
+          ['হিসাবের ধরন', pick(fam, ['account_type_name'])],
+          ['হিসাবধারী', headNameBn || headNameEn],
+        ]} />
+      </Section>
+
+      <Section title="PMT তথ্য">
+        <Rows rows={[
+          ['PMT স্কোর', pmtScore !== null ? String(pmtScore) : ''],
+          ['ঘরের সংখ্যা', txt(head.no_of_room) || txt(head.no_of_room_name)],
+        ]} />
+      </Section>
+
+      <Section title="পরিবারের সদস্যদের তথ্য">
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] border-collapse text-sm">
+            <thead>
+              <tr className="bg-[#eef2f7] text-left text-slate-700">
+                {['ক্রমিক', 'নাম', 'সম্পর্ক', 'বয়স', 'শিক্ষা', 'পেশা', 'জন্ম তারিখ'].map((h) => (
+                  <th key={h} className="border-b border-r border-slate-300 px-2.5 py-1.5 font-semibold last:border-r-0">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {memberRows.map(({ r, relation }, i) => {
+                const mDob = pick(r, ['dob', 'date_of_birth']);
+                return (
+                  <tr key={i} className="border-b border-slate-300 last:border-b-0">
+                    <td className="border-r border-slate-300 px-2.5 py-1.5">{i + 1}</td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5 font-semibold">
+                      {txt(r.name_bn) || txt(r.name_en) || (i === 0 ? headNameBn || headNameEn : 'সদস্য')}
+                    </td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5">{relation}</td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5">{txt(r.age) || ageFromDob(mDob) || '—'}</td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5">{label(EDU, r.education_status_id) || '—'}</td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5">
+                      {label(PROF, r.livelihood_profession_id ?? r.profession)
+                        || pick(r, ['profession_alias', 'profession_name']) || '—'}
+                    </td>
+                    <td className="px-2.5 py-1.5">{mDob || '—'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+
+      {cash.length > 0 && (
+        <Section title="নগদ অর্থের ব্যবহার">
+          <table className="w-full border-collapse text-sm">
+            <tbody>
+              {cash.map((c, i) => (
+                <tr key={i} className="border-b border-slate-300">
+                  <td className="border-r border-slate-300 px-3 py-1.5">
+                    {label(CASH, c.lookup_id) || txt(c.other_detail) || 'খাত'}
+                  </td>
+                  <td className="w-28 px-3 py-1.5 text-right">{txt(c.amount)} টাকা</td>
+                </tr>
+              ))}
+              <tr className="bg-[#eef2f7] font-bold">
+                <td className="border-r border-slate-300 px-3 py-1.5">মোট</td>
+                <td className="px-3 py-1.5 text-right">{cashTotal} টাকা</td>
+              </tr>
+            </tbody>
+          </table>
+        </Section>
+      )}
+
+      <Section title="ছবি ও স্বাক্ষর">
+        <div className="grid grid-cols-3 gap-3 p-3">
+          <PhotoBox title="আবেদনকারীর ছবি" photo={applicantPhoto} tall />
+          <PhotoBox title="স্বাক্ষর" photo={signaturePhoto} tall />
+          <PhotoBox title="বাড়ির ছবি" photo={housePhoto} tall />
+        </div>
+      </Section>
+
+      {footer}
+    </div>
+  );
+}

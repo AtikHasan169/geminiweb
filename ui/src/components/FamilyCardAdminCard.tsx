@@ -1,9 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BarChart3, Calendar, CheckCircle2, ChevronDown, ChevronUp, Clock,
-  Download, FileJson, FileText, HeartHandshake, IdCard, Landmark,
-  MapPin, RefreshCw, ShieldCheck, Smartphone, UserRound, Users,
+  ChevronDown, ChevronUp, Download, FileJson,
+  RefreshCw, ShieldCheck, UserRound, Users,
 } from 'lucide-react';
+import { BhataProfileView } from './BhataProfileView';
 
 interface SubmittedBy {
   actor_type?: string | null;
@@ -96,12 +96,6 @@ async function fetchWithTimeout(
   } finally {
     window.clearTimeout(timer);
   }
-}
-
-function photoSrc(photo: SavedPhoto): string {
-  if (photo.dataUrl) return photo.dataUrl;
-  if (photo.base64) return `data:image/jpeg;base64,${photo.base64}`;
-  return '';
 }
 
 function fmtDate(v?: string | null): string {
@@ -214,30 +208,6 @@ let listCache: {
 const thumbCache = new Map<string, string>();
 
 
-// Mockup profile helpers (dummy-data mockup given 2026-12-18):
-// navy header, photo+signature left, icon detail rows, members
-// table, Address/Programme and Bank/PMT cards.
-function pickText(obj: Record<string, unknown>, keys: string[]): string {
-  for (const k of keys) {
-    const v = text(obj[k]).trim();
-    if (v && !/^\d+$/.test(v)) return v;
-  }
-  return '';
-}
-function ageFromDob(dob: string): string {
-  const d = new Date(dob);
-  if (!dob || Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  let age = now.getFullYear() - d.getFullYear();
-  if (now < new Date(now.getFullYear(), d.getMonth(), d.getDate())) age -= 1;
-  return age >= 0 && age < 130 ? String(age) : '';
-}
-function initialsOf(name: string): string {
-  const parts = name.replace(/^(md\.?|mst\.?|mrs\.?|mr\.?|miss)\s+/i, '')
-    .split(/\s+/).filter(Boolean);
-  return (parts.slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase();
-}
-const AVATAR_BG = ['bg-[#123a6d]', 'bg-teal-600', 'bg-sky-600', 'bg-violet-600', 'bg-rose-600', 'bg-amber-600'];
 function statusLabel(status?: string): string {
   const v = (status || 'saved').replace(/[-_]/g, ' ');
   return v.charAt(0).toUpperCase() + v.slice(1);
@@ -483,69 +453,8 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
   }
 
   const head = headOf(profile);
-  const members = Array.isArray(profile?.family?.family_members)
-    ? profile.family.family_members : [];
-  const pulledPhotos = Array.isArray(profile?.photos?.pulled)
-    ? profile.photos.pulled : [];
-  const applicantPhoto = pulledPhotos.find((photo) =>
-    ['image', 'applicant', 'applicant_photo', 'photo'].includes(
-      String(photo.slot || '').toLowerCase()));
-  const signaturePhoto = pulledPhotos.find((photo) =>
-    String(photo.slot || '').toLowerCase() === 'signature');
-  const photoGroups = Object.entries(profile?.photos || {})
-    .filter(([, list]) => Array.isArray(list) && list.length);
-  const fam = (profile?.family || {}) as Record<string, unknown>;
   const headName = text(head.name_en) || profile?.head_name_en
     || profile?.head_name_bn || 'Saved family profile';
-  const headDob = profile?.head_dob || text(head.dob) || text(head.date_of_birth);
-  const headAge = text(head.age) || ageFromDob(headDob);
-  const memberRows = [
-    {
-      name: headName, relation: 'Head', age: headAge,
-      education: pickText(head, ['education', 'education_name', 'education_status']),
-      profession: pickText(head, ['profession_alias', 'profession_name', 'profession']),
-    },
-    ...members.map((m) => {
-      const r = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
-      return {
-        name: text(r.name_en) || text(r.name_bn) || 'Member',
-        relation: pickText(r, ['relation', 'relationship', 'relation_name']) || 'Member',
-        age: text(r.age) || ageFromDob(text(r.dob) || text(r.date_of_birth)),
-        education: pickText(r, ['education', 'education_name', 'education_status']),
-        profession: pickText(r, ['profession_alias', 'profession_name', 'profession']),
-      };
-    }),
-  ];
-  const addressRows: [string, string][] = ([
-    ['Village', profile?.helping?.village || pickText(fam, ['village', 'gram'])],
-    ['Ward', profile?.helping?.ward_no ? `Ward ${profile.helping.ward_no}` : ''],
-    ['Union', pickText(fam, ['permanent_address_union_name', 'address_union_name', 'union_name'])],
-    ['Upazila', pickText(fam, ['permanent_address_thana_name', 'address_thana_name', 'thana_name', 'upazila_name'])],
-    ['District', pickText(fam, ['permanent_address_district_name', 'address_district_name', 'district_name'])],
-    ['Division', pickText(fam, ['permanent_address_division_name', 'address_division_name', 'division_name'])],
-    ['Post Code', profile?.helping?.post_code || text(fam.post_code)],
-  ] as [string, string][]).filter(([, v]) => v);
-  const programmeRows: [string, string][] = ([
-    ['Scheme', pickText(fam, ['program_name', 'programme_name', 'current_program']) || 'Family Card'],
-    ['Status', statusLabel(profile?.status)],
-    ['Family ID', profile?.family_id || ''],
-    ['Draft ID', profile?.draft_id || ''],
-  ] as [string, string][]).filter(([, v]) => v);
-  const bankRows: [string, string][] = ([
-    ['Bank Name', pickText(fam, ['bank_name']) || pickText(head, ['bank_name'])],
-    ['Branch', pickText(fam, ['branch_name']) || pickText(head, ['branch_name'])],
-    ['Account Holder', headName],
-  ] as [string, string][]).filter(([, v]) => v);
-  const pmtScore = typeof profile?.helping?.pmt_score === 'number'
-    ? profile.helping.pmt_score : null;
-  const detailRows = profile ? ([
-    [IdCard, 'NID Number', profile.head_nid || ''],
-    [Calendar, 'Date of Birth', headDob ? `${headDob}${headAge ? ` · Age ${headAge}` : ''}` : ''],
-    [Smartphone, 'Mobile', profile.helping?.head_mobile_masked || ''],
-    [FileText, 'Draft ID', profile.draft_id || ''],
-    [FileText, 'Family ID', profile.family_id || ''],
-    [Clock, 'Saved Time', fmtDate(profile.last_saved_at || profile.updated_at)],
-  ] as const).filter(([, , v]) => v) : [];
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm ring-1 ring-slate-900/[0.02] sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
@@ -744,267 +653,34 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
 
           {!profileMinimized && (
             <div className="space-y-3 p-3 sm:p-4">
-              {/* Head card: photo + signature left, details right */}
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                <div className="grid gap-4 sm:grid-cols-[190px_1fr]">
-                  <div className="space-y-3">
-                    <figure className="rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/60 p-2 dark:border-blue-900 dark:bg-blue-950/30">
-                      {applicantPhoto && photoSrc(applicantPhoto) ? (
-                        <img src={photoSrc(applicantPhoto)} alt="Applicant photo"
-                          className="h-44 w-full rounded-xl object-cover" />
-                      ) : (
-                        <div className="flex h-44 flex-col items-center justify-center gap-2 text-slate-400">
-                          <UserRound className="h-16 w-16" />
-                          <span className="text-xs">Applicant Photo</span>
-                        </div>
-                      )}
-                      <figcaption className="pt-2 text-center text-xs font-semibold text-slate-600 dark:text-slate-300">
-                        Applicant photo
-                      </figcaption>
-                    </figure>
-                    <figure className="rounded-2xl border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
-                      {signaturePhoto && photoSrc(signaturePhoto) ? (
-                        <img src={photoSrc(signaturePhoto)} alt="Signature"
-                          className="h-20 w-full rounded-lg object-contain" />
-                      ) : (
-                        <div className="flex h-20 items-center justify-center rounded-lg bg-slate-50 text-xs text-slate-500 dark:bg-slate-800">
-                          Not saved
-                        </div>
-                      )}
-                      <figcaption className="pt-1 text-center text-[11px] text-slate-500 dark:text-slate-400">
-                        Signature
-                      </figcaption>
-                    </figure>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <h4 className="break-words text-2xl font-extrabold tracking-tight text-[#0a2a5e] dark:text-blue-100">
-                          {headName}
-                        </h4>
-                        <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-300">
-                          Head of Household
-                          {(text(head.name_bn) || profile.head_name_bn) && (
-                            <span className="ml-2 rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                              {text(head.name_bn) || profile.head_name_bn}
-                            </span>
-                          )}
-                        </p>
-                      </div>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-900">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> {statusLabel(profile.status)}
-                      </span>
+              {/* Bhata website profile / official PDF style sheet */}
+              <div className="overflow-hidden rounded-lg border border-slate-300 shadow-sm">
+                <BhataProfileView
+                  profile={profile}
+                  statusText={statusLabel(profile.status)}
+                  savedText={fmtDate(profile.last_saved_at || profile.updated_at)}
+                  nidNode={profile.head_nid ? <CopyNid nid={profile.head_nid} /> : undefined}
+                  footer={(
+                    <div className="mt-4 border-t border-slate-300 pt-2 text-xs leading-relaxed text-slate-600">
+                      <p>{submittedByLine(profile)}</p>
+                      {helpingLine(profile) && <p>{helpingLine(profile)}</p>}
                     </div>
-                    <dl className="mt-3 space-y-2.5">
-                      {detailRows.map(([Icon, label, value]) => (
-                        <div key={label} className="flex items-center gap-3">
-                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                            <Icon className="h-4 w-4" />
-                          </span>
-                          <div className="min-w-0">
-                            <dt className="text-[11px] text-slate-500 dark:text-slate-400">{label}</dt>
-                            <dd className="break-words text-sm font-bold text-slate-900 dark:text-slate-100">{label === 'NID Number' && profile.head_nid ? <CopyNid nid={profile.head_nid} /> : value}</dd>
-                          </div>
-                        </div>
-                      ))}
-                    </dl>
-                  </div>
-                </div>
-                <div className="mt-4 grid grid-cols-3 divide-x divide-slate-200 rounded-xl bg-slate-50 py-3 text-center dark:divide-slate-800 dark:bg-slate-900">
-                  <div className="px-2">
-                    <CheckCircle2 className="mx-auto h-5 w-5 text-emerald-600" />
-                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">{statusLabel(profile.status)}</p>
-                    <p className="text-[11px] text-slate-500">Saved record</p>
-                  </div>
-                  <div className="px-2">
-                    <FileText className="mx-auto h-5 w-5 text-[#123a6d] dark:text-blue-300" />
-                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">{memberRows.length} members</p>
-                    <p className="text-[11px] text-slate-500">Form data</p>
-                  </div>
-                  <div className="px-2">
-                    <ShieldCheck className="mx-auto h-5 w-5 text-[#123a6d] dark:text-blue-300" />
-                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">Admin Only</p>
-                    <p className="text-[11px] text-slate-500">MongoDB record</p>
-                  </div>
-                </div>
-                <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                  {submittedByLine(profile)}
-                </p>
-                {helpingLine(profile) && (
-                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                    {helpingLine(profile)}
-                  </p>
-                )}
-              </div>
-
-              {/* Family Members table */}
-              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
-                <div className="flex items-center gap-2.5 px-4 py-3">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                    <Users className="h-4 w-4" />
-                  </span>
-                  <h4 className="text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">Family Members</h4>
-                  <span className="rounded-md bg-[#0a2a5e] px-2 py-0.5 text-xs font-bold text-white">{memberRows.length}</span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[520px] text-left text-sm">
-                    <thead>
-                      <tr className="bg-blue-50 text-[11px] uppercase tracking-wide text-slate-600 dark:bg-blue-950/50 dark:text-slate-300">
-                        <th className="px-4 py-2 font-bold">Member</th>
-                        <th className="px-3 py-2 font-bold">Relation</th>
-                        <th className="px-3 py-2 font-bold">Age</th>
-                        <th className="px-3 py-2 font-bold">Education</th>
-                        <th className="px-3 py-2 font-bold">Profession</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {memberRows.map((m, i) => (
-                        <tr key={`${m.name}-${i}`} className="border-t border-slate-100 dark:border-slate-800">
-                          <td className="px-4 py-2.5">
-                            <span className="flex items-center gap-2.5">
-                              <span aria-hidden="true"
-                                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white ${AVATAR_BG[i % AVATAR_BG.length]}`}>
-                                {initialsOf(m.name)}
-                              </span>
-                              <span className="min-w-0">
-                                <span className="block truncate font-bold text-slate-900 dark:text-slate-100">{m.name}</span>
-                                <span className="block text-xs text-slate-500">{m.relation}</span>
-                              </span>
-                            </span>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                              {m.relation}
-                            </span>
-                          </td>
-                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.age || '—'}</td>
-                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.education || '—'}</td>
-                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.profession || '—'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Address / Programme */}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
-                      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                        <MapPin className="h-4 w-4" />
-                      </span>
-                      Address
-                    </h4>
-                    <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">Saved</span>
-                  </div>
-                  <dl className="mt-3 space-y-2">
-                    {addressRows.length ? addressRows.map(([k, v]) => (
-                      <div key={k} className="flex justify-between gap-3 text-sm">
-                        <dt className="text-slate-500">{k}</dt>
-                        <dd className="text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
-                      </div>
-                    )) : <p className="text-sm text-slate-500">No address saved.</p>}
-                  </dl>
-                </div>
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
-                      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                        <HeartHandshake className="h-4 w-4" />
-                      </span>
-                      Programme
-                    </h4>
-                    <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-900">
-                      {statusLabel(profile.status)}
-                    </span>
-                  </div>
-                  <dl className="mt-3 space-y-2">
-                    {programmeRows.map(([k, v]) => (
-                      <div key={k} className="flex justify-between gap-3 text-sm">
-                        <dt className="text-slate-500">{k}</dt>
-                        <dd className="break-all text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </div>
-              </div>
-
-              {/* Bank / PMT */}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                  <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
-                    <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                      <Landmark className="h-4 w-4" />
-                    </span>
-                    Bank Account
-                  </h4>
-                  <dl className="mt-3 space-y-2">
-                    {bankRows.length ? bankRows.map(([k, v]) => (
-                      <div key={k} className="flex justify-between gap-3 text-sm">
-                        <dt className="text-slate-500">{k}</dt>
-                        <dd className="text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
-                      </div>
-                    )) : <p className="text-sm text-slate-500">No bank saved.</p>}
-                  </dl>
-                </div>
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                  <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
-                    <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
-                      <BarChart3 className="h-4 w-4" />
-                    </span>
-                    PMT Score
-                  </h4>
-                  {pmtScore !== null ? (
-                    <>
-                      <p className="mt-3 text-3xl font-extrabold text-[#0a2a5e] dark:text-blue-100">
-                        {pmtScore}
-                        <span className="ml-1 text-sm font-semibold text-slate-500">server score</span>
-                      </p>
-                      <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                        <div className="h-full rounded-full bg-emerald-500"
-                          style={{ width: `${Math.max(0, Math.min(100, pmtScore / 10))}%` }} />
-                      </div>
-                    </>
-                  ) : (
-                    <p className="mt-3 text-sm text-slate-500">No PMT score saved yet.</p>
                   )}
-                </div>
+                />
               </div>
-
-              {photoGroups.length > 0 && (
-                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-                  {photoGroups.map(([category, list]) => (
-                    <div key={category}>
-                      <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{category} photos</p>
-                      <div className="flex flex-wrap gap-2">
-                        {list.map((photo, index) => {
-                          const src = photoSrc(photo);
-                          return src ? (
-                            <img key={`${category}-${index}`} src={src}
-                              alt={photo.slot || photo.name || `${category} photo ${index + 1}`}
-                              className="h-24 w-24 rounded-xl border border-slate-200 object-cover dark:border-slate-700" />
-                          ) : null;
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
 
               <div className="flex flex-wrap gap-2">
                 <button type="button" className={btn} onClick={() => setProfileMinimized(true)}>
                   <ChevronUp className="h-3.5 w-3.5" /> Minimize profile
                 </button>
                 <button type="button" disabled={!!busy} onClick={() => void downloadJson(profile.id)}
-                  className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#0a2a5e] px-3 py-2 text-xs font-bold text-white transition hover:bg-[#123a6d] disabled:cursor-not-allowed disabled:opacity-50">
+                  className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#1c3b68] px-3 py-2 text-xs font-bold text-white transition hover:bg-[#2b4872] disabled:cursor-not-allowed disabled:opacity-50">
                   <Download className="h-3.5 w-3.5" /> Download JSON
                 </button>
               </div>
 
               <details>
-                <summary className="cursor-pointer text-xs font-semibold text-[#123a6d] dark:text-blue-300">
+                <summary className="cursor-pointer text-xs font-semibold text-[#1c3b68] dark:text-blue-300">
                   Full JSON
                 </summary>
                 <pre className="mt-2 max-h-96 overflow-auto rounded-xl bg-slate-950 p-3 text-[11px] leading-relaxed text-slate-100">

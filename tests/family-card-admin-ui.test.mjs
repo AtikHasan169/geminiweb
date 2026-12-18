@@ -30,7 +30,10 @@ test('profile loading is visible and profile scrolls into view', () => {
   assert.match(card, /Loading profile…/);
   assert.match(card, /profileRef\.current\?\.scrollIntoView/);
   assert.match(card, /Applicant photo/);
-  assert.match(card, /Signature/);
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /স্বাক্ষর/);
+  assert.match(view, /বাড়ির ছবি/);
   assert.match(card, /Download JSON/);
 });
 
@@ -107,20 +110,26 @@ test('NID click to copy with Copied feedback, session caches fast re-expand', ()
   assert.match(card, /thumbCache\.has\(key\)/);
 });
 
-test('profile matches given mockup layout with minimize toggle', () => {
+test('profile matches bhata website/PDF style with minimize toggle', () => {
+  const view = fs.readFileSync(path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
   assert.match(card, /Family Card Profile/);
-  assert.match(card, /Saved Family · Admin View/);
-  assert.match(card, /Head of Household/);
-  assert.match(card, /NID Number/);
-  assert.match(card, /Date of Birth/);
-  assert.match(card, /Saved Time/);
-  assert.match(card, /Family Members/);
-  assert.match(card, />Relation</);
-  assert.match(card, />Education</);
-  assert.match(card, />Profession</);
-  assert.match(card, /Programme/);
-  assert.match(card, /Bank Account/);
-  assert.match(card, /PMT Score/);
+  assert.match(card, /BhataProfileView/);
+  assert.match(view, /গণপ্রজাতন্ত্রী বাংলাদেশ সরকার/);
+  assert.match(view, /সমাজসেবা অধিদপ্তর/);
+  assert.match(view, /পরিবার কার্ড অনলাইন আবেদনপত্র/);
+  assert.match(view, /Nikosh/);
+  assert.match(view, /Hind Siliguri/);
+  assert.match(view, /#1c3b68/);
+  for (const section of ['ব্যক্তিগত তথ্য', 'ঠিকানার তথ্য', 'কর্মসূচির তথ্য',
+    'ব্যাংক তথ্য', 'PMT তথ্য', 'পরিবারের সদস্যদের তথ্য', 'নগদ অর্থের ব্যবহার',
+    'ছবি ও স্বাক্ষর']) {
+    assert.ok(view.includes(section), `missing bhata section ${section}`);
+  }
+  // Exact photo slots: applicant, signature, home/house.
+  assert.match(view, /'house_image'/);
+  assert.match(view, /বাড়ির ছবি/);
+  assert.match(view, /আবেদনকারীর ছবি/);
+  assert.match(view, /স্বাক্ষর/);
   assert.match(card, /profileMinimized/);
   assert.match(card, /Minimize profile/);
   assert.match(card, /Expand profile/);
