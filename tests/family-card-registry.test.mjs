@@ -309,3 +309,53 @@ test('mongo not configured is exact, distinct from unreachable', async () => {
   assert.equal(saved.status, 503);
   assert.match(saved.payload.error, /not configured on the backend/);
 });
+
+test('v466 submitted-by device assigned + server bhata, masked, dates/helping', async () => {
+  const { collection, service } = makeService();
+  const actor = { type: 'device', id: 'device-test-9', name: 'Assigned Device Name' };
+  const body = saveBody(HEAD_A, {
+    status: 'autofill',
+    bhata_user: {
+      id: 20485, username: 'test.enumerator', fullName: 'Server Full Name',
+      role: 'enumerator', mobile: '01700000608', area: 'Test Union',
+      password: 'must-strip',
+    },
+    family: {
+      head: { name_en: 'TEST', mobile: '01800000123' },
+      family_members: [{ name_en: 'M1' }], ward_no: '8',
+      village: 'Test Village', post_code: '7010',
+    },
+  });
+  const saved = await service.save(body, actor);
+  assert.equal(saved.status, 201);
+  const rawJson = JSON.stringify([...collection.docs.values()][0]);
+  assert.ok(!rawJson.includes('Assigned Device Name'), 'assigned name encrypted');
+  assert.ok(!rawJson.includes('Server Full Name'), 'server name encrypted');
+  assert.ok(!rawJson.includes('01700000608'), 'bhata mobile never plaintext');
+  const list = await service.adminList({});
+  const row = list.payload.families[0];
+  assert.equal(row.submitted_by.device_assigned_name, 'Assigned Device Name');
+  assert.equal(row.submitted_by.device_id, 'device-test-9');
+  assert.equal(row.submitted_by.bhata_full_name, 'Server Full Name');
+  assert.equal(row.submitted_by.bhata_username, 'test.enumerator');
+  assert.equal(row.submitted_by.bhata_user_id, '20485');
+  assert.equal(row.submitted_by.bhata_mobile_masked, '••••0608');
+  assert.equal(row.submitted_by.bhata_role, 'enumerator');
+  assert.ok(row.first_saved_at && row.last_saved_at);
+  assert.equal(row.submitted_at, null);
+  assert.equal(row.helping.member_count, 2);
+  assert.equal(row.helping.ward_no, '8');
+  assert.equal(row.helping.head_mobile_masked, '••••0123');
+  assert.equal(row.helping.pmt_score, 840);
+  assert.ok(!JSON.stringify(list.payload).includes('01700000608'));
+  // Submit overwrite keeps both names + first date, sets submitted date.
+  const sub = await service.save(saveBody(HEAD_A, { status: 'submitted' }), actor);
+  assert.equal(sub.payload.saved.submitted_by.bhata_full_name, 'Server Full Name');
+  assert.ok(sub.payload.saved.submitted_at);
+  assert.equal(sub.payload.saved.first_saved_at, row.first_saved_at);
+  const profile = await service.adminGet(row.id);
+  assert.equal(profile.payload.profile.submitted_by.device_assigned_name,
+    'Assigned Device Name');
+  assert.equal(profile.payload.profile.bhata_user.mobile, '••••0608',
+    'profile bhata mobile masked');
+});

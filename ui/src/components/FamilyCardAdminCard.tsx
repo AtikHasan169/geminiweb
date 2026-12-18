@@ -1,6 +1,25 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FileJson, RefreshCw, ShieldCheck, UserRound } from 'lucide-react';
 
+interface SubmittedBy {
+  actor_type?: string | null;
+  device_id?: string | null;
+  device_assigned_name?: string | null;
+  bhata_username?: string | null;
+  bhata_full_name?: string | null;
+  bhata_user_id?: string | null;
+  bhata_mobile_masked?: string | null;
+  bhata_role?: string | null;
+  bhata_area?: string | null;
+}
+interface Helping {
+  member_count?: number;
+  ward_no?: string;
+  village?: string;
+  post_code?: string;
+  head_mobile_masked?: string;
+  pmt_score?: number | null;
+}
 interface SavedFamilyMeta {
   id: string;
   status?: string;
@@ -13,6 +32,11 @@ interface SavedFamilyMeta {
   updated_at?: string;
   created_at?: string;
   photo_count?: number;
+  first_saved_at?: string | null;
+  last_saved_at?: string | null;
+  submitted_at?: string | null;
+  submitted_by?: SubmittedBy | null;
+  helping?: Helping | null;
   label_error?: boolean;
 }
 
@@ -29,6 +53,7 @@ interface SavedFamilyProfile extends SavedFamilyMeta {
   family?: Record<string, unknown>;
   photos?: Record<string, SavedPhoto[]>;
   result?: Record<string, unknown> | null;
+  bhata_user?: Record<string, unknown> | null;
 }
 
 interface Props {
@@ -73,6 +98,44 @@ function photoSrc(photo: SavedPhoto): string {
   if (photo.dataUrl) return photo.dataUrl;
   if (photo.base64) return `data:image/jpeg;base64,${photo.base64}`;
   return '';
+}
+
+function fmtDate(v?: string | null): string {
+  if (!v) return '';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+}
+function submittedByLine(f: SavedFamilyMeta): string {
+  const b = f.submitted_by;
+  if (!b) return 'Submitted by: not recorded (older save)';
+  const parts = [
+    b.device_assigned_name ? `Device (assigned): ${b.device_assigned_name}` : '',
+    b.device_id ? `Device ID: ${b.device_id}` : '',
+    b.bhata_full_name ? `Bhata (server): ${b.bhata_full_name}` : '',
+    b.bhata_username ? `Username: ${b.bhata_username}` : '',
+    b.bhata_user_id ? `User ID: ${b.bhata_user_id}` : '',
+    b.bhata_mobile_masked ? `Mobile: ${b.bhata_mobile_masked}` : '',
+    b.bhata_role ? `Role: ${b.bhata_role}` : '',
+    b.bhata_area ? `Area: ${b.bhata_area}` : '',
+  ].filter(Boolean);
+  return parts.length ? `Submitted by — ${parts.join(' · ')}`
+    : 'Submitted by: not recorded (older save)';
+}
+function helpingLine(f: SavedFamilyMeta): string {
+  const h = f.helping;
+  const parts = [
+    h?.member_count ? `${h.member_count} members` : '',
+    h?.ward_no ? `Ward ${h.ward_no}` : '',
+    h?.village || '',
+    h?.post_code ? `Post ${h.post_code}` : '',
+    h?.head_mobile_masked ? `Head mobile ${h.head_mobile_masked}` : '',
+    typeof h?.pmt_score === 'number' ? `PMT score ${h.pmt_score}` : '',
+    f.first_saved_at ? `First saved ${fmtDate(f.first_saved_at)}` : '',
+    f.last_saved_at || f.updated_at
+      ? `Last saved ${fmtDate(f.last_saved_at || f.updated_at)}` : '',
+    f.submitted_at ? `Submitted ${fmtDate(f.submitted_at)}` : '',
+  ].filter(Boolean);
+  return parts.join(' · ');
 }
 
 // Admin-only saved Family Card families (MongoDB checker registry).
@@ -150,6 +213,13 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
     if (!q) return families;
     return families.filter((f) => [
       f.head_name_bn, f.head_name_en, f.draft_id, f.family_id, f.status, f.source,
+      f.submitted_by?.device_assigned_name, f.submitted_by?.device_id,
+      f.submitted_by?.bhata_username, f.submitted_by?.bhata_full_name,
+      f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
+      f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
+      f.helping?.ward_no, f.helping?.village, f.helping?.post_code,
+      f.first_saved_at, f.last_saved_at, f.submitted_at,
+      fmtDate(f.first_saved_at), fmtDate(f.submitted_at),
     ].some((v) => text(v).toLowerCase().includes(q)));
   }, [families, query]);
 
@@ -251,7 +321,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         aria-label="Search saved Family Card families"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search name, Draft ID, Family ID or status…"
+        placeholder="Search name, Draft/Family ID, device, bhata username, user ID, ward, village or date…"
         className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
       />
       {error && (
@@ -302,6 +372,14 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 {family.updated_at ? ` · ${new Date(family.updated_at).toLocaleString()}` : ''}
                 {family.label_error ? ' · label could not be decrypted — tap Profile for exact error' : ''}
               </p>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {submittedByLine(family)}
+              </p>
+              {helpingLine(family) && (
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {helpingLine(family)}
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={primaryBtn} disabled={!!busy} onClick={() => void viewProfile(family.id)}>
@@ -331,6 +409,14 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 {profile.family_id ? ` · Family ${profile.family_id}` : ''}
                 {` · ${profile.status || 'saved'} · ${members.length} members`}
               </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                {submittedByLine(profile)}
+              </p>
+              {helpingLine(profile) && (
+                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  {helpingLine(profile)}
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={btn} disabled={!!busy} onClick={() => void downloadJson(profile.id)}>

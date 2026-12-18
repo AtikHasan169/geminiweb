@@ -42,3 +42,16 @@ test('saved families card is stable: memo, load once, no lock loop', () => {
   assert.match(card, /refreshing…/);
   assert.match(card, /showing latest/);
 });
+
+test('v466 submitted-by both names, dates, helping, search', () => {
+  assert.match(card, /Device \(assigned\)/);
+  assert.match(card, /Bhata \(server\)/);
+  assert.match(card, /bhata_username/);
+  assert.match(card, /bhata_user_id/);
+  assert.match(card, /bhata_mobile_masked/);
+  assert.match(card, /bhata_role/);
+  assert.match(card, /First saved/);
+  assert.match(card, /Submitted \$\{fmtDate/);
+  assert.match(card, /PMT score/);
+  assert.match(card, /device, bhata username, user ID, ward, village or date/);
+});

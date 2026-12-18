@@ -110,6 +110,56 @@ function intersects(a, b) {
   const set = new Set(a || []);
   return (b || []).some((x) => set.has(x));
 }
+// (v4.9.466) Submitted-by: keep BOTH names Atik asked for — the
+// assigned device name (Admin device list) and the server bhata
+// account full name — plus username/user ID/role and mobile
+// masked only (last 4). Lives inside the encrypted payload/label.
+export function maskMobile466(v) {
+  const d = digitsOnly(v);
+  if (d.length < 4) return null;
+  return `••••${d.slice(-4)}`;
+}
+function submittedBy466(actor, bhataUser, previous) {
+  const prev = isPlainObject(previous) ? previous : {};
+  const u = isPlainObject(bhataUser) ? bhataUser : null;
+  const text = (v, max=120) => (typeof v === 'string' && v.trim()
+    ? v.trim().slice(0, max) : null);
+  const out = {
+    actor_type: actor && actor.type ? String(actor.type) : (prev.actor_type || null),
+    device_id: actor && actor.type === 'device' && actor.id
+      ? String(actor.id).slice(0, 128) : (prev.device_id || null),
+    device_assigned_name: text(actor && actor.name, 120)
+      || prev.device_assigned_name || null,
+    bhata_username: text(u && u.username, 80) || prev.bhata_username || null,
+    bhata_full_name: text(u && (u.fullName || u.name), 120)
+      || prev.bhata_full_name || null,
+    bhata_user_id: u && u.id !== null && u.id !== undefined && String(u.id).trim()
+      ? String(u.id).trim().slice(0, 64) : (prev.bhata_user_id || null),
+    bhata_mobile_masked: (u && maskMobile466(u.mobile))
+      || prev.bhata_mobile_masked || null,
+    bhata_role: text(u && u.role, 60) || prev.bhata_role || null,
+    bhata_area: text(u && (u.area || u.union || u.upazila || u.district), 120)
+      || prev.bhata_area || null,
+  };
+  return Object.values(out).some(Boolean) ? out : null;
+}
+function helping466(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  const head = isPlainObject(fam.head) ? fam.head : {};
+  const members = Array.isArray(fam.family_members) ? fam.family_members : [];
+  const text = (v) => (typeof v === 'string' || typeof v === 'number'
+    ? String(v).slice(0, 120) : '');
+  const score = payload && isPlainObject(payload.result)
+    && typeof payload.result.score === 'number' ? payload.result.score : null;
+  return {
+    member_count: members.length + (Object.keys(head).length ? 1 : 0),
+    ward_no: text(fam.ward_no || head.ward_no),
+    village: text(fam.village || fam.gram || head.village || head.gram),
+    post_code: text(fam.post_code || head.post_code),
+    head_mobile_masked: maskMobile466(head.mobile || fam.mobile) || '',
+    pmt_score: score,
+  };
+}
 
 function sanitizePhotos(raw) {
   if (raw === undefined || raw === null) return { head: [], other: [], pulled: [] };
@@ -323,6 +373,12 @@ export function createFamilyCardRegistryService(options = {}) {
       family_id: payload ? (payload.family_id || '') : '',
       head_name_bn: text(head.name_bn || head.nameBn),
       head_name_en: text(head.name_en || head.nameEn),
+      // (v4.9.466) Encrypted label carries submitted-by + helping
+      // info so Admin list/search never decrypts the full blob.
+      submitted_by: payload ? (payload.submitted_by || null) : null,
+      submitted_at: payload ? (payload.submitted_at || null) : null,
+      first_saved_at: payload ? (payload.first_saved_at || null) : null,
+      helping: payload ? helping466(payload) : null,
     };
   }
   async function findByHashes(col, field, variants) {
@@ -345,6 +401,15 @@ export function createFamilyCardRegistryService(options = {}) {
       panel_version: doc.panelVersion || null,
       updated_at: doc.updatedAt,
       created_at: doc.createdAt,
+      first_saved_at: (payload && payload.first_saved_at) || doc.createdAt || null,
+      last_saved_at: doc.updatedAt || null,
+      submitted_at: (payload && payload.submitted_at) || null,
+      submitted_by: (payload && payload.submitted_by)
+        || submittedBy466(
+          doc.deviceId ? { type: 'device', id: doc.deviceId } : null,
+          payload && payload.bhata_user, null),
+      helping: (payload && payload.helping) || (payload && payload.family
+        ? helping466(payload) : null),
       photo_count: doc.photoCount || 0,
     };
   }
@@ -357,7 +422,8 @@ export function createFamilyCardRegistryService(options = {}) {
       family: payload.family,
       photos: payload.photos || { head: [], other: [], pulled: [] },
       result: payload.result || null,
-      bhata_user: payload.bhata_user || null,
+      bhata_user: payload.bhata_user ? { ...payload.bhata_user,
+        mobile: maskMobile466(payload.bhata_user.mobile) } : null,
     };
   }
   // Direct panel-import shape: the family record itself, photos in
@@ -380,7 +446,11 @@ export function createFamilyCardRegistryService(options = {}) {
         updated_at: doc.updatedAt,
         created_at: doc.createdAt,
         result: payload.result || null,
-        bhata_user: payload.bhata_user || null,
+        bhata_user: payload.bhata_user ? { ...payload.bhata_user,
+          mobile: maskMobile466(payload.bhata_user.mobile) } : null,
+        submitted_by: payload.submitted_by || null,
+        submitted_at: payload.submitted_at || null,
+        first_saved_at: payload.first_saved_at || doc.createdAt || null,
       },
     };
   }
@@ -495,6 +565,7 @@ export function createFamilyCardRegistryService(options = {}) {
       draft_id: draftId, family_id: familyId, status,
       family, photos, result: resultPayload,
       bhata_user: sanitizeBhataUser(body.bhata_user ?? body.bhataUser),
+      submitted_by: null, submitted_at: null, first_saved_at: null,
     };
     const payloadJson = JSON.stringify(payload);
     const payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
@@ -523,11 +594,22 @@ export function createFamilyCardRegistryService(options = {}) {
       // (v4.9.459) Latest data overwrites the one head record, but
       // a snapshot without IDs keeps the IDs already saved, and a
       // submitted record is never downgraded by a later snapshot.
+      let previousSubmittedBy = null;
       if (existing) {
         try {
           const old = decryptPayload(existing, secrets);
           if (!payload.draft_id && old.draft_id) payload.draft_id = old.draft_id;
           if (!payload.family_id && old.family_id) payload.family_id = old.family_id;
+          previousSubmittedBy = old.submitted_by
+            || submittedBy466(existing.deviceId
+              ? { type: 'device', id: existing.deviceId } : null,
+            old.bhata_user, null);
+          payload.first_saved_at = old.first_saved_at
+            || existing.createdAt || null;
+          payload.submitted_at = old.submitted_at || null;
+          if (!payload.bhata_user && old.bhata_user) {
+            payload.bhata_user = old.bhata_user;
+          }
         } catch { /* label/status below still guard the record */ }
         if ((STATUS_RANK[existing.status] || 0) > (STATUS_RANK[payload.status] || 0)
             && existing.status === 'submitted') {
@@ -535,6 +617,15 @@ export function createFamilyCardRegistryService(options = {}) {
         }
       }
       const effectiveStatus = payload.status;
+      const saveNowIso = new Date(now()).toISOString();
+      if (!payload.first_saved_at) {
+        payload.first_saved_at = existing?.createdAt || saveNowIso;
+      }
+      if (effectiveStatus === 'submitted' && !payload.submitted_at) {
+        payload.submitted_at = saveNowIso;
+      }
+      payload.submitted_by = submittedBy466(
+        actor, payload.bhata_user, previousSubmittedBy);
       const draftVariantsAll = payload.draft_id
         ? hashVariants(secrets, 'draft', payload.draft_id) : draftVariants;
       const familyVariantsAll = payload.family_id
