@@ -556,7 +556,7 @@ const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 
 // Family Card registry (v4.9.455): full family + photos, encrypted.
 // Check/save per authorized actor; Admin list metadata only.
 const FAMILY_CARD_CHECK_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
-const FAMILY_CARD_SAVE_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
+const FAMILY_CARD_SAVE_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 }); // v459: click+consent+submit overwrites
 const FAMILY_CARD_ADMIN_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 
 // Voice-message uploads are large-ish; listing/playback is cheap.

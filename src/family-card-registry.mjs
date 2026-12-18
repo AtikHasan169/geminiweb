@@ -31,7 +31,11 @@ export const FAMILY_CARD_REGISTRY_COLLECTION = 'family_card_families';
 export const FAMILY_CARD_REGISTRY_MAX_BODY_BYTES = 14 * 1024 * 1024;
 export const FAMILY_CARD_REGISTRY_MAX_PAYLOAD_BYTES = 12 * 1024 * 1024;
 
-const STATUSES = new Set(['draft-ready', 'submitted', 'stopped']);
+const STATUSES = new Set(['autofill', 'consent', 'draft-ready', 'submitted', 'stopped']);
+// (v4.9.459) Stage rank: a later AutoFill snapshot overwrites the
+// family data (latest wins) but never downgrades a submitted
+// record back to a snapshot stage.
+const STATUS_RANK = { stopped: 0, autofill: 1, consent: 2, 'draft-ready': 3, submitted: 4 };
 const PHOTO_CATEGORIES = ['head', 'other', 'pulled'];
 const MAX_PHOTOS_PER_CATEGORY = 30;
 const MAX_PHOTO_CHARS = 4 * 1024 * 1024;
@@ -396,16 +400,16 @@ export function createFamilyCardRegistryService(options = {}) {
     }
     const status = String(body.status || '').trim().toLowerCase();
     if (!STATUSES.has(status)) {
-      return validationError("status must be 'draft-ready', 'submitted' or 'stopped'.");
+      return validationError("status must be 'autofill', 'consent', 'draft-ready', 'submitted' or 'stopped'.");
     }
     const draftId = parseRecordId(body.draft_id ?? body.draftId);
     const familyId = parseRecordId(body.family_id ?? body.familyId);
     if (draftId === null || familyId === null) {
       return validationError('draft_id/family_id is invalid.');
     }
-    if (!draftId && !familyId) {
-      return validationError('draft_id or family_id is required to save a finished family.');
-    }
+    // (v4.9.459) No Draft/Family ID yet is fine: an AutoFill-click
+    // snapshot saves by head NID+DOB exact alone; IDs attach on a
+    // later overwrite when the website creates them.
     const source = body.source === undefined || body.source === null || body.source === ''
       ? null : String(body.source).trim().toLowerCase();
     if (source !== null && !['normal', 'halnagad'].includes(source)) {
@@ -462,17 +466,36 @@ export function createFamilyCardRegistryService(options = {}) {
         }
       }
       const existing = await findByHashes(col, 'headHashes', headVariants);
+      // (v4.9.459) Latest data overwrites the one head record, but
+      // a snapshot without IDs keeps the IDs already saved, and a
+      // submitted record is never downgraded by a later snapshot.
+      if (existing) {
+        try {
+          const old = decryptPayload(existing, secrets);
+          if (!payload.draft_id && old.draft_id) payload.draft_id = old.draft_id;
+          if (!payload.family_id && old.family_id) payload.family_id = old.family_id;
+        } catch { /* label/status below still guard the record */ }
+        if ((STATUS_RANK[existing.status] || 0) > (STATUS_RANK[payload.status] || 0)
+            && existing.status === 'submitted') {
+          payload.status = 'submitted';
+        }
+      }
+      const effectiveStatus = payload.status;
+      const draftVariantsAll = payload.draft_id
+        ? hashVariants(secrets, 'draft', payload.draft_id) : draftVariants;
+      const familyVariantsAll = payload.family_id
+        ? hashVariants(secrets, 'family', payload.family_id) : familyVariants;
       const nowIso = new Date(now()).toISOString();
       const mergeHashes = (old, next) => [...new Set([...(old || []), ...next])];
       const doc = {
         _id: existing ? existing._id
           : `fcfam_${hmac(secrets[0], `fc455:head:${head.nid}|${head.dob}`)}`,
         version: 1,
-        status, source,
+        status: effectiveStatus, source,
         panelVersion: panelVersion ? panelVersion.trim() : null,
         headHashes: mergeHashes(existing?.headHashes, headVariants),
-        draftHashes: mergeHashes(existing?.draftHashes, draftVariants),
-        familyHashes: mergeHashes(existing?.familyHashes, familyVariants),
+        draftHashes: mergeHashes(existing?.draftHashes, draftVariantsAll),
+        familyHashes: mergeHashes(existing?.familyHashes, familyVariantsAll),
         actorType: actor.type,
         deviceId: actor.type === 'device' ? String(actor.id || '') : null,
         photoCount, payloadBytes,

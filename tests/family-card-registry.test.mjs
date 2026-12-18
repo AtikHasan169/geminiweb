@@ -140,8 +140,9 @@ test('validation: head exact, status, ids, photo shape', async () => {
     { head_nid: '19911234567890123', head_dob: '1990-01-02' })).status, 400,
   '17-digit year mismatch');
   assert.equal((await service.save(saveBody(HEAD_A, { status: 'running' }), DEVICE)).status, 400);
+  // v459: no Draft/Family ID snapshot saves by head exact alone
   assert.equal((await service.save(
-    saveBody(HEAD_A, { draft_id: '', family_id: '' }), DEVICE)).status, 400);
+    saveBody(HEAD_A, { status: 'autofill', draft_id: '', family_id: '' }), DEVICE)).status, 201);
   assert.equal((await service.save(saveBody(HEAD_A, {
     photos: { pulled: [{ slot: 'image', dataUrl: 'https://example.com/x.jpg' }] },
   }), DEVICE)).status, 400);
@@ -225,4 +226,44 @@ test('admin list timeout is exact 503, never stuck loading', async () => {
   assert.equal(list.payload.code, 'store_timeout');
   assert.match(list.payload.error, /timed out/);
   assert.match(list.payload.error, /Tap Refresh/);
+});
+
+test('v459 every-click overwrite: snapshot no ID, refill, consent, submit, no downgrade', async () => {
+  const { collection, service } = makeService();
+  const snap = await service.save(saveBody(HEAD_A, {
+    status: 'autofill', draft_id: '', family_id: '',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'V1' } },
+  }), DEVICE);
+  assert.equal(snap.status, 201);
+  assert.equal(snap.payload.saved.status, 'autofill');
+  assert.equal(snap.payload.saved.draft_id, '');
+  const refill = await service.save(saveBody(HEAD_A, {
+    status: 'autofill', draft_id: 'draft-9', family_id: '',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'V2' } },
+  }), DEVICE);
+  assert.equal(refill.status, 200);
+  assert.equal(collection.docs.size, 1, 'same head one record');
+  let check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.head.name_en, 'V2', 'latest overwrites');
+  const consent = await service.save(saveBody(HEAD_A, {
+    status: 'consent', draft_id: '', family_id: '',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'V3' } },
+  }), DEVICE);
+  assert.equal(consent.payload.saved.status, 'consent');
+  assert.equal(consent.payload.saved.draft_id, 'draft-9', 'saved Draft ID preserved');
+  const submit = await service.save(saveBody(HEAD_A, {
+    status: 'submitted', draft_id: '', family_id: 'fam-9',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'V4' } },
+  }), DEVICE);
+  assert.equal(submit.payload.saved.status, 'submitted');
+  assert.equal(submit.payload.saved.draft_id, 'draft-9');
+  const after = await service.save(saveBody(HEAD_A, {
+    status: 'autofill', draft_id: '', family_id: '',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'V5' } },
+  }), DEVICE);
+  assert.equal(after.payload.saved.status, 'submitted', 'never downgraded');
+  assert.equal(after.payload.saved.family_id, 'fam-9', 'Family ID preserved');
+  check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.head.name_en, 'V5', 'data still latest');
+  assert.equal(collection.docs.size, 1);
 });
