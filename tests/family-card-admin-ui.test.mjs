@@ -55,3 +55,11 @@ test('v466 submitted-by both names, dates, helping, search', () => {
   assert.match(card, /PMT score/);
   assert.match(card, /device, bhata username, user ID, ward, village or date/);
 });
+
+test('list row applicant thumbnail visible before profile', () => {
+  assert.match(card, /function FamilyThumb/);
+  assert.match(card, /\/thumb/);
+  assert.match(card, /alt="Applicant photo"/);
+  assert.match(card, /<FamilyThumb id=\{family\.id\}/);
+  assert.match(card, /No photo/);
+});

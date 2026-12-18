@@ -359,3 +359,19 @@ test('v466 submitted-by device assigned + server bhata, masked, dates/helping', 
   assert.equal(profile.payload.profile.bhata_user.mobile, '••••0608',
     'profile bhata mobile masked');
 });
+
+test('admin thumb returns applicant photo bytes, exact 404 without', async () => {
+  const { service } = makeService();
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const list = await service.adminList({});
+  const thumb = await service.adminThumb(list.payload.families[0].id);
+  assert.equal(thumb.status, 200);
+  assert.equal(thumb.payload.mimeType, 'image/jpeg');
+  assert.ok(thumb.payload.data.length > 0);
+  const { service: empty } = makeService();
+  await empty.save(saveBody(HEAD_A, { photos: { head: [], other: [], pulled: [] } }), DEVICE);
+  const list2 = await empty.adminList({});
+  const none = await empty.adminThumb(list2.payload.families[0].id);
+  assert.equal(none.status, 404);
+  assert.equal(none.payload.code, 'no_photo');
+});

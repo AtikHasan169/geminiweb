@@ -138,6 +138,48 @@ function helpingLine(f: SavedFamilyMeta): string {
   return parts.join(' · ');
 }
 
+// Applicant photo thumbnail in the list row, visible before
+// Profile expand. Fetched with the Admin session (blob URL,
+// revoked on unmount); placeholder when no photo saved.
+function FamilyThumb({ id, photoCount, headers }: {
+  id: string; photoCount?: number;
+  headers: () => Record<string, string>;
+}) {
+  const [src, setSrc] = useState('');
+  useEffect(() => {
+    if (!photoCount) return undefined;
+    let alive = true;
+    let url = '';
+    fetchWithTimeout(`/api/admin/family-card/${id}/thumb`, {
+      headers: headers(), cache: 'no-store',
+    }, 'Applicant photo thumbnail')
+      .then(async (res) => {
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (!alive || !blob.size) return;
+        url = URL.createObjectURL(blob);
+        setSrc(url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [id, photoCount, headers]);
+  if (src) {
+    return (
+      <img src={src} alt="Applicant photo"
+        className="h-14 w-14 shrink-0 rounded-xl border border-slate-200 object-cover dark:border-slate-700" />
+    );
+  }
+  return (
+    <div aria-hidden="true"
+      className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[10px] text-slate-400 dark:border-slate-700 dark:bg-slate-900">
+      {photoCount ? 'Photo…' : 'No photo'}
+    </div>
+  );
+}
+
 // Admin-only saved Family Card families (MongoDB checker registry).
 // List shows name/Draft/status labels; Profile and JSON load
 // the full encrypted record only after an explicit Admin click.
@@ -359,6 +401,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         )}
         {visible.map((family) => (
           <div key={family.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 px-3.5 py-3 dark:border-slate-800">
+            <FamilyThumb id={family.id} photoCount={family.photo_count} headers={headers} />
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {family.head_name_en || family.head_name_bn || 'Saved family'}

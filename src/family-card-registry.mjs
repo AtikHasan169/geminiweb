@@ -740,6 +740,37 @@ export function createFamilyCardRegistryService(options = {}) {
       ok: true, profile: profileView(loaded.doc, loaded.payload),
     });
   }
+  // Applicant photo thumbnail for the Admin list (visible before
+  // Profile expand). Admin-session gated in server.mjs; bytes
+  // only, no-store. Legacy records work: photo is read from the
+  // encrypted payload, applicant slot first.
+  async function adminThumb(id) {
+    const loaded = await loadAdminDoc(id);
+    if (loaded.error) return loaded.error;
+    if (loaded.status) return loaded;
+    const photos = loaded.payload.photos || {};
+    const pulled = Array.isArray(photos.pulled) ? photos.pulled : [];
+    const head = Array.isArray(photos.head) ? photos.head : [];
+    const applicant = pulled.find((ph) => ['image', 'applicant',
+      'applicant_photo', 'photo'].includes(
+      String((ph && ph.slot) || '').toLowerCase()))
+      || pulled[0] || head[0] || null;
+    const raw = applicant
+      ? (applicant.dataUrl || applicant.base64 || '') : '';
+    const m = String(raw).match(
+      /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    const b64 = m ? m[2] : (/^[A-Za-z0-9+/=\s]+$/.test(String(raw))
+      ? String(raw) : '');
+    if (!b64) {
+      return errorResult(404, 'no_photo',
+        'No applicant photo saved for this family.');
+    }
+    return result(200, {
+      mimeType: m ? m[1].toLowerCase().replace('image/jpg', 'image/jpeg')
+        : 'image/jpeg',
+      data: Buffer.from(b64.replace(/\s+/g, ''), 'base64'),
+    });
+  }
   async function adminJson(id) {
     const loaded = await loadAdminDoc(id);
     if (loaded.error) return loaded.error;
@@ -753,7 +784,7 @@ export function createFamilyCardRegistryService(options = {}) {
     });
   }
 
-  return { check, save, adminList, adminGet, adminJson };
+  return { check, save, adminList, adminGet, adminJson, adminThumb };
 }
 
 
@@ -771,3 +802,4 @@ export const familyCardRegistrySave = (body, actor) => defaultService.save(body,
 export const familyCardRegistryAdminList = (query) => defaultService.adminList(query);
 export const familyCardRegistryAdminGet = (id) => defaultService.adminGet(id);
 export const familyCardRegistryAdminJson = (id) => defaultService.adminJson(id);
+export const familyCardRegistryAdminThumb = (id) => defaultService.adminThumb(id);

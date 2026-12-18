@@ -159,6 +159,7 @@ import {
   familyCardRegistryAdminGet,
   familyCardRegistryAdminJson,
   familyCardRegistryAdminList,
+  familyCardRegistryAdminThumb,
   familyCardRegistryCheck,
   familyCardRegistrySave,
 } from './src/family-card-registry.mjs';
@@ -558,6 +559,7 @@ const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 
 const FAMILY_CARD_CHECK_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
 const FAMILY_CARD_SAVE_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 }); // v459: click+consent+submit overwrites
 const FAMILY_CARD_ADMIN_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
+const FAMILY_CARD_THUMB_LIMIT = createRateLimiter({ limit: 300, windowMs: 60_000 });
 
 // Voice-message uploads are large-ish; listing/playback is cheap.
 const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
@@ -856,7 +858,7 @@ async function route(req, res) {
   // issued Admin session only (same strict gate as Income Tax
   // profiles) — API key, device token and passwords alone get 401.
   const fcAdminMatch = method === 'GET'
-    && pathname.match(/^\/api\/admin\/family-card\/(fcfam_[a-f0-9]{64})(?:\/(json))?$/);
+    && pathname.match(/^\/api\/admin\/family-card\/(fcfam_[a-f0-9]{64})(?:\/(json|thumb))?$/);
   if (fcAdminMatch) {
     if (!hasAdminSession(req)) {
       sendJson(res, 401, {
@@ -867,7 +869,10 @@ async function route(req, res) {
       }, cors);
       return;
     }
-    const verdict = FAMILY_CARD_ADMIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    const [, fcId, fcKind] = fcAdminMatch;
+    const verdict = (fcKind === 'thumb'
+      ? FAMILY_CARD_THUMB_LIMIT : FAMILY_CARD_ADMIN_LIMIT)
+      .hit(`admin:${clientIp(req)}`);
     if (!verdict.allowed) {
       sendJson(res, 429, {
         ok: false, error: 'Too many saved-family requests. Wait a moment and try again.',
@@ -875,7 +880,23 @@ async function route(req, res) {
       }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
       return;
     }
-    const [, fcId, fcKind] = fcAdminMatch;
+    if (fcKind === 'thumb') {
+      const { status, payload } = await familyCardRegistryAdminThumb(fcId);
+      if (status !== 200 || !payload.data) {
+        sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': payload.mimeType,
+        'Content-Length': payload.data.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        ...cors,
+      });
+      res.end(payload.data);
+      return;
+    }
     if (!fcKind) {
       const { status, payload } = await familyCardRegistryAdminGet(fcId);
       sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
