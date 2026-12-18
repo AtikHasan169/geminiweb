@@ -154,6 +154,12 @@ import {
   voiceMessagesList,
 } from './src/device-groups.mjs';
 import { createAiSocketHub } from './src/ai-socket.mjs';
+import {
+  FAMILY_CARD_REGISTRY_MAX_BODY_BYTES,
+  familyCardRegistryAdminList,
+  familyCardRegistryCheck,
+  familyCardRegistrySave,
+} from './src/family-card-registry.mjs';
 
 // Live Admin Devices socket: panel presence + instant control, with
 // the 60 s HTTP heartbeat as fallback. Auth is the first socket
@@ -545,8 +551,10 @@ const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_0
 // it gets its own small budget instead of eating Income Tax login tries.
 const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 60_000 });
 
-// Complete Family Card submission records are large and sensitive:
-// writes are per active device, decrypted Admin export is tighter.
+// Family Card registry (v4.9.455): full family + photos, encrypted.
+// Check/save per authorized actor; Admin list metadata only.
+const FAMILY_CARD_CHECK_LIMIT = createRateLimiter({ limit: 60, windowMs: 60_000 });
+const FAMILY_CARD_SAVE_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
 
 // Voice-message uploads are large-ish; listing/playback is cheap.
 const VOICE_UPLOAD_LIMIT = createRateLimiter({ limit: 20, windowMs: 60_000 });
@@ -598,6 +606,8 @@ async function route(req, res) {
   // either password sent directly, and activation keys alone get 401.
   const deviceToken = req.headers['x-device-token'];
   const identityPath = /^\/api\/(?:nid|brn)(?:\/|$)/.test(pathname);
+  const familyCardPath = /^\/api\/family-card(?:\/|$)/.test(pathname);
+  let familyCardActor = null;
   let identityActor = null;
   const guardedPath = method === 'POST' && (
     pathname === '/api/generate' || pathname === '/api/generate/fast'
@@ -661,6 +671,39 @@ async function route(req, res) {
         }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
         return;
       }
+    }
+  } else if (familyCardPath) {
+    // Same strict auth as identity routes: Admin session or active
+    // panel device token only. API key / passwords alone get 401.
+    if (hasAdminSession(req)) {
+      familyCardActor = { type: 'admin', id: `admin:${clientIp(req)}` };
+    } else {
+      if (!deviceToken) {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'Family checker requires Admin login or an active panel device.',
+          code: 'unauthorized',
+        }, cors);
+        return;
+      }
+      const check = await deviceValidateToken(deviceToken);
+      if (!check.ok) {
+        const status = check.payload.code === 'store_unavailable' ? 503 : 403;
+        sendJson(res, status, check.payload, cors);
+        return;
+      }
+      familyCardActor = { type: 'device', id: check.device?.id || 'unknown',
+        name: check.device?.name || null };
+    }
+    const limit = pathname === '/api/family-card/save'
+      ? FAMILY_CARD_SAVE_LIMIT : FAMILY_CARD_CHECK_LIMIT;
+    const verdict = limit.hit(`${familyCardActor.type}:${familyCardActor.id}`);
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false, error: 'Too many family checker requests. Wait a moment and try again.',
+        code: 'rate_limited', retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
     }
   } else if (guardedPath && (deviceToken || isPanelOrigin(req.headers.origin))) {
     if (!deviceToken) {
@@ -758,6 +801,33 @@ async function route(req, res) {
     // other remembered logins/devices keep working.
     revokeSessionTokensFromRequest(req);
     sendJson(res, 200, { ok: true }, { ...cors, 'Set-Cookie': clearSessionCookieHeader(req) });
+    return;
+  }
+
+  // -- Family Card registry (v4.9.455) --------------------------------------
+  if (method === 'POST' && (pathname === '/api/family-card/check'
+      || pathname === '/api/family-card/save')) {
+    let body;
+    try {
+      body = await readJsonLimited(FAMILY_CARD_REGISTRY_MAX_BODY_BYTES);
+    } catch (err) {
+      sendError(res, errorStatus(err), errorDetail(err), {}, cors);
+      return;
+    }
+    if (!isPlainObject(body)) {
+      sendJson(res, 400, { ok: false, error: 'Expected JSON object.', code: 'validation_error' }, cors);
+      return;
+    }
+    const { status, payload } = pathname.endsWith('/check')
+      ? await familyCardRegistryCheck(body)
+      : await familyCardRegistrySave(body, familyCardActor);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/admin/family-card') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await familyCardRegistryAdminList(query);
+    sendJson(res, status, payload, cors);
     return;
   }
 

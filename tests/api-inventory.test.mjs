@@ -344,7 +344,22 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal((await call('GET', '/api/device/socket')).status, 405);
     assert.equal((await call('GET', '/api/ai/socket')).status, 405);
     assert.equal((await call('GET', '/api/generate')).status, 405);
-    assert.equal((await call('GET', '/api/family-card/submissions')).status, 404);
+    // Family Card registry (v4.9.455): guard answers 401 anonymously;
+    // past the guard unknown family-card paths stay 404, and
+    // check/save without Mongo configured answer exact 503.
+    assert.equal((await call('GET', '/api/family-card/submissions')).status, 401);
+    assert.equal((await call('GET', '/api/family-card/submissions',
+      { headers: adminHeaders })).status, 404);
+    assert.equal((await call('POST', '/api/family-card/check',
+      { body: {} })).status, 401);
+    const fcCheck = await call('POST', '/api/family-card/check', {
+      headers: adminHeaders,
+      body: { head_nid: '19901234567890123', head_dob: '1990-01-02' },
+    });
+    assert.ok([200, 503].includes(fcCheck.status));
+    if (fcCheck.status === 503) {
+      assert.equal(fcCheck.json.code, 'store_unavailable');
+    }
     // Identity guard answers before the 405 fallback anonymously;
     // past the guard the known path is 405.
     assert.equal((await call('GET', '/api/nid/mobile')).status, 401);

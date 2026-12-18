@@ -1,0 +1,158 @@
+// Family Card registry tests (offline, fake Mongo). Synthetic only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createFamilyCardRegistryService } from '../src/family-card-registry.mjs';
+
+class FakeCollection {
+  constructor() { this.docs = new Map(); }
+  matches(doc, query) {
+    return Object.entries(query).every(([key, value]) => {
+      if (value && typeof value === 'object' && Array.isArray(value.$in)) {
+        const field = doc[key];
+        return Array.isArray(field)
+          ? field.some((x) => value.$in.includes(x))
+          : value.$in.includes(field);
+      }
+      return doc[key] === value;
+    });
+  }
+  async createIndex() { return 'idx'; }
+  async findOne(query) {
+    for (const doc of this.docs.values()) {
+      if (this.matches(doc, query)) return structuredClone(doc);
+    }
+    return null;
+  }
+  find(query = {}) {
+    let rows = [...this.docs.values()].filter((d) => this.matches(d, query));
+    const cursor = {
+      sort() { return cursor; },
+      skip(n) { rows = rows.slice(n); return cursor; },
+      limit(n) { rows = rows.slice(0, n); return cursor; },
+      async toArray() { return structuredClone(rows); },
+    };
+    return cursor;
+  }
+  async updateOne(query, update, options = {}) {
+    for (const doc of this.docs.values()) {
+      if (this.matches(doc, query)) {
+        Object.assign(doc, structuredClone(update.$set || {}));
+        return { matchedCount: 1, upsertedCount: 0 };
+      }
+    }
+    if (!options.upsert) return { matchedCount: 0, upsertedCount: 0 };
+    const doc = { ...structuredClone(query),
+      ...structuredClone(update.$setOnInsert || {}),
+      ...structuredClone(update.$set || {}) };
+    this.docs.set(doc._id, doc);
+    return { matchedCount: 0, upsertedCount: 1, upsertedId: doc._id };
+  }
+}
+
+const DEVICE = { type: 'device', id: 'device-test-1' };
+const HEAD_A = { head_nid: '19901234567890123', head_dob: '1990-01-02' };
+const HEAD_B = { head_nid: '19951234567890456', head_dob: '1995-03-04' };
+const PHOTO = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+
+function makeService(extra = {}) {
+  const collection = new FakeCollection();
+  const service = createFamilyCardRegistryService({
+    collection, secret: 'test-registry-secret', ...extra,
+  });
+  return { collection, service };
+}
+function saveBody(head, extra = {}) {
+  return {
+    ...head, status: 'submitted', draft_id: 'draft-1', family_id: 'fam-1',
+    source: 'normal', panel_version: 'v4.9.455-live',
+    family: { head: { nid: head.head_nid, dob: head.head_dob, name_en: 'TEST' },
+      family_members: [], token: 'must-strip' },
+    photos: { head: [{ name: 'Card.jpg', base64: '/9j/4AAQ' }],
+      other: [], pulled: [{ slot: 'image', name: 'a.jpg', dataUrl: PHOTO }] },
+    result: { status: 'submitted', score: 840 },
+    ...extra,
+  };
+}
+
+test('save all info encrypted, check same head loads family+photos', async () => {
+  const { collection, service } = makeService();
+  const saved = await service.save(saveBody(HEAD_A), DEVICE);
+  assert.equal(saved.status, 201);
+  assert.equal(saved.payload.saved.photo_count, 2);
+  const raw = [...collection.docs.values()][0];
+  const rawJson = JSON.stringify(raw);
+  assert.ok(!rawJson.includes(HEAD_A.head_nid), 'no plaintext NID');
+  assert.ok(!rawJson.includes('draft-1'), 'no plaintext draft id');
+  assert.ok(!rawJson.includes('/9j/4AAQ'), 'no plaintext photo');
+  const check = await service.check({ ...HEAD_A });
+  assert.equal(check.status, 200);
+  assert.equal(check.payload.found, true);
+  assert.equal(check.payload.saved.draft_id, 'draft-1');
+  assert.equal(check.payload.saved.family_id, 'fam-1');
+  assert.equal(check.payload.saved.status, 'submitted');
+  assert.equal(check.payload.saved.photos.pulled[0].dataUrl, PHOTO);
+  assert.equal(check.payload.saved.family.token, undefined, 'secret stripped');
+});
+
+test('same draft/family ID different head conflicts on check and save', async () => {
+  const { service } = makeService();
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const check = await service.check({ ...HEAD_B, draft_id: 'draft-1' });
+  assert.equal(check.payload.conflict, true);
+  assert.equal(check.payload.code, 'id_conflict');
+  assert.ok(!JSON.stringify(check.payload).includes(HEAD_A.head_nid));
+  const save = await service.save(saveBody(HEAD_B), DEVICE);
+  assert.equal(save.status, 409);
+  assert.equal(save.payload.code, 'id_conflict');
+  const stillA = await service.check({ ...HEAD_A });
+  assert.equal(stillA.payload.found, true);
+  const notB = await service.check({ ...HEAD_B });
+  assert.equal(notB.payload.found, false);
+});
+
+test('same head update upserts one record, old IDs still conflict', async () => {
+  const { collection, service } = makeService();
+  await service.save(saveBody(HEAD_A, { status: 'draft-ready', family_id: '' }), DEVICE);
+  const again = await service.save(saveBody(HEAD_A, { draft_id: 'draft-2' }), DEVICE);
+  assert.equal(again.status, 200);
+  assert.equal(collection.docs.size, 1);
+  const oldId = await service.check({ ...HEAD_B, draft_id: 'draft-1' });
+  assert.equal(oldId.payload.conflict, true);
+});
+
+test('mongo unavailable is exact 503, never not-found', async () => {
+  const service = createFamilyCardRegistryService({
+    getCollection: async () => null, secret: 'x',
+  });
+  const check = await service.check({ ...HEAD_A });
+  assert.equal(check.status, 503);
+  assert.equal(check.payload.code, 'store_unavailable');
+  assert.match(check.payload.error, /MongoDB/);
+  const save = await service.save(saveBody(HEAD_A), DEVICE);
+  assert.equal(save.status, 503);
+});
+
+test('validation: head exact, status, ids, photo shape', async () => {
+  const { service } = makeService();
+  assert.equal((await service.check({ head_nid: '123', head_dob: '1990-01-02' })).status, 400);
+  assert.equal((await service.check(
+    { head_nid: '19911234567890123', head_dob: '1990-01-02' })).status, 400,
+  '17-digit year mismatch');
+  assert.equal((await service.save(saveBody(HEAD_A, { status: 'running' }), DEVICE)).status, 400);
+  assert.equal((await service.save(
+    saveBody(HEAD_A, { draft_id: '', family_id: '' }), DEVICE)).status, 400);
+  assert.equal((await service.save(saveBody(HEAD_A, {
+    photos: { pulled: [{ slot: 'image', dataUrl: 'https://example.com/x.jpg' }] },
+  }), DEVICE)).status, 400);
+  assert.equal((await service.save(saveBody(HEAD_A), null)).status, 401);
+});
+
+test('admin list is metadata only', async () => {
+  const { service } = makeService();
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const list = await service.adminList({});
+  assert.equal(list.status, 200);
+  assert.equal(list.payload.families.length, 1);
+  assert.ok(!JSON.stringify(list.payload).includes(HEAD_A.head_nid));
+  assert.ok(!JSON.stringify(list.payload).includes('draft-1'));
+});

@@ -1,0 +1,438 @@
+// Family Card family registry (v4.9.455, Atik approved 2026-12-18).
+//
+// Save-all-info checker: on Request finish the panel saves the full
+// family record + photos + Draft/Family ID + status; before a later
+// save/upload the panel checks by head NID+DOB exact (and any known
+// Draft/Family ID). Same head -> saved family returned for alert/load
+// (no repeat entry). Same Draft/Family ID under a different head ->
+// conflict, caller must stop. Mongo unavailable -> exact 503, never
+// a silent "not found".
+//
+// Privacy: the full payload (family, photos, result, bhata user) is
+// AES-256-GCM encrypted with the existing storage-secret helper
+// before MongoDB; no encryption secret = write refused, never
+// plaintext. Lookup keys are HMAC-SHA256 hashes (head NID+DOB,
+// draft id, family id) keyed by the same server-only secrets, so
+// citizen IDs are not stored or logged in plaintext. Credential-like
+// fields are stripped by sanitizeSubmissionValue; photo bytes are
+// accepted only in the explicit photos slots below, size-capped,
+// and live only inside the encrypted blob.
+import crypto from 'node:crypto';
+import { sanitizeBhataUser } from './devices.mjs';
+import { sanitizeSubmissionValue } from './family-card-submissions.mjs';
+import {
+  cleanEnvValue,
+  decryptJsonBlob,
+  encryptJsonBlob,
+  getMongoCollection,
+} from './mongo.mjs';
+
+export const FAMILY_CARD_REGISTRY_COLLECTION = 'family_card_families';
+export const FAMILY_CARD_REGISTRY_MAX_BODY_BYTES = 14 * 1024 * 1024;
+export const FAMILY_CARD_REGISTRY_MAX_PAYLOAD_BYTES = 12 * 1024 * 1024;
+
+const STATUSES = new Set(['draft-ready', 'submitted', 'stopped']);
+const PHOTO_CATEGORIES = ['head', 'other', 'pulled'];
+const MAX_PHOTOS_PER_CATEGORY = 30;
+const MAX_PHOTO_CHARS = 4 * 1024 * 1024;
+const indexedCollections = new WeakSet();
+
+function result(status, payload) { return { status, payload }; }
+function errorResult(status, code, error) {
+  return result(status, { ok: false, error, code });
+}
+function validationError(error) {
+  return errorResult(400, 'validation_error', error);
+}
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+function digitsOnly(v) {
+  return String(v ?? '')
+    .replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d))
+    .replace(/\D+/g, '');
+}
+export function parseHeadIdentity(body) {
+  if (!isPlainObject(body)) return null;
+  const nid = digitsOnly(body.head_nid ?? body.headNid ?? body.nid);
+  const dobRaw = String(body.head_dob ?? body.headDob ?? body.dob ?? '').trim();
+  const dobDigits = digitsOnly(dobRaw);
+  let dob = '';
+  const iso = dobRaw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) dob = iso[0];
+  else if (/^\d{8}$/.test(dobDigits)) {
+    // DDMMYYYY (panel display order) only when unambiguous year last.
+    dob = `${dobDigits.slice(4)}-${dobDigits.slice(2, 4)}-${dobDigits.slice(0, 2)}`;
+  }
+  if (![10, 13, 17].includes(nid.length) || !dob) return null;
+  const [y, m, d] = dob.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1
+    || dt.getUTCDate() !== d || y < 1900 || y > new Date().getUTCFullYear()) {
+    return null;
+  }
+  // 17-digit NID must start with the DOB birth year (panel rule).
+  if (nid.length === 17 && !nid.startsWith(String(y))) return null;
+  return { nid, dob };
+}
+function parseRecordId(v) {
+  if (v === undefined || v === null || v === '') return '';
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const id = String(v).trim();
+  if (!id) return '';
+  if (id.length > 128 || !/^[\p{L}\p{N}][\p{L}\p{N}._/-]*$/u.test(id)) return null;
+  return id;
+}
+function registrySecrets(env, options) {
+  const secrets = [];
+  const add = (v) => {
+    const s = cleanEnvValue(v || '');
+    if (s && !secrets.includes(s)) secrets.push(s);
+  };
+  if (options.secret) add(options.secret);
+  for (const name of [
+    'FAMILY_CARD_SUBMISSION_SECRET', 'COOKIE_ENCRYPTION_SECRET',
+    'SESSION_SECRET', 'EPASSPORT_STATE_SECRET', 'ADMIN_PASSWORD',
+  ]) add(env ? env[name] : '');
+  return secrets;
+}
+function hmac(secret, value) {
+  return crypto.createHmac('sha256', secret).update(String(value), 'utf8').digest('hex');
+}
+function hashVariants(secrets, kind, value) {
+  return secrets.map((s) => hmac(s, `fc455:${kind}:${value}`));
+}
+function intersects(a, b) {
+  const set = new Set(a || []);
+  return (b || []).some((x) => set.has(x));
+}
+
+function sanitizePhotos(raw) {
+  if (raw === undefined || raw === null) return { head: [], other: [], pulled: [] };
+  if (!isPlainObject(raw)) throw Object.assign(
+    new Error('photos must be an object.'), { code: 'validation_error' });
+  const out = { head: [], other: [], pulled: [] };
+  for (const cat of PHOTO_CATEGORIES) {
+    const list = raw[cat] === undefined ? [] : raw[cat];
+    if (!Array.isArray(list) || list.length > MAX_PHOTOS_PER_CATEGORY) {
+      throw Object.assign(new Error(`photos.${cat} must be a short list.`),
+        { code: 'validation_error' });
+    }
+    for (const item of list) {
+      if (!isPlainObject(item)) continue;
+      const entry = {};
+      for (const key of ['name', 'slot', 'source', 'hash', 'oldPath',
+        'sourcePath', 'oldHash']) {
+        if (typeof item[key] === 'string' && item[key].length <= 512) {
+          entry[key] = item[key];
+        }
+      }
+      if (item.replace === true) entry.replace = true;
+      if (item.captured === true) entry.captured = true;
+      if (isPlainObject(item.owner)) {
+        entry.owner = sanitizeSubmissionValue(item.owner, { stripped: 0 });
+      }
+      if (isPlainObject(item.documentOwner)) {
+        entry.documentOwner = sanitizeSubmissionValue(
+          item.documentOwner, { stripped: 0 });
+      }
+      if (Array.isArray(item.person_ids)) {
+        entry.person_ids = item.person_ids
+          .filter((x) => typeof x === 'string' || typeof x === 'number')
+          .slice(0, 50).map(String);
+      }
+      if (isPlainObject(item.sourceProof)) {
+        entry.sourceProof = sanitizeSubmissionValue(
+          item.sourceProof, { stripped: 0 });
+      }
+      if (isPlainObject(item.sourceRecord)) {
+        entry.sourceRecord = sanitizeSubmissionValue(
+          item.sourceRecord, { stripped: 0 });
+      }
+      const base64 = typeof item.base64 === 'string' ? item.base64 : '';
+      const dataUrl = typeof item.dataUrl === 'string' ? item.dataUrl : '';
+      if (base64) {
+        if (base64.length > MAX_PHOTO_CHARS
+          || !/^[A-Za-z0-9+/=\s]+$/.test(base64)) {
+          throw Object.assign(new Error('A saved photo is oversized or invalid.'),
+            { code: 'validation_error' });
+        }
+        entry.base64 = base64;
+      } else if (dataUrl) {
+        if (dataUrl.length > MAX_PHOTO_CHARS
+          || !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(dataUrl)) {
+          throw Object.assign(new Error('A saved photo is oversized or invalid.'),
+            { code: 'validation_error' });
+        }
+        entry.dataUrl = dataUrl;
+      } else {
+        continue; // no bytes: nothing to save for this slot
+      }
+      out[cat].push(entry);
+    }
+  }
+  return out;
+}
+
+export function createFamilyCardRegistryService(options = {}) {
+  const env = options.env || process.env;
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+
+  async function collection() {
+    if (options.collection) return options.collection;
+    if (typeof options.getCollection === 'function') return options.getCollection();
+    return getMongoCollection(FAMILY_CARD_REGISTRY_COLLECTION, env);
+  }
+  function requireSecrets() {
+    const secrets = registrySecrets(env, options);
+    if (!secrets.length) {
+      throw Object.assign(new Error(
+        'Family Card registry needs an encryption secret '
+        + '(set FAMILY_CARD_SUBMISSION_SECRET, COOKIE_ENCRYPTION_SECRET, '
+        + 'SESSION_SECRET, EPASSPORT_STATE_SECRET, or ADMIN_PASSWORD).'),
+      { code: 'encryption_not_configured' });
+    }
+    return secrets;
+  }
+  async function withStore(fn) {
+    let col;
+    try { col = await collection(); } catch { col = null; }
+    if (!col) {
+      return errorResult(503, 'store_unavailable',
+        'Family checker unavailable — MongoDB is not configured or unreachable. '
+        + 'Saved-family check could not run.');
+    }
+    try {
+      if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
+        indexedCollections.add(col);
+        Promise.allSettled([
+          col.createIndex({ headHashes: 1 }),
+          col.createIndex({ draftHashes: 1 }),
+          col.createIndex({ familyHashes: 1 }),
+          col.createIndex({ updatedAt: -1 }),
+        ]).catch(() => {});
+      }
+      return await fn(col);
+    } catch (err) {
+      if (err && err.code === 'validation_error') return validationError(err.message);
+      if (err && err.code === 'encryption_not_configured') {
+        return errorResult(503, 'encryption_not_configured', err.message);
+      }
+      if (err && err.code === 'decryption_failed') {
+        return errorResult(500, 'decryption_failed', err.message);
+      }
+      return errorResult(503, 'store_unavailable',
+        'Family checker unavailable — MongoDB is not configured or unreachable. '
+        + 'Saved-family check could not run.');
+    }
+  }
+  function decryptPayload(doc, secrets) {
+    for (const secret of secrets) {
+      try { return decryptJsonBlob(doc.blob, secret); } catch { /* next */ }
+    }
+    throw Object.assign(new Error(
+      'Saved family cannot be decrypted; check the storage encryption secret.'),
+    { code: 'decryption_failed' });
+  }
+  async function findByHashes(col, field, variants) {
+    if (!variants.length) return null;
+    // Real Mongo: array field + $in. Fake collections in tests
+    // implement the same shape.
+    return col.findOne({ [field]: { $in: variants } });
+  }
+  function metaView(doc, payload) {
+    return {
+      status: doc.status,
+      draft_id: payload ? (payload.draft_id || '') : '',
+      family_id: payload ? (payload.family_id || '') : '',
+      source: doc.source || null,
+      panel_version: doc.panelVersion || null,
+      updated_at: doc.updatedAt,
+      created_at: doc.createdAt,
+      photo_count: doc.photoCount || 0,
+    };
+  }
+
+  async function check(body) {
+    const head = parseHeadIdentity(body);
+    if (!head) return validationError('head_nid and head_dob (exact) are required.');
+    const draftId = parseRecordId(body.draft_id ?? body.draftId);
+    const familyId = parseRecordId(body.family_id ?? body.familyId);
+    if (draftId === null || familyId === null) {
+      return validationError('draft_id/family_id is invalid.');
+    }
+    return withStore(async (col) => {
+      const secrets = requireSecrets();
+      const headVariants = hashVariants(secrets, 'head', `${head.nid}|${head.dob}`);
+      for (const [field, kind, value] of [
+        ['draftHashes', 'draft', draftId],
+        ['familyHashes', 'family', familyId],
+      ]) {
+        if (!value) continue;
+        const doc = await findByHashes(
+          col, field, hashVariants(secrets, kind, value));
+        if (doc && !intersects(doc.headHashes, headVariants)) {
+          return result(200, {
+            ok: true, found: false, conflict: true,
+            code: 'id_conflict', id_type: kind,
+            error: `This ${kind} ID is already saved for a different family `
+              + '(head NID + date of birth differ). Stop — do not save or upload.',
+          });
+        }
+      }
+      const doc = await findByHashes(col, 'headHashes', headVariants);
+      if (!doc) return result(200, { ok: true, found: false, conflict: false });
+      const payload = decryptPayload(doc, secrets);
+      return result(200, {
+        ok: true, found: true, conflict: false,
+        saved: {
+          ...metaView(doc, payload),
+          family: payload.family,
+          photos: payload.photos,
+          result: payload.result || null,
+        },
+      });
+    });
+  }
+
+  async function save(body, actor) {
+    if (!actor || !actor.type) {
+      return errorResult(401, 'unauthorized',
+        'Family checker requires Admin login or an active panel device.');
+    }
+    const head = parseHeadIdentity(body);
+    if (!head) return validationError('head_nid and head_dob (exact) are required.');
+    if (!isPlainObject(body) || !isPlainObject(body.family)
+      || !Object.keys(body.family).length) {
+      return validationError('family must be a non-empty JSON object.');
+    }
+    const status = String(body.status || '').trim().toLowerCase();
+    if (!STATUSES.has(status)) {
+      return validationError("status must be 'draft-ready', 'submitted' or 'stopped'.");
+    }
+    const draftId = parseRecordId(body.draft_id ?? body.draftId);
+    const familyId = parseRecordId(body.family_id ?? body.familyId);
+    if (draftId === null || familyId === null) {
+      return validationError('draft_id/family_id is invalid.');
+    }
+    if (!draftId && !familyId) {
+      return validationError('draft_id or family_id is required to save a finished family.');
+    }
+    const source = body.source === undefined || body.source === null || body.source === ''
+      ? null : String(body.source).trim().toLowerCase();
+    if (source !== null && !['normal', 'halnagad'].includes(source)) {
+      return validationError("source must be 'normal' or 'halnagad'.");
+    }
+    const panelVersion = body.panel_version ?? body.panelVersion;
+    if (panelVersion !== undefined && panelVersion !== null
+      && (typeof panelVersion !== 'string' || panelVersion.length > 64)) {
+      return validationError('panel_version must be a short string.');
+    }
+    let family; let photos; let resultPayload;
+    const stats = { stripped: 0 };
+    try {
+      family = sanitizeSubmissionValue(body.family, stats);
+      photos = sanitizePhotos(body.photos ?? body.images);
+      resultPayload = isPlainObject(body.result)
+        ? sanitizeSubmissionValue(body.result, stats) : null;
+    } catch (err) {
+      return validationError(err.message);
+    }
+    if (!isPlainObject(family) || !Object.keys(family).length) {
+      return validationError('family must contain data after sanitization.');
+    }
+    const photoCount = PHOTO_CATEGORIES
+      .reduce((n, cat) => n + photos[cat].length, 0);
+    const payload = {
+      version: 1,
+      head_nid: head.nid, head_dob: head.dob,
+      draft_id: draftId, family_id: familyId, status,
+      family, photos, result: resultPayload,
+      bhata_user: sanitizeBhataUser(body.bhata_user ?? body.bhataUser),
+    };
+    const payloadJson = JSON.stringify(payload);
+    const payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
+    if (payloadBytes > FAMILY_CARD_REGISTRY_MAX_PAYLOAD_BYTES) {
+      return errorResult(413, 'payload_too_large',
+        'Saved family (with photos) exceeds the storage size limit.');
+    }
+    return withStore(async (col) => {
+      const secrets = requireSecrets();
+      const headVariants = hashVariants(secrets, 'head', `${head.nid}|${head.dob}`);
+      const draftVariants = draftId ? hashVariants(secrets, 'draft', draftId) : [];
+      const familyVariants = familyId ? hashVariants(secrets, 'family', familyId) : [];
+      for (const [field, kind, variants] of [
+        ['draftHashes', 'draft', draftVariants],
+        ['familyHashes', 'family', familyVariants],
+      ]) {
+        if (!variants.length) continue;
+        const other = await findByHashes(col, field, variants);
+        if (other && !intersects(other.headHashes, headVariants)) {
+          return errorResult(409, 'id_conflict',
+            `This ${kind} ID is already saved for a different family `
+            + '(head NID + date of birth differ). Not saved.');
+        }
+      }
+      const existing = await findByHashes(col, 'headHashes', headVariants);
+      const nowIso = new Date(now()).toISOString();
+      const mergeHashes = (old, next) => [...new Set([...(old || []), ...next])];
+      const doc = {
+        _id: existing ? existing._id
+          : `fcfam_${hmac(secrets[0], `fc455:head:${head.nid}|${head.dob}`)}`,
+        version: 1,
+        status, source,
+        panelVersion: panelVersion ? panelVersion.trim() : null,
+        headHashes: mergeHashes(existing?.headHashes, headVariants),
+        draftHashes: mergeHashes(existing?.draftHashes, draftVariants),
+        familyHashes: mergeHashes(existing?.familyHashes, familyVariants),
+        actorType: actor.type,
+        deviceId: actor.type === 'device' ? String(actor.id || '') : null,
+        photoCount, payloadBytes,
+        strippedFields: stats.stripped,
+        updatedAt: nowIso,
+        blob: encryptJsonBlob(payload, secrets[0]),
+      };
+      const { _id, ...fields } = doc;
+      await col.updateOne({ _id }, {
+        $set: fields,
+        $setOnInsert: { createdAt: existing?.createdAt || nowIso },
+      }, { upsert: true });
+      return result(existing ? 200 : 201, {
+        ok: true, created: !existing,
+        saved: metaView({ ...doc, createdAt: existing?.createdAt || nowIso }, payload),
+      });
+    });
+  }
+
+  async function adminList(query = {}) {
+    const limitRaw = query.limit === undefined ? 50 : Number(query.limit);
+    const offsetRaw = query.offset === undefined ? 0 : Number(query.offset);
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100
+      || !Number.isInteger(offsetRaw) || offsetRaw < 0 || offsetRaw > 100_000) {
+      return validationError('Invalid list query.');
+    }
+    return withStore(async (col) => {
+      let cursor = col.find({});
+      if (cursor && typeof cursor.sort === 'function') {
+        cursor = cursor.sort({ updatedAt: -1 });
+      }
+      if (cursor && typeof cursor.skip === 'function') cursor = cursor.skip(offsetRaw);
+      if (cursor && typeof cursor.limit === 'function') cursor = cursor.limit(limitRaw);
+      const docs = await cursor.toArray();
+      return result(200, {
+        ok: true, limit: limitRaw, offset: offsetRaw,
+        families: docs.map((doc) => ({
+          id: doc._id, ...metaView(doc, null),
+          device_id: doc.deviceId || null,
+        })),
+      });
+    });
+  }
+
+  return { check, save, adminList };
+}
+
+const defaultService = createFamilyCardRegistryService();
+export const familyCardRegistryCheck = (body) => defaultService.check(body);
+export const familyCardRegistrySave = (body, actor) => defaultService.save(body, actor);
+export const familyCardRegistryAdminList = (query) => defaultService.adminList(query);
