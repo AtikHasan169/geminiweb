@@ -426,3 +426,27 @@ test('admin thumb returns applicant photo bytes, exact 404 without', async () =>
   assert.equal(none.status, 404);
   assert.equal(none.payload.code, 'no_photo');
 });
+
+test('fast list/thumb: thumbBlob saved, legacy label+thumb self-heal once', async () => {
+  const { collection, service } = makeService();
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const raw = [...collection.docs.values()][0];
+  assert.ok(raw.thumbBlob, 'applicant-only thumbBlob stored encrypted');
+  assert.ok(!JSON.stringify(raw).includes('/9j/4AAQ'), 'no plaintext photo');
+  // Legacy record: no label, no thumbBlob. First list/thumb
+  // decrypt full payload once and self-heal both small blobs.
+  delete raw.labelBlob;
+  delete raw.thumbBlob;
+  const list = await service.adminList({});
+  assert.equal(list.payload.families[0].head_nid, HEAD_A.head_nid);
+  assert.ok(raw.labelBlob, 'label self-healed for fast later lists');
+  const thumb = await service.adminThumb(list.payload.families[0].id);
+  assert.equal(thumb.status, 200);
+  assert.ok(raw.thumbBlob, 'thumbBlob self-healed for fast later thumbs');
+  // Fast path needs no full blob at all.
+  delete raw.blob;
+  const list2 = await service.adminList({});
+  assert.equal(list2.payload.families[0].head_nid, HEAD_A.head_nid);
+  const thumb2 = await service.adminThumb(list.payload.families[0].id);
+  assert.equal(thumb2.status, 200);
+});

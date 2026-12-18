@@ -458,6 +458,34 @@ export function createFamilyCardRegistryService(options = {}) {
       },
     };
   }
+  // Applicant photo only, for the small encrypted thumbBlob.
+  // The list thumbnail must not decrypt the full family +
+  // all-photos payload on every Admin open (slow data).
+  function applicantPhotoRaw(payload) {
+    const photos = (payload && payload.photos) || {};
+    const pulled = Array.isArray(photos.pulled) ? photos.pulled : [];
+    const head = Array.isArray(photos.head) ? photos.head : [];
+    const applicant = pulled.find((ph) => ['image', 'applicant',
+      'applicant_photo', 'photo'].includes(
+      String((ph && ph.slot) || '').toLowerCase()))
+      || pulled[0] || head[0] || null;
+    return applicant ? String(applicant.dataUrl || applicant.base64 || '') : '';
+  }
+  function thumbResult(raw) {
+    const m = String(raw).match(
+      /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    const b64 = m ? m[2] : (/^[A-Za-z0-9+/=\s]+$/.test(String(raw))
+      ? String(raw) : '');
+    if (!b64) {
+      return errorResult(404, 'no_photo',
+        'No applicant photo saved for this family.');
+    }
+    return result(200, {
+      mimeType: m ? m[1].toLowerCase().replace('image/jpg', 'image/jpeg')
+        : 'image/jpeg',
+      data: Buffer.from(b64.replace(/\s+/g, ''), 'base64'),
+    });
+  }
   async function loadAdminDoc(id) {
     if (!/^fcfam_[a-f0-9]{64}$/.test(String(id || ''))) {
       return { error: validationError('Saved family id is invalid.') };
@@ -653,6 +681,12 @@ export function createFamilyCardRegistryService(options = {}) {
         // Small encrypted label so Admin list never has to decrypt
         // the full family + photos payload just to show a row.
         labelBlob: encryptJsonBlob(labelPayload(payload), secrets[0]),
+        // Applicant-only encrypted thumbnail source; null is
+        // stored explicitly so the thumb endpoint can 404
+        // without decrypting the full payload.
+        thumbBlob: applicantPhotoRaw(payload)
+          ? encryptJsonBlob({ raw: applicantPhotoRaw(payload) }, secrets[0])
+          : null,
         blob: encryptJsonBlob(payload, secrets[0]),
       };
       const { _id, ...fields } = doc;
@@ -682,7 +716,8 @@ export function createFamilyCardRegistryService(options = {}) {
       // one below, still inside the admin timeout.
       let cursor = col.find({}, {
         projection: {
-          blob: 0, headHashes: 0, draftHashes: 0, familyHashes: 0,
+          blob: 0, thumbBlob: 0,
+          headHashes: 0, draftHashes: 0, familyHashes: 0,
         },
       });
       if (cursor && typeof cursor.sort === 'function') {
@@ -693,55 +728,55 @@ export function createFamilyCardRegistryService(options = {}) {
       if (cursor && typeof cursor.maxTimeMS === 'function') {
         cursor = cursor.maxTimeMS(Math.max(1000, adminTimeoutMs - 2000));
       }
-      const docs = await cursor.toArray();
-      const families = [];
-      for (const doc of docs) {
+      // Exact total and the page load in parallel, not serial:
+      // each Mongo round trip is visible on mobile data.
+      const [docs, total] = await Promise.all([
+        cursor.toArray(),
+        typeof col.countDocuments === 'function'
+          ? col.countDocuments({}).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      // Rows decrypt in parallel; a legacy row that still needs
+      // the full blob (no label / label without head NID)
+      // self-heals its small encrypted label once, so every
+      // later list load is label-only and fast.
+      const families = await Promise.all(docs.map(async (doc) => {
         let payload = null;
         let labelError = false;
         try {
           if (doc.labelBlob) {
             payload = decryptBlob(doc.labelBlob, secrets);
-          } else if (doc.blob) {
-            payload = labelPayload(decryptPayload(doc, secrets));
-          } else {
-            const legacy = await col.findOne(
+          }
+          if (!payload || !payload.head_nid) {
+            const legacy = doc.blob ? doc : await col.findOne(
               { _id: doc._id }, { projection: { blob: 1 } });
-            if (!legacy || !legacy.blob) throw new Error('missing blob');
-            payload = labelPayload(decryptPayload(legacy, secrets));
+            if (!legacy || !legacy.blob) {
+              if (!payload) throw new Error('missing blob');
+            } else {
+              const full = decryptPayload(legacy, secrets);
+              payload = labelPayload(full);
+              try {
+                await col.updateOne({ _id: doc._id }, {
+                  $set: {
+                    labelBlob: encryptJsonBlob(
+                      labelPayload(full), secrets[0]),
+                  },
+                });
+              } catch { /* next save rewrites the label */ }
+            }
           }
         } catch {
           // Keep the row visible with exact status/date/photo
           // count; Profile then names the decryption failure.
           labelError = true;
         }
-        if (payload && !payload.head_nid && doc.labelBlob) {
-          // Older label has no head NID yet: read it once from
-          // the encrypted full payload so the existing record
-          // shows NID immediately; next save writes it into the
-          // encrypted label. Failure keeps the row, NID blank.
-          try {
-            const legacy = await col.findOne(
-              { _id: doc._id }, { projection: { blob: 1 } });
-            if (legacy && legacy.blob) {
-              payload = { ...payload,
-                head_nid: decryptPayload(legacy, secrets).head_nid || '' };
-            }
-          } catch { /* Profile names the exact failure */ }
-        }
-        families.push({
+        return {
           id: doc._id, ...metaView(doc, payload),
           head_nid: payload ? (payload.head_nid || '') : '',
           device_id: doc.deviceId || null,
           ...(labelError ? { label_error: true } : {}),
-        });
-      }
-      // Exact total in MongoDB, not just this page: the Admin
-      // status must never show a page size (or a stale 0) as
-      // the saved-family count.
-      let total = null;
-      if (typeof col.countDocuments === 'function') {
-        total = await col.countDocuments({});
-      }
+        };
+      }));
       return result(200, {
         ok: true, limit: limitRaw, offset: offsetRaw,
         count: typeof total === 'number' ? total : families.length,
@@ -764,31 +799,40 @@ export function createFamilyCardRegistryService(options = {}) {
   // only, no-store. Legacy records work: photo is read from the
   // encrypted payload, applicant slot first.
   async function adminThumb(id) {
-    const loaded = await loadAdminDoc(id);
-    if (loaded.error) return loaded.error;
-    if (loaded.status) return loaded;
-    const photos = loaded.payload.photos || {};
-    const pulled = Array.isArray(photos.pulled) ? photos.pulled : [];
-    const head = Array.isArray(photos.head) ? photos.head : [];
-    const applicant = pulled.find((ph) => ['image', 'applicant',
-      'applicant_photo', 'photo'].includes(
-      String((ph && ph.slot) || '').toLowerCase()))
-      || pulled[0] || head[0] || null;
-    const raw = applicant
-      ? (applicant.dataUrl || applicant.base64 || '') : '';
-    const m = String(raw).match(
-      /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
-    const b64 = m ? m[2] : (/^[A-Za-z0-9+/=\s]+$/.test(String(raw))
-      ? String(raw) : '');
-    if (!b64) {
-      return errorResult(404, 'no_photo',
-        'No applicant photo saved for this family.');
+    if (!/^fcfam_[a-f0-9]{64}$/.test(String(id || ''))) {
+      return validationError('Saved family id is invalid.');
     }
-    return result(200, {
-      mimeType: m ? m[1].toLowerCase().replace('image/jpg', 'image/jpeg')
-        : 'image/jpeg',
-      data: Buffer.from(b64.replace(/\s+/g, ''), 'base64'),
-    });
+    return withStore(async (col) => {
+      const secrets = requireSecrets();
+      // Fast path: applicant-only encrypted thumbBlob, no full
+      // family/all-photos decrypt per row.
+      const doc = await col.findOne(
+        { _id: id }, { projection: { thumbBlob: 1 } });
+      if (!doc) {
+        return errorResult(404, 'not_found', 'Saved family not found.');
+      }
+      if ('thumbBlob' in doc) {
+        if (!doc.thumbBlob) return thumbResult('');
+        return thumbResult(decryptBlob(doc.thumbBlob, secrets).raw || '');
+      }
+      // Legacy record: decrypt full payload once, self-heal
+      // thumbBlob so later opens are fast.
+      const legacy = await col.findOne(
+        { _id: id }, { projection: { blob: 1 } });
+      if (!legacy || !legacy.blob) {
+        return errorResult(404, 'not_found', 'Saved family not found.');
+      }
+      const raw = applicantPhotoRaw(decryptPayload(legacy, secrets));
+      try {
+        await col.updateOne({ _id: id }, {
+          $set: {
+            thumbBlob: raw
+              ? encryptJsonBlob({ raw }, secrets[0]) : null,
+          },
+        });
+      } catch { /* next save writes thumbBlob */ }
+      return thumbResult(raw);
+    }, { timeoutMs: adminTimeoutMs, action: 'list' });
   }
   async function adminJson(id) {
     const loaded = await loadAdminDoc(id);

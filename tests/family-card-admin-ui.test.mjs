@@ -89,8 +89,40 @@ test('Download JSON keeps exact UTF-8 panel Export filename', () => {
 
 test('head NID in list row, profile and search', () => {
   assert.match(card, /head_nid\?: string/);
-  assert.match(card, /family\.head_nid \? ` · NID \$\{family\.head_nid\}`/);
-  assert.match(card, /profile\.head_nid \? ` · NID \$\{profile\.head_nid\}`/);
+  assert.match(card, /<CopyNid nid=\{family\.head_nid\} \/>/);
+  assert.match(card, /<CopyNid nid=\{profile\.head_nid\} \/>/);
   assert.match(card, /f\.head_name_en, f\.head_nid, f\.draft_id/);
   assert.match(card, /Search name, NID, Draft\/Family ID/);
+});
+
+test('NID click to copy with Copied feedback, session caches fast re-expand', () => {
+  assert.match(card, /function CopyNid/);
+  assert.match(card, /navigator\.clipboard\.writeText\(nid\)/);
+  assert.match(card, /title="Click to copy NID"/);
+  assert.match(card, /Copied/);
+  assert.match(card, /<CopyNid nid=\{family\.head_nid\} \/>/);
+  assert.match(card, /<CopyNid nid=\{profile\.head_nid\} \/>/);
+  assert.match(card, /let listCache/);
+  assert.match(card, /const thumbCache = new Map/);
+  assert.match(card, /thumbCache\.has\(key\)/);
+});
+
+test('profile matches given mockup layout with minimize toggle', () => {
+  assert.match(card, /Family Card Profile/);
+  assert.match(card, /Saved Family · Admin View/);
+  assert.match(card, /Head of Household/);
+  assert.match(card, /NID Number/);
+  assert.match(card, /Date of Birth/);
+  assert.match(card, /Saved Time/);
+  assert.match(card, /Family Members/);
+  assert.match(card, />Relation</);
+  assert.match(card, />Education</);
+  assert.match(card, />Profession</);
+  assert.match(card, /Programme/);
+  assert.match(card, /Bank Account/);
+  assert.match(card, /PMT Score/);
+  assert.match(card, /profileMinimized/);
+  assert.match(card, /Minimize profile/);
+  assert.match(card, /Expand profile/);
+  assert.match(card, /aria-expanded=\{!profileMinimized\}/);
 });

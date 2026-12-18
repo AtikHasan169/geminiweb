@@ -1,5 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, FileJson, RefreshCw, ShieldCheck, UserRound } from 'lucide-react';
+import {
+  BarChart3, Calendar, CheckCircle2, ChevronDown, ChevronUp, Clock,
+  Download, FileJson, FileText, HeartHandshake, IdCard, Landmark,
+  MapPin, RefreshCw, ShieldCheck, Smartphone, UserRound, Users,
+} from 'lucide-react';
 
 interface SubmittedBy {
   actor_type?: string | null;
@@ -170,16 +174,86 @@ function helpingLine(f: SavedFamilyMeta): string {
   return parts.join(' · ');
 }
 
+// Head NID click-to-copy (list row + profile). Clipboard API
+// first, textarea fallback for older mobile browsers; exact
+// Copied feedback, never a silent tap.
+function CopyNid({ nid }: { nid: string }) {
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(nid);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = nid;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* keep NID visible */ }
+      ta.remove();
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  }
+  return (
+    <button type="button" title="Click to copy NID" aria-label={`Copy NID ${nid}`}
+      onClick={() => void copy()}
+      className="cursor-pointer rounded px-1 font-semibold text-emerald-700 underline decoration-dotted underline-offset-2 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950">
+      NID {nid}{copied ? ' · Copied' : ''}
+    </button>
+  );
+}
+
+// Session caches: Admin sections unmount when shrunk, so
+// re-expanding refetched list + every thumbnail (slow data).
+// Cached rows/thumbs show instantly, list still refreshes in
+// the background on expand.
+let listCache: {
+  families: SavedFamilyMeta[]; total: number; loadedAt: string;
+} | null = null;
+const thumbCache = new Map<string, string>();
+
+
+// Mockup profile helpers (dummy-data mockup given 2026-12-18):
+// navy header, photo+signature left, icon detail rows, members
+// table, Address/Programme and Bank/PMT cards.
+function pickText(obj: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = text(obj[k]).trim();
+    if (v && !/^\d+$/.test(v)) return v;
+  }
+  return '';
+}
+function ageFromDob(dob: string): string {
+  const d = new Date(dob);
+  if (!dob || Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  let age = now.getFullYear() - d.getFullYear();
+  if (now < new Date(now.getFullYear(), d.getMonth(), d.getDate())) age -= 1;
+  return age >= 0 && age < 130 ? String(age) : '';
+}
+function initialsOf(name: string): string {
+  const parts = name.replace(/^(md\.?|mst\.?|mrs\.?|mr\.?|miss)\s+/i, '')
+    .split(/\s+/).filter(Boolean);
+  return (parts.slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase();
+}
+const AVATAR_BG = ['bg-[#123a6d]', 'bg-teal-600', 'bg-sky-600', 'bg-violet-600', 'bg-rose-600', 'bg-amber-600'];
+function statusLabel(status?: string): string {
+  const v = (status || 'saved').replace(/[-_]/g, ' ');
+  return v.charAt(0).toUpperCase() + v.slice(1);
+}
+
 // Applicant photo thumbnail in the list row, visible before
 // Profile expand. Fetched with the Admin session (blob URL,
 // revoked on unmount); placeholder when no photo saved.
-function FamilyThumb({ id, photoCount, headers }: {
-  id: string; photoCount?: number;
+function FamilyThumb({ id, photoCount, cacheKey, headers }: {
+  id: string; photoCount?: number; cacheKey?: string;
   headers: () => Record<string, string>;
 }) {
-  const [src, setSrc] = useState('');
+  const key = cacheKey || id;
+  const [src, setSrc] = useState(() => thumbCache.get(key) || '');
   useEffect(() => {
-    if (!photoCount) return undefined;
+    if (!photoCount || thumbCache.has(key)) return undefined;
     let alive = true;
     let url = '';
     fetchWithTimeout(`/api/admin/family-card/${id}/thumb`, {
@@ -190,14 +264,12 @@ function FamilyThumb({ id, photoCount, headers }: {
         const blob = await res.blob();
         if (!alive || !blob.size) return;
         url = URL.createObjectURL(blob);
+        thumbCache.set(key, url);
         setSrc(url);
       })
       .catch(() => {});
-    return () => {
-      alive = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [id, photoCount, headers]);
+    return () => { alive = false; };
+  }, [id, photoCount, key, headers]);
   if (src) {
     return (
       <img src={src} alt="Applicant photo"
@@ -217,8 +289,10 @@ function FamilyThumb({ id, photoCount, headers }: {
 // the full encrypted record only after an explicit Admin click.
 // JSON is the direct panel-import shape (family + images).
 export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToken }: Props) {
-  const [families, setFamilies] = useState<SavedFamilyMeta[]>([]);
+  const [families, setFamilies] = useState<SavedFamilyMeta[]>(
+    () => listCache?.families || []);
   const [profile, setProfile] = useState<SavedFamilyProfile | null>(null);
+  const [profileMinimized, setProfileMinimized] = useState(false);
   const [query, setQuery] = useState('');
   const [deviceFilter, setDeviceFilter] = useState('');
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
@@ -227,9 +301,9 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
   const [rangeTo, setRangeTo] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const [loaded, setLoaded] = useState(false);
-  const [loadedAt, setLoadedAt] = useState('');
-  const [total, setTotal] = useState(0);
+  const [loaded, setLoaded] = useState(() => !!listCache);
+  const [loadedAt, setLoadedAt] = useState(() => listCache?.loadedAt || '');
+  const [total, setTotal] = useState(() => listCache?.total || 0);
   const profileRef = useRef<HTMLDivElement | null>(null);
   // Stable load: parent Admin re-renders (usage poll, device
   // updates) and sliding-token rotation must not retrigger the
@@ -270,10 +344,17 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         if (!Array.isArray(data.families)) {
           throw new Error('Saved families list returned an invalid response. Tap Refresh.');
         }
+        const nextTotal = typeof data.count === 'number'
+          ? data.count : data.families.length;
+        const nextLoadedAt = fmtDate(new Date().toISOString());
+        listCache = {
+          families: data.families, total: nextTotal,
+          loadedAt: nextLoadedAt,
+        };
         setFamilies(data.families);
-        setTotal(typeof data.count === 'number' ? data.count : data.families.length);
+        setTotal(nextTotal);
         setLoaded(true);
-        setLoadedAt(fmtDate(new Date().toISOString()));
+        setLoadedAt(nextLoadedAt);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Saved families could not load.');
       } finally { setBusy(''); }
@@ -352,6 +433,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
           || `Profile could not load (HTTP ${res.status}).`);
       }
       setProfile(data.profile);
+      setProfileMinimized(false);
       window.setTimeout(() => {
         profileRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 50);
@@ -412,6 +494,58 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
     String(photo.slot || '').toLowerCase() === 'signature');
   const photoGroups = Object.entries(profile?.photos || {})
     .filter(([, list]) => Array.isArray(list) && list.length);
+  const fam = (profile?.family || {}) as Record<string, unknown>;
+  const headName = text(head.name_en) || profile?.head_name_en
+    || profile?.head_name_bn || 'Saved family profile';
+  const headDob = profile?.head_dob || text(head.dob) || text(head.date_of_birth);
+  const headAge = text(head.age) || ageFromDob(headDob);
+  const memberRows = [
+    {
+      name: headName, relation: 'Head', age: headAge,
+      education: pickText(head, ['education', 'education_name', 'education_status']),
+      profession: pickText(head, ['profession_alias', 'profession_name', 'profession']),
+    },
+    ...members.map((m) => {
+      const r = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
+      return {
+        name: text(r.name_en) || text(r.name_bn) || 'Member',
+        relation: pickText(r, ['relation', 'relationship', 'relation_name']) || 'Member',
+        age: text(r.age) || ageFromDob(text(r.dob) || text(r.date_of_birth)),
+        education: pickText(r, ['education', 'education_name', 'education_status']),
+        profession: pickText(r, ['profession_alias', 'profession_name', 'profession']),
+      };
+    }),
+  ];
+  const addressRows: [string, string][] = ([
+    ['Village', profile?.helping?.village || pickText(fam, ['village', 'gram'])],
+    ['Ward', profile?.helping?.ward_no ? `Ward ${profile.helping.ward_no}` : ''],
+    ['Union', pickText(fam, ['permanent_address_union_name', 'address_union_name', 'union_name'])],
+    ['Upazila', pickText(fam, ['permanent_address_thana_name', 'address_thana_name', 'thana_name', 'upazila_name'])],
+    ['District', pickText(fam, ['permanent_address_district_name', 'address_district_name', 'district_name'])],
+    ['Division', pickText(fam, ['permanent_address_division_name', 'address_division_name', 'division_name'])],
+    ['Post Code', profile?.helping?.post_code || text(fam.post_code)],
+  ] as [string, string][]).filter(([, v]) => v);
+  const programmeRows: [string, string][] = ([
+    ['Scheme', pickText(fam, ['program_name', 'programme_name', 'current_program']) || 'Family Card'],
+    ['Status', statusLabel(profile?.status)],
+    ['Family ID', profile?.family_id || ''],
+    ['Draft ID', profile?.draft_id || ''],
+  ] as [string, string][]).filter(([, v]) => v);
+  const bankRows: [string, string][] = ([
+    ['Bank Name', pickText(fam, ['bank_name']) || pickText(head, ['bank_name'])],
+    ['Branch', pickText(fam, ['branch_name']) || pickText(head, ['branch_name'])],
+    ['Account Holder', headName],
+  ] as [string, string][]).filter(([, v]) => v);
+  const pmtScore = typeof profile?.helping?.pmt_score === 'number'
+    ? profile.helping.pmt_score : null;
+  const detailRows = profile ? ([
+    [IdCard, 'NID Number', profile.head_nid || ''],
+    [Calendar, 'Date of Birth', headDob ? `${headDob}${headAge ? ` · Age ${headAge}` : ''}` : ''],
+    [Smartphone, 'Mobile', profile.helping?.head_mobile_masked || ''],
+    [FileText, 'Draft ID', profile.draft_id || ''],
+    [FileText, 'Family ID', profile.family_id || ''],
+    [Clock, 'Saved Time', fmtDate(profile.last_saved_at || profile.updated_at)],
+  ] as const).filter(([, , v]) => v) : [];
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm ring-1 ring-slate-900/[0.02] sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
@@ -523,7 +657,8 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         )}
         {visible.map((family) => (
           <div key={family.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 px-3.5 py-3 dark:border-slate-800">
-            <FamilyThumb id={family.id} photoCount={family.photo_count} headers={headers} />
+            <FamilyThumb id={family.id} photoCount={family.photo_count}
+              cacheKey={`${family.id}:${family.updated_at || ''}`} headers={headers} />
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {family.head_name_en || family.head_name_bn || 'Saved family'}
@@ -531,7 +666,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 {family.head_name_bn && family.head_name_en ? `${family.head_name_bn} · ` : ''}
                 {family.status || 'saved'}
-                {family.head_nid ? ` · NID ${family.head_nid}` : ''}
+                {family.head_nid ? <> · <CopyNid nid={family.head_nid} /></> : ''}
                 {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
                 {family.family_id ? ` · Family ${family.family_id}` : ''}
                 {` · ${family.photo_count || 0} photos`}
@@ -553,9 +688,26 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                   Visit device
                 </button>
               )}
-              <button type="button" className={primaryBtn} disabled={!!busy} onClick={() => void viewProfile(family.id)}>
+              <button type="button" className={primaryBtn} disabled={!!busy}
+                aria-expanded={profile?.id === family.id && !profileMinimized}
+                onClick={() => {
+                  if (profile?.id === family.id) {
+                    setProfileMinimized((v) => !v);
+                    if (profileMinimized) {
+                      window.setTimeout(() => profileRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+                    }
+                  } else void viewProfile(family.id);
+                }}>
                 <UserRound className="h-3.5 w-3.5" />
-                {busy === `profile:${family.id}` ? 'Loading profile…' : 'Profile'}
+                {busy === `profile:${family.id}` ? 'Loading profile…'
+                  : profile?.id === family.id
+                    ? (profileMinimized ? 'Expand profile' : 'Minimize profile')
+                    : 'Profile'}
+                {profile?.id === family.id
+                  ? (profileMinimized
+                    ? <ChevronDown className="h-3.5 w-3.5" />
+                    : <ChevronUp className="h-3.5 w-3.5" />)
+                  : null}
               </button>
               <button type="button" className={btn} disabled={!!busy} onClick={() => void downloadJson(family.id)}>
                 <FileJson className="h-3.5 w-3.5" /> Download JSON
@@ -566,93 +718,301 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
       </div>
 
       {profile && (
-        <div ref={profileRef} className="mt-5 scroll-mt-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/70 dark:bg-emerald-950/30">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                {text(head.name_en) || profile.head_name_en || profile.head_name_bn || 'Saved family profile'}
-              </h3>
-              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                {text(head.name_bn) || profile.head_name_bn}
-                {profile.head_nid ? ` · NID ${profile.head_nid}` : ''}
-                {profile.head_dob ? ` · DOB ${profile.head_dob}` : ''}
-                {profile.draft_id ? ` · Draft ${profile.draft_id}` : ''}
-                {profile.family_id ? ` · Family ${profile.family_id}` : ''}
-                {` · ${profile.status || 'saved'} · ${members.length} members`}
-              </p>
-              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                {submittedByLine(profile)}
-              </p>
-              {helpingLine(profile) && (
-                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                  {helpingLine(profile)}
-                </p>
-              )}
+        <div ref={profileRef} className="mt-5 scroll-mt-4 overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 shadow-sm dark:border-slate-800 dark:bg-slate-950/40">
+          {/* Mockup navy profile header */}
+          <div className="flex flex-wrap items-center gap-3 bg-gradient-to-r from-[#0a2a5e] to-[#123a6d] px-4 py-3 text-white">
+            <button type="button" aria-label={profileMinimized ? 'Expand profile' : 'Minimize profile'}
+              aria-expanded={!profileMinimized}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/40 text-white transition hover:bg-white/10"
+              onClick={() => setProfileMinimized((v) => !v)}>
+              {profileMinimized ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
+            </button>
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/40">
+              <Users className="h-5 w-5" />
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" className={btn} disabled={!!busy} onClick={() => void downloadJson(profile.id)}>
-                <Download className="h-3.5 w-3.5" /> Download JSON
-              </button>
+            <div className="min-w-0 flex-1">
+              <h3 className="truncate text-base font-bold sm:text-lg">Family Card Profile</h3>
+              <p className="truncate text-xs text-blue-100">
+                Saved Family · Admin View{profileMinimized ? ` · ${headName}` : ''}
+              </p>
             </div>
+            <button type="button" disabled={!!busy} onClick={() => void downloadJson(profile.id)}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-bold text-[#0a2a5e] transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50">
+              <Download className="h-3.5 w-3.5" /> Download JSON
+            </button>
           </div>
 
-          {(applicantPhoto || signaturePhoto) && (
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:max-w-md">
-              {[
-                ['Applicant photo', applicantPhoto],
-                ['Signature', signaturePhoto],
-              ].map(([label, photo]) => (
-                <figure key={label as string} className="rounded-xl border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
-                  {photo && photoSrc(photo as SavedPhoto) ? (
-                    <img
-                      src={photoSrc(photo as SavedPhoto)}
-                      alt={label as string}
-                      className="h-36 w-full rounded-lg object-contain"
-                    />
-                  ) : (
-                    <div className="flex h-36 items-center justify-center rounded-lg bg-slate-50 text-xs text-slate-500 dark:bg-slate-800">
-                      Not saved
+          {!profileMinimized && (
+            <div className="space-y-3 p-3 sm:p-4">
+              {/* Head card: photo + signature left, details right */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                <div className="grid gap-4 sm:grid-cols-[190px_1fr]">
+                  <div className="space-y-3">
+                    <figure className="rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/60 p-2 dark:border-blue-900 dark:bg-blue-950/30">
+                      {applicantPhoto && photoSrc(applicantPhoto) ? (
+                        <img src={photoSrc(applicantPhoto)} alt="Applicant photo"
+                          className="h-44 w-full rounded-xl object-cover" />
+                      ) : (
+                        <div className="flex h-44 flex-col items-center justify-center gap-2 text-slate-400">
+                          <UserRound className="h-16 w-16" />
+                          <span className="text-xs">Applicant Photo</span>
+                        </div>
+                      )}
+                      <figcaption className="pt-2 text-center text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Applicant photo
+                      </figcaption>
+                    </figure>
+                    <figure className="rounded-2xl border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
+                      {signaturePhoto && photoSrc(signaturePhoto) ? (
+                        <img src={photoSrc(signaturePhoto)} alt="Signature"
+                          className="h-20 w-full rounded-lg object-contain" />
+                      ) : (
+                        <div className="flex h-20 items-center justify-center rounded-lg bg-slate-50 text-xs text-slate-500 dark:bg-slate-800">
+                          Not saved
+                        </div>
+                      )}
+                      <figcaption className="pt-1 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                        Signature
+                      </figcaption>
+                    </figure>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h4 className="break-words text-2xl font-extrabold tracking-tight text-[#0a2a5e] dark:text-blue-100">
+                          {headName}
+                        </h4>
+                        <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-300">
+                          Head of Household
+                          {(text(head.name_bn) || profile.head_name_bn) && (
+                            <span className="ml-2 rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                              {text(head.name_bn) || profile.head_name_bn}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-900">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> {statusLabel(profile.status)}
+                      </span>
                     </div>
-                  )}
-                  <figcaption className="pt-2 text-center text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    {label as string}
-                  </figcaption>
-                </figure>
-              ))}
-            </div>
-          )}
-
-          {photoGroups.length > 0 && (
-            <div className="mt-4 space-y-3">
-              {photoGroups.map(([category, list]) => (
-                <div key={category}>
-                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{category} photos</p>
-                  <div className="flex flex-wrap gap-2">
-                    {list.map((photo, index) => {
-                      const src = photoSrc(photo);
-                      return src ? (
-                        <img
-                          key={`${category}-${index}`}
-                          src={src}
-                          alt={photo.slot || photo.name || `${category} photo ${index + 1}`}
-                          className="h-24 w-24 rounded-xl border border-slate-200 object-cover dark:border-slate-700"
-                        />
-                      ) : null;
-                    })}
+                    <dl className="mt-3 space-y-2.5">
+                      {detailRows.map(([Icon, label, value]) => (
+                        <div key={label} className="flex items-center gap-3">
+                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <dt className="text-[11px] text-slate-500 dark:text-slate-400">{label}</dt>
+                            <dd className="break-words text-sm font-bold text-slate-900 dark:text-slate-100">{label === 'NID Number' && profile.head_nid ? <CopyNid nid={profile.head_nid} /> : value}</dd>
+                          </div>
+                        </div>
+                      ))}
+                    </dl>
                   </div>
                 </div>
-              ))}
+                <div className="mt-4 grid grid-cols-3 divide-x divide-slate-200 rounded-xl bg-slate-50 py-3 text-center dark:divide-slate-800 dark:bg-slate-900">
+                  <div className="px-2">
+                    <CheckCircle2 className="mx-auto h-5 w-5 text-emerald-600" />
+                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">{statusLabel(profile.status)}</p>
+                    <p className="text-[11px] text-slate-500">Saved record</p>
+                  </div>
+                  <div className="px-2">
+                    <FileText className="mx-auto h-5 w-5 text-[#123a6d] dark:text-blue-300" />
+                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">{memberRows.length} members</p>
+                    <p className="text-[11px] text-slate-500">Form data</p>
+                  </div>
+                  <div className="px-2">
+                    <ShieldCheck className="mx-auto h-5 w-5 text-[#123a6d] dark:text-blue-300" />
+                    <p className="mt-1 text-xs font-bold text-slate-800 dark:text-slate-100">Admin Only</p>
+                    <p className="text-[11px] text-slate-500">MongoDB record</p>
+                  </div>
+                </div>
+                <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  {submittedByLine(profile)}
+                </p>
+                {helpingLine(profile) && (
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    {helpingLine(profile)}
+                  </p>
+                )}
+              </div>
+
+              {/* Family Members table */}
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+                <div className="flex items-center gap-2.5 px-4 py-3">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                    <Users className="h-4 w-4" />
+                  </span>
+                  <h4 className="text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">Family Members</h4>
+                  <span className="rounded-md bg-[#0a2a5e] px-2 py-0.5 text-xs font-bold text-white">{memberRows.length}</span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[520px] text-left text-sm">
+                    <thead>
+                      <tr className="bg-blue-50 text-[11px] uppercase tracking-wide text-slate-600 dark:bg-blue-950/50 dark:text-slate-300">
+                        <th className="px-4 py-2 font-bold">Member</th>
+                        <th className="px-3 py-2 font-bold">Relation</th>
+                        <th className="px-3 py-2 font-bold">Age</th>
+                        <th className="px-3 py-2 font-bold">Education</th>
+                        <th className="px-3 py-2 font-bold">Profession</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {memberRows.map((m, i) => (
+                        <tr key={`${m.name}-${i}`} className="border-t border-slate-100 dark:border-slate-800">
+                          <td className="px-4 py-2.5">
+                            <span className="flex items-center gap-2.5">
+                              <span aria-hidden="true"
+                                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white ${AVATAR_BG[i % AVATAR_BG.length]}`}>
+                                {initialsOf(m.name)}
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block truncate font-bold text-slate-900 dark:text-slate-100">{m.name}</span>
+                                <span className="block text-xs text-slate-500">{m.relation}</span>
+                              </span>
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                              {m.relation}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.age || '—'}</td>
+                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.education || '—'}</td>
+                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">{m.profession || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Address / Programme */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
+                      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                        <MapPin className="h-4 w-4" />
+                      </span>
+                      Address
+                    </h4>
+                    <span className="rounded-md bg-blue-50 px-2 py-0.5 text-xs font-semibold text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">Saved</span>
+                  </div>
+                  <dl className="mt-3 space-y-2">
+                    {addressRows.length ? addressRows.map(([k, v]) => (
+                      <div key={k} className="flex justify-between gap-3 text-sm">
+                        <dt className="text-slate-500">{k}</dt>
+                        <dd className="text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
+                      </div>
+                    )) : <p className="text-sm text-slate-500">No address saved.</p>}
+                  </dl>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
+                      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                        <HeartHandshake className="h-4 w-4" />
+                      </span>
+                      Programme
+                    </h4>
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-900">
+                      {statusLabel(profile.status)}
+                    </span>
+                  </div>
+                  <dl className="mt-3 space-y-2">
+                    {programmeRows.map(([k, v]) => (
+                      <div key={k} className="flex justify-between gap-3 text-sm">
+                        <dt className="text-slate-500">{k}</dt>
+                        <dd className="break-all text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              </div>
+
+              {/* Bank / PMT */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                  <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
+                    <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                      <Landmark className="h-4 w-4" />
+                    </span>
+                    Bank Account
+                  </h4>
+                  <dl className="mt-3 space-y-2">
+                    {bankRows.length ? bankRows.map(([k, v]) => (
+                      <div key={k} className="flex justify-between gap-3 text-sm">
+                        <dt className="text-slate-500">{k}</dt>
+                        <dd className="text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
+                      </div>
+                    )) : <p className="text-sm text-slate-500">No bank saved.</p>}
+                  </dl>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                  <h4 className="flex items-center gap-2 text-base font-extrabold text-[#0a2a5e] dark:text-blue-100">
+                    <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-[#123a6d] dark:bg-blue-950 dark:text-blue-200">
+                      <BarChart3 className="h-4 w-4" />
+                    </span>
+                    PMT Score
+                  </h4>
+                  {pmtScore !== null ? (
+                    <>
+                      <p className="mt-3 text-3xl font-extrabold text-[#0a2a5e] dark:text-blue-100">
+                        {pmtScore}
+                        <span className="ml-1 text-sm font-semibold text-slate-500">server score</span>
+                      </p>
+                      <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div className="h-full rounded-full bg-emerald-500"
+                          style={{ width: `${Math.max(0, Math.min(100, pmtScore / 10))}%` }} />
+                      </div>
+                    </>
+                  ) : (
+                    <p className="mt-3 text-sm text-slate-500">No PMT score saved yet.</p>
+                  )}
+                </div>
+              </div>
+
+              {photoGroups.length > 0 && (
+                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+                  {photoGroups.map(([category, list]) => (
+                    <div key={category}>
+                      <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{category} photos</p>
+                      <div className="flex flex-wrap gap-2">
+                        {list.map((photo, index) => {
+                          const src = photoSrc(photo);
+                          return src ? (
+                            <img key={`${category}-${index}`} src={src}
+                              alt={photo.slot || photo.name || `${category} photo ${index + 1}`}
+                              className="h-24 w-24 rounded-xl border border-slate-200 object-cover dark:border-slate-700" />
+                          ) : null;
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className={btn} onClick={() => setProfileMinimized(true)}>
+                  <ChevronUp className="h-3.5 w-3.5" /> Minimize profile
+                </button>
+                <button type="button" disabled={!!busy} onClick={() => void downloadJson(profile.id)}
+                  className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#0a2a5e] px-3 py-2 text-xs font-bold text-white transition hover:bg-[#123a6d] disabled:cursor-not-allowed disabled:opacity-50">
+                  <Download className="h-3.5 w-3.5" /> Download JSON
+                </button>
+              </div>
+
+              <details>
+                <summary className="cursor-pointer text-xs font-semibold text-[#123a6d] dark:text-blue-300">
+                  Full JSON
+                </summary>
+                <pre className="mt-2 max-h-96 overflow-auto rounded-xl bg-slate-950 p-3 text-[11px] leading-relaxed text-slate-100">
+                  {JSON.stringify(profile.family || {}, null, 2)}
+                </pre>
+              </details>
             </div>
           )}
-
-          <details className="mt-4">
-            <summary className="cursor-pointer text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-              Full JSON
-            </summary>
-            <pre className="mt-2 max-h-96 overflow-auto rounded-xl bg-slate-950 p-3 text-[11px] leading-relaxed text-slate-100">
-              {JSON.stringify(profile.family || {}, null, 2)}
-            </pre>
-          </details>
         </div>
       )}
     </section>
