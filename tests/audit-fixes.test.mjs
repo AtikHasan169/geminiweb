@@ -316,8 +316,12 @@ test('ui: reduced motion, aria-current, theme flash, /admin, polling, lazy views
   assert.match(app, /pathname/);
   assert.match(app, /['"]\/admin['"]/);
   assert.match(app, /lazy\(/);
-  // Usage polling only when authenticated and on a view that shows it.
-  assert.match(app, /activeView === 'models' \|\| activeView === 'admin'/);
+  // Usage polling only when authenticated and on a view that shows it:
+  // Models view, or Admin with the usage section expanded.
+  assert.match(
+    app,
+    /activeView === 'models' \|\| \(activeView === 'admin' && Boolean\(openAdminSections\.usage\)\)/,
+  );
   assert.doesNotMatch(app, /fetch\('\/api\/usage'\)/);
   assert.doesNotMatch(app, /fetch\(\s*forceRefresh \? `\/api\/models\?refresh=1[^)]*\)\s*\)/);
 });

@@ -1,8 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
   Copy,
   Database,
   KeyRound,
@@ -267,6 +268,90 @@ function getBarColorClass(ratio: number): string {
   return 'bg-emerald-600 dark:bg-emerald-500';
 }
 
+
+type AdminSectionId =
+  | 'cookies'
+  | 'epassport'
+  | 'incometax'
+  | 'family-card'
+  | 'devices'
+  | 'device-groups'
+  | 'usage'
+  | 'snippets';
+
+const ADMIN_SECTION_IDS: AdminSectionId[] = [
+  'cookies',
+  'epassport',
+  'incometax',
+  'family-card',
+  'devices',
+  'device-groups',
+  'usage',
+  'snippets',
+];
+
+/**
+ * One-click expand/shrink Admin section. Collapsed by default so opening
+ * Admin mounts nothing heavy: a section's code chunk and its data fetches
+ * run only on first expand. After that it stays mounted (hidden while
+ * shrunk), so re-expanding is instant and form state is kept.
+ */
+function AdminSection({
+  title,
+  subtitle,
+  badge,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const [everOpened, setEverOpened] = useState(open);
+  if (open && !everOpened) setEverOpened(true);
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex min-h-[52px] w-full items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-left shadow-sm ring-1 ring-slate-900/[0.02] transition-colors hover:border-emerald-500 sm:px-5 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-emerald-500"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-bold tracking-tight text-slate-900 sm:text-base dark:text-slate-100">
+            {title}
+          </span>
+          {subtitle && (
+            <span className="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">
+              {subtitle}
+            </span>
+          )}
+        </span>
+        {badge && (
+          <span className="shrink-0 font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {badge}
+          </span>
+        )}
+        <span className="shrink-0 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+          {open ? 'Shrink' : 'Expand'}
+        </span>
+        <ChevronDown
+          className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+      {everOpened && (
+        <div hidden={!open} className="mt-3 sm:mt-4">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [authState, setAuthState] = useState<AuthStatus>({
     authRequired: false,
@@ -308,6 +393,20 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [refreshingSession, setRefreshingSession] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Admin sections start shrunk; expanding one mounts/loads only that
+  // section, so Admin opens fast instead of fetching every card at once.
+  const [openAdminSections, setOpenAdminSections] = useState<
+    Partial<Record<AdminSectionId, boolean>>
+  >({});
+  const toggleAdminSection = useCallback((id: AdminSectionId) => {
+    setOpenAdminSections((prev) => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+  const setAllAdminSections = useCallback((open: boolean) => {
+    setOpenAdminSections(
+      Object.fromEntries(ADMIN_SECTION_IDS.map((id) => [id, open])),
+    );
+  }, []);
 
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('openai');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
@@ -577,7 +676,8 @@ export default function App() {
   // Usage polling only when it is shown (Models/Admin) and a
   // credential exists to read it with; no background polling on
   // Playground/Docs/Deploy or while logged out.
-  const usageVisible = activeView === 'models' || activeView === 'admin';
+  const usageVisible =
+    activeView === 'models' || (activeView === 'admin' && Boolean(openAdminSections.usage));
   const usageCredentialReady = Boolean(adminToken || apiKeyInput.trim())
     || (authLoaded && !authState.authRequired);
   useEffect(() => {
@@ -1219,6 +1319,35 @@ for block in msg.content:
                 </div>
               )}
 
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Sections load only when expanded.
+                </p>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllAdminSections(true)}
+                    className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                  >
+                    Expand all
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllAdminSections(false)}
+                    className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                  >
+                    Shrink all
+                  </button>
+                </div>
+              </div>
+
+              <AdminSection
+                title="Google Session Cookies"
+                subtitle="Cookie store status and save/refresh"
+                badge={statusLabel}
+                open={Boolean(openAdminSections.cookies)}
+                onToggle={() => toggleAdminSection('cookies')}
+              >
               <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
@@ -1431,42 +1560,114 @@ for block in msg.content:
                   </div>
                 </form>
               </section>
+              </AdminSection>
 
-              <Suspense fallback={null}>
-                <EpassportAdminCard
-                  adminToken={adminToken}
-                  onUnauthorized={handleUnauthorized}
-                />
-              </Suspense>
+              <AdminSection
+                title="e-Passport NID"
+                subtitle="Shared e-Passport login and NID check config"
+                open={Boolean(openAdminSections['epassport'])}
+                onToggle={() => toggleAdminSection('epassport')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading e-Passport NID…
+                    </div>
+                  }
+                >
+                  <EpassportAdminCard
+                    adminToken={adminToken}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
 
-              <Suspense fallback={null}>
-                <IncometaxAdminCard
-                  adminToken={adminToken}
-                  onUnauthorized={handleUnauthorized}
-                />
-              </Suspense>
+              <AdminSection
+                title="Income Tax (Number Belongs To)"
+                subtitle="Proxy, mobile check and saved verify history"
+                open={Boolean(openAdminSections['incometax'])}
+                onToggle={() => toggleAdminSection('incometax')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading Income Tax (Number Belongs To)…
+                    </div>
+                  }
+                >
+                  <IncometaxAdminCard
+                    adminToken={adminToken}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
 
-              <Suspense fallback={null}>
-                <FamilyCardAdminCard
-                  adminToken={adminToken}
-                  onUnauthorized={handleUnauthorized}
-                />
-              </Suspense>
+              <AdminSection
+                title="Family Card Saved Families"
+                subtitle="MongoDB checker records, profile and JSON download"
+                open={Boolean(openAdminSections['family-card'])}
+                onToggle={() => toggleAdminSection('family-card')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading Family Card Saved Families…
+                    </div>
+                  }
+                >
+                  <FamilyCardAdminCard
+                    adminToken={adminToken}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
 
-              <Suspense fallback={null}>
-                <DevicesAdminCard
-                  adminToken={adminToken}
-                  onUnauthorized={handleUnauthorized}
-                />
-              </Suspense>
+              <AdminSection
+                title="Devices"
+                subtitle="Activation keys for the Family Card Pro panel"
+                open={Boolean(openAdminSections['devices'])}
+                onToggle={() => toggleAdminSection('devices')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading Devices…
+                    </div>
+                  }
+                >
+                  <DevicesAdminCard
+                    adminToken={adminToken}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
 
-              <Suspense fallback={null}>
-                <DeviceGroupsAdminCard
-                  adminToken={adminToken}
-                  onUnauthorized={handleUnauthorized}
-                />
-              </Suspense>
+              <AdminSection
+                title="Device Groups & Voice"
+                subtitle="Groups, chat and voice devices"
+                open={Boolean(openAdminSections['device-groups'])}
+                onToggle={() => toggleAdminSection('device-groups')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading Device Groups & Voice…
+                    </div>
+                  }
+                >
+                  <DeviceGroupsAdminCard
+                    adminToken={adminToken}
+                    onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
 
+              <AdminSection
+                title="Gateway Rate Limits & Per-Model Usage Quotas"
+                subtitle="Live usage bars and limit settings"
+                open={Boolean(openAdminSections.usage)}
+                onToggle={() => toggleAdminSection('usage')}
+              >
               {/* Gateway Rate Limits & Per-Model Usage Quotas */}
               <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
@@ -1783,7 +1984,14 @@ for block in msg.content:
                   </div>
                 </form>
               </section>
+              </AdminSection>
 
+              <AdminSection
+                title="Quick Protocol Snippets"
+                subtitle="OpenAI, Claude, Gemini Native and Multipart examples"
+                open={Boolean(openAdminSections.snippets)}
+                onToggle={() => toggleAdminSection('snippets')}
+              >
               <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6 ring-1 ring-slate-900/[0.02] dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -1848,6 +2056,7 @@ for block in msg.content:
                   </button>
                 </div>
               </section>
+              </AdminSection>
             </div>
           ))}
       </main>
