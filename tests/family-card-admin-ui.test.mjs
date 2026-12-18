@@ -63,3 +63,19 @@ test('list row applicant thumbnail visible before profile', () => {
   assert.match(card, /<FamilyThumb id=\{family\.id\}/);
   assert.match(card, /No photo/);
 });
+
+test('device filter/visit and date filters with AM/PM exact time', () => {
+  assert.match(card, /Filter saved families by device/);
+  assert.match(card, /All devices/);
+  assert.match(card, /Visit device/);
+  assert.match(card, /setDeviceFilter\(deviceKey\(family\)\)/);
+  for (const label of ['Today', 'Yesterday', 'This week', 'This month', 'Exact date', 'Date range']) {
+    assert.match(card, new RegExp(label));
+  }
+  assert.match(card, /type="date" aria-label="Exact saved date"/);
+  assert.match(card, /Saved date range from/);
+  assert.match(card, /Saved date range to/);
+  assert.match(card, /timeZone: 'Asia\/Dhaka'/);
+  assert.match(card, /hour12: true/);
+  assert.match(card, /Clear filters/);
+});

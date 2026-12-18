@@ -103,7 +103,39 @@ function photoSrc(photo: SavedPhoto): string {
 function fmtDate(v?: string | null): string {
   if (!v) return '';
   const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+  if (Number.isNaN(d.getTime())) return '';
+  // Exact Dhaka date/time with AM/PM, e.g. 19/12/2026, 2:24:15 AM.
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka', day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true,
+  }).format(d).replace(' am', ' AM').replace(' pm', ' PM');
+}
+type DateFilter = 'all' | 'today' | 'yesterday' | 'week' | 'month' | 'exact' | 'range';
+function dhakaDateKey(v: string | Date): string {
+  const d = typeof v === 'string' ? new Date(v) : v;
+  if (Number.isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((x) => x.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+function shiftDateKey(key: string, days: number): string {
+  const d = new Date(`${key}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function familyDateKey(f: SavedFamilyMeta): string {
+  const v = f.last_saved_at || f.updated_at || f.submitted_at || f.first_saved_at;
+  return v ? dhakaDateKey(v) : '';
+}
+function deviceKey(f: SavedFamilyMeta): string {
+  return f.submitted_by?.device_id || f.submitted_by?.device_assigned_name || '';
+}
+function deviceLabel(f: SavedFamilyMeta): string {
+  const b = f.submitted_by;
+  if (!b?.device_id && !b?.device_assigned_name) return 'Device not recorded';
+  return [b.device_assigned_name, b.device_id].filter(Boolean).join(' · ');
 }
 function submittedByLine(f: SavedFamilyMeta): string {
   const b = f.submitted_by;
@@ -188,6 +220,11 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
   const [families, setFamilies] = useState<SavedFamilyMeta[]>([]);
   const [profile, setProfile] = useState<SavedFamilyProfile | null>(null);
   const [query, setQuery] = useState('');
+  const [deviceFilter, setDeviceFilter] = useState('');
+  const [dateFilter, setDateFilter] = useState<DateFilter>('all');
+  const [exactDate, setExactDate] = useState('');
+  const [rangeFrom, setRangeFrom] = useState('');
+  const [rangeTo, setRangeTo] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
@@ -236,7 +273,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         setFamilies(data.families);
         setTotal(typeof data.count === 'number' ? data.count : data.families.length);
         setLoaded(true);
-        setLoadedAt(new Date().toLocaleTimeString());
+        setLoadedAt(fmtDate(new Date().toISOString()));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Saved families could not load.');
       } finally { setBusy(''); }
@@ -250,20 +287,51 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
 
   useEffect(() => { void load(); }, [load]);
 
+  const devices = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number }>();
+    for (const f of families) {
+      const key = deviceKey(f);
+      if (!key) continue;
+      const cur = map.get(key);
+      if (cur) cur.count += 1;
+      else map.set(key, { key, label: deviceLabel(f), count: 1 });
+    }
+    return [...map.values()].sort((a, b) => a.label.localeCompare(b.label));
+  }, [families]);
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return families;
-    return families.filter((f) => [
-      f.head_name_bn, f.head_name_en, f.draft_id, f.family_id, f.status, f.source,
-      f.submitted_by?.device_assigned_name, f.submitted_by?.device_id,
-      f.submitted_by?.bhata_username, f.submitted_by?.bhata_full_name,
-      f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
-      f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
-      f.helping?.ward_no, f.helping?.village, f.helping?.post_code,
-      f.first_saved_at, f.last_saved_at, f.submitted_at,
-      fmtDate(f.first_saved_at), fmtDate(f.submitted_at),
-    ].some((v) => text(v).toLowerCase().includes(q)));
-  }, [families, query]);
+    const today = dhakaDateKey(new Date());
+    const yesterday = shiftDateKey(today, -1);
+    const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
+    const weekFrom = shiftDateKey(today, -((dow + 6) % 7));
+    const weekTo = shiftDateKey(weekFrom, 6);
+    const monthFrom = `${today.slice(0, 8)}01`;
+    return families.filter((f) => {
+      if (deviceFilter && deviceKey(f) !== deviceFilter) return false;
+      const key = familyDateKey(f);
+      if (dateFilter === 'today' && key !== today) return false;
+      if (dateFilter === 'yesterday' && key !== yesterday) return false;
+      if (dateFilter === 'week' && (!key || key < weekFrom || key > weekTo)) return false;
+      if (dateFilter === 'month' && (!key || key < monthFrom || key > today)) return false;
+      if (dateFilter === 'exact' && exactDate && key !== exactDate) return false;
+      if (dateFilter === 'range') {
+        if (rangeFrom && (!key || key < rangeFrom)) return false;
+        if (rangeTo && (!key || key > rangeTo)) return false;
+      }
+      if (!q) return true;
+      return [
+        f.head_name_bn, f.head_name_en, f.draft_id, f.family_id, f.status, f.source,
+        f.submitted_by?.device_assigned_name, f.submitted_by?.device_id,
+        f.submitted_by?.bhata_username, f.submitted_by?.bhata_full_name,
+        f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
+        f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
+        f.helping?.ward_no, f.helping?.village, f.helping?.post_code,
+        f.first_saved_at, f.last_saved_at, f.submitted_at,
+        fmtDate(f.first_saved_at), fmtDate(f.last_saved_at), fmtDate(f.submitted_at),
+      ].some((v) => text(v).toLowerCase().includes(q));
+    });
+  }, [families, query, deviceFilter, dateFilter, exactDate, rangeFrom, rangeTo]);
 
   async function viewProfile(id: string) {
     setBusy(`profile:${id}`); setError('');
@@ -366,6 +434,53 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         placeholder="Search name, Draft/Family ID, device, bhata username, user ID, ward, village or date…"
         className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
       />
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <select
+          aria-label="Filter saved families by device"
+          value={deviceFilter}
+          onChange={(e) => setDeviceFilter(e.target.value)}
+          className="min-h-[40px] max-w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+        >
+          <option value="">All devices</option>
+          {devices.map((d) => (
+            <option key={d.key} value={d.key}>{d.label} ({d.count})</option>
+          ))}
+        </select>
+        {([
+          ['all', 'All dates'], ['today', 'Today'], ['yesterday', 'Yesterday'],
+          ['week', 'This week'], ['month', 'This month'],
+          ['exact', 'Exact date'], ['range', 'Date range'],
+        ] as [DateFilter, string][]).map(([value, label]) => (
+          <button
+            key={value} type="button"
+            aria-pressed={dateFilter === value}
+            className={dateFilter === value ? primaryBtn : btn}
+            onClick={() => setDateFilter(value)}
+          >{label}</button>
+        ))}
+        {dateFilter === 'exact' && (
+          <input type="date" aria-label="Exact saved date" value={exactDate}
+            onChange={(e) => setExactDate(e.target.value)}
+            className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200" />
+        )}
+        {dateFilter === 'range' && (
+          <>
+            <input type="date" aria-label="Saved date range from" value={rangeFrom}
+              onChange={(e) => setRangeFrom(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200" />
+            <span className="text-xs text-slate-500">to</span>
+            <input type="date" aria-label="Saved date range to" value={rangeTo}
+              onChange={(e) => setRangeTo(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200" />
+          </>
+        )}
+        {(deviceFilter || dateFilter !== 'all' || query.trim()) && (
+          <button type="button" className={btn} onClick={() => {
+            setDeviceFilter(''); setDateFilter('all'); setExactDate('');
+            setRangeFrom(''); setRangeTo(''); setQuery('');
+          }}>Clear filters</button>
+        )}
+      </div>
       {error && (
         <div role="alert" className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-xs text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300">
           {error}
@@ -374,7 +489,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
 
       <p role="status" className="mt-3 text-xs text-slate-500 dark:text-slate-400">
         {loaded
-          ? `${total} saved ${total === 1 ? 'family' : 'families'} in MongoDB${families.length < total ? ` · showing latest ${families.length}` : ''}${loadedAt ? ` · checked ${loadedAt}` : ''}${busy === 'list' ? ' · refreshing…' : ''}`
+          ? `${total} saved ${total === 1 ? 'family' : 'families'} in MongoDB${families.length < total ? ` · showing latest ${families.length}` : ''} · ${visible.length} shown${deviceFilter ? ` · device ${devices.find((d) => d.key === deviceFilter)?.label || deviceFilter}` : ''}${loadedAt ? ` · checked ${loadedAt}` : ''}${busy === 'list' ? ' · refreshing…' : ''}`
           : busy === 'list'
             ? 'Loading saved families…'
             : 'Saved families not loaded yet.'}
@@ -389,8 +504,8 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 ? 'Saved families could not be shown. Fix the error above, then tap Refresh.'
                 : !loaded
                   ? 'Saved families not loaded yet. Tap Refresh.'
-                  : query.trim()
-                    ? 'No saved family matches this search.'
+                  : query.trim() || deviceFilter || dateFilter !== 'all'
+                    ? 'No saved family matches this search/filter.'
                     : 'No saved family in MongoDB yet. A family appears here only after panel Request finish shows “Saved to MongoDB family checker”. Manual website submit alone does not save here.'}
             {busy !== 'list' && (
               <button type="button" className={`${btn} ml-2`} onClick={() => void load()}>
@@ -412,7 +527,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
                 {family.family_id ? ` · Family ${family.family_id}` : ''}
                 {` · ${family.photo_count || 0} photos`}
-                {family.updated_at ? ` · ${new Date(family.updated_at).toLocaleString()}` : ''}
+                {family.updated_at ? ` · ${fmtDate(family.updated_at)}` : ''}
                 {family.label_error ? ' · label could not be decrypted — tap Profile for exact error' : ''}
               </p>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
@@ -425,6 +540,11 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
               )}
             </div>
             <div className="flex flex-wrap gap-2">
+              {deviceKey(family) && deviceFilter !== deviceKey(family) && (
+                <button type="button" className={btn} onClick={() => setDeviceFilter(deviceKey(family))}>
+                  Visit device
+                </button>
+              )}
               <button type="button" className={primaryBtn} disabled={!!busy} onClick={() => void viewProfile(family.id)}>
                 <UserRound className="h-3.5 w-3.5" />
                 {busy === `profile:${family.id}` ? 'Loading profile…' : 'Profile'}
