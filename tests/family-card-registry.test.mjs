@@ -172,7 +172,9 @@ test('admin list labels only, profile/json full saved family', async () => {
   assert.equal(profile.payload.profile.photos.pulled[0].dataUrl, PHOTO);
   const json = await service.adminJson(id);
   assert.equal(json.status, 200);
-  assert.match(json.payload.fileName, /\.json$/);
+  assert.match(json.payload.fileName,
+    new RegExp(`^TEST_${HEAD_A.head_nid}_\\d{4}-\\d{2}-\\d{2}\\.json$`),
+    'Admin JSON name matches panel Export naming');
   const imported = JSON.parse(json.payload.data.toString('utf8'));
   assert.equal(imported.head.name_en, 'TEST');
   assert.equal(imported.images.pulled[0].dataUrl, PHOTO,
@@ -181,6 +183,53 @@ test('admin list labels only, profile/json full saved family', async () => {
   assert.equal((await service.adminGet('../etc')).status, 400);
 });
 
+
+test('admin JSON filename exact panel Export: English, area, NID, date', async () => {
+  const fixedNow = Date.parse('2026-12-19T00:00:00Z');
+  const { service } = makeService({ now: () => fixedNow });
+  await service.save(saveBody(HEAD_A, {
+    family: {
+      head: {
+        nid: HEAD_A.head_nid, dob: HEAD_A.head_dob,
+        name_en: 'MST. TEST KHATUN', name_bn: 'মোছাঃ টেস্ট খাতুন',
+      },
+      form_defaults: { village: 'Char Chapra' },
+      family_members: [],
+    },
+  }), DEVICE);
+  const list = await service.adminList({});
+  const json = await service.adminJson(list.payload.families[0].id);
+  assert.equal(json.payload.fileName,
+    `MST_TEST_KHATUN_Char_Chapra_${HEAD_A.head_nid}_2026-12-19.json`);
+});
+
+test('admin JSON filename Bangla fallback and FC_backup exact', async () => {
+  const fixedNow = Date.parse('2026-12-19T00:00:00Z');
+  const bangla = makeService({ now: () => fixedNow });
+  await bangla.service.save(saveBody(HEAD_A, {
+    family: {
+      head: {
+        nid: HEAD_A.head_nid, dob: HEAD_A.head_dob,
+        name_bn: 'মোছাঃ টেস্ট খাতুন', address_union_name: 'চাপড়া',
+      },
+      family_members: [],
+    },
+  }), DEVICE);
+  let list = await bangla.service.adminList({});
+  let json = await bangla.service.adminJson(list.payload.families[0].id);
+  assert.equal(json.payload.fileName,
+    `মোছাঃ_টেস্ট_খাতুন_চাপড়া_${HEAD_A.head_nid}_2026-12-19.json`);
+
+  const blank = makeService({ now: () => fixedNow });
+  await blank.service.save(saveBody(HEAD_B, {
+    family: { head: { nid: HEAD_B.head_nid, dob: HEAD_B.head_dob },
+      family_members: [] },
+  }), DEVICE);
+  list = await blank.service.adminList({});
+  json = await blank.service.adminJson(list.payload.families[0].id);
+  assert.equal(json.payload.fileName,
+    `FC_backup_${HEAD_B.head_nid}_2026-12-19.json`);
+});
 
 test('admin list uses encrypted label, full blob only for profile', async () => {
   const { collection, service } = makeService();

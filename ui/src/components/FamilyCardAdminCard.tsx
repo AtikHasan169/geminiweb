@@ -379,11 +379,18 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
       }
       const blob = await res.blob();
       const disposition = res.headers.get('Content-Disposition') || '';
-      const match = disposition.match(/filename="([^"]+)"/);
+      // Prefer RFC 5987 filename* so Bangla panel-Export names
+      // stay exact; filename= is only the ASCII fallback.
+      const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const asciiMatch = disposition.match(/filename="([^"]+)"/);
+      let downloadName = asciiMatch?.[1] || 'FC_backup.json';
+      if (utf8Match?.[1]) {
+        try { downloadName = decodeURIComponent(utf8Match[1]); } catch { /* keep ASCII */ }
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = match?.[1] || 'family-card-saved.json';
+      a.download = downloadName;
       document.body.appendChild(a);
       a.click();
       a.remove();

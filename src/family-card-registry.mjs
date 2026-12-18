@@ -797,7 +797,7 @@ export function createFamilyCardRegistryService(options = {}) {
     const body = Buffer.from(
       JSON.stringify(importView(loaded.doc, loaded.payload), null, 2), 'utf8');
     return result(200, {
-      fileName: exportFileName(loaded.doc, loaded.payload, 'json'),
+      fileName: exportFileName(loaded.payload, new Date(now())),
       mimeType: 'application/json',
       data: body,
     });
@@ -807,12 +807,43 @@ export function createFamilyCardRegistryService(options = {}) {
 }
 
 
-function exportFileName(doc, payload, ext) {
-  const label = String(payload.draft_id || payload.family_id
-    || String(doc._id || '').slice(-8))
-    .replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80)
-    || 'saved';
-  return `family-card-${label}.${ext}`;
+// Admin Download JSON uses the panel Export filename exact:
+// HeadName_AreaName_NID_YYYY-MM-DD.json. English head name is
+// preferred, Bangla is the fallback; area is the per-family
+// village, then the saved village/gram, then address/union;
+// NID digits only; filesystem-safe underscores; blank parts are
+// omitted and a missing head name keeps FC_backup.
+function exportFileName(payload, downloadedAt = new Date()) {
+  const record = payload && isPlainObject(payload.family)
+    ? payload.family : {};
+  const date = downloadedAt instanceof Date
+    && !Number.isNaN(downloadedAt.getTime())
+    ? downloadedAt.toISOString().slice(0, 10)
+    : new Date().toISOString().slice(0, 10);
+  const clean = (value, max) => String(value == null ? '' : value)
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, max)
+    .replace(/_+$/g, '');
+  const head = isPlainObject(record.head) ? record.head : record;
+  const defs = isPlainObject(record.form_defaults)
+    ? record.form_defaults : {};
+  const name = clean(head.name_en || head.nameEn, 80)
+    || clean(head.name_bn || head.nameBn, 80);
+  const area = clean(defs.village, 40)
+    || clean(helping466(payload).village, 40)
+    || clean(head.address_text, 40)
+    || clean(head.address_union_name, 40)
+    || clean(head.permanent_address_text, 40)
+    || clean(head.permanent_address_union_name, 40);
+  const nid = digitsOnly(head.nid || head.nid_or_brn || head.brn_id
+    || (payload && payload.head_nid) || '');
+  const parts = [name || 'FC_backup'];
+  if (area) parts.push(area);
+  if (nid) parts.push(nid);
+  parts.push(date);
+  return `${parts.join('_')}.json`;
 }
 
 const defaultService = createFamilyCardRegistryService();

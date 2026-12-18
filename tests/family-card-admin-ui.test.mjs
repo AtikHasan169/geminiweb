@@ -80,6 +80,13 @@ test('device filter/visit and date filters with AM/PM exact time', () => {
   assert.match(card, /Clear filters/);
 });
 
+test('Download JSON keeps exact UTF-8 panel Export filename', () => {
+  assert.match(card, /filename\\\*=UTF-8''/);
+  assert.match(card, /decodeURIComponent\(utf8Match\[1\]\)/);
+  assert.match(card, /a\.download = downloadName/);
+  assert.doesNotMatch(card, /family-card-saved\.json/);
+});
+
 test('head NID in list row, profile and search', () => {
   assert.match(card, /head_nid\?: string/);
   assert.match(card, /family\.head_nid \? ` · NID \$\{family\.head_nid\}`/);
