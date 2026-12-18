@@ -360,6 +360,20 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     if (fcCheck.status === 503) {
       assert.equal(fcCheck.json.code, 'store_unavailable');
     }
+    // Saved-family list/Profile/JSON: issued Admin session only,
+    // exact JSON auth reason (never a misleading empty list).
+    const fcListAnon = await call('GET', '/api/admin/family-card?limit=100');
+    assert.equal(fcListAnon.status, 401);
+    assert.equal(fcListAnon.json.code, 'unauthorized');
+    assert.match(fcListAnon.json.error, /Admin login session/);
+    const fcListAdmin = await call('GET', '/api/admin/family-card?limit=100',
+      { headers: adminHeaders });
+    assert.ok([200, 503].includes(fcListAdmin.status),
+      'admin family-card list reaches registry');
+    if (fcListAdmin.status === 200) {
+      assert.ok(Array.isArray(fcListAdmin.json.families));
+      assert.equal(fcListAdmin.json.count, fcListAdmin.json.families.length);
+    }
     // Saved-family Profile/JSON: issued Admin session only.
     const fcId = 'fcfam_' + 'a'.repeat(64);
     for (const suffix of ['', '/json']) {

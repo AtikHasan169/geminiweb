@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FileJson, RefreshCw, ShieldCheck, UserRound } from 'lucide-react';
 
 interface SavedFamilyMeta {
@@ -13,6 +13,7 @@ interface SavedFamilyMeta {
   updated_at?: string;
   created_at?: string;
   photo_count?: number;
+  label_error?: boolean;
 }
 
 interface SavedPhoto {
@@ -46,6 +47,28 @@ function headOf(profile: SavedFamilyProfile | null): Record<string, unknown> {
   return head && typeof head === 'object' && !Array.isArray(head)
     ? head as Record<string, unknown> : {};
 }
+const FETCH_TIMEOUT_MS = 15_000;
+
+async function fetchWithTimeout(
+  input: string, init: RequestInit, label: string,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        `${label} timed out after ${FETCH_TIMEOUT_MS / 1000} seconds `
+        + '— server/MongoDB did not answer. Tap Refresh to try again.');
+    }
+    throw new Error(
+      `${label} could not reach the server. Check connection, then tap Refresh.`);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 function photoSrc(photo: SavedPhoto): string {
   if (photo.dataUrl) return photo.dataUrl;
   if (photo.base64) return `data:image/jpeg;base64,${photo.base64}`;
@@ -62,6 +85,9 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const [loadedAt, setLoadedAt] = useState('');
+  const profileRef = useRef<HTMLDivElement | null>(null);
 
   const headers = useCallback((): Record<string, string> => (
     adminToken ? { Authorization: `Bearer ${adminToken}` } : {}
@@ -70,15 +96,29 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
   const load = useCallback(async () => {
     setBusy('list'); setError('');
     try {
-      const res = await fetch('/api/admin/family-card?limit=100', {
+      const res = await fetchWithTimeout('/api/admin/family-card?limit=100', {
         headers: headers(), cache: 'no-store',
-      });
-      if (res.status === 401) { onUnauthorized?.(); return; }
+      }, 'Saved families list');
       const data = await res.json().catch(() => ({})) as {
-        families?: SavedFamilyMeta[]; error?: string; detail?: string;
+        families?: SavedFamilyMeta[]; count?: number;
+        error?: string; detail?: string;
       };
-      if (!res.ok) throw new Error(data.error || data.detail || 'Saved families could not load.');
-      setFamilies(data.families || []);
+      if (res.status === 401) {
+        setError(data.error || data.detail
+          || 'Saved Family Card list requires an Admin login session. Sign in again, then tap Refresh.');
+        onUnauthorized?.();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(data.error || data.detail
+          || `Saved families could not load (HTTP ${res.status}).`);
+      }
+      if (!Array.isArray(data.families)) {
+        throw new Error('Saved families list returned an invalid response. Tap Refresh.');
+      }
+      setFamilies(data.families);
+      setLoaded(true);
+      setLoadedAt(new Date().toLocaleTimeString());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Saved families could not load.');
     } finally { setBusy(''); }
@@ -97,17 +137,26 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
   async function viewProfile(id: string) {
     setBusy(`profile:${id}`); setError('');
     try {
-      const res = await fetch(`/api/admin/family-card/${id}`, {
+      const res = await fetchWithTimeout(`/api/admin/family-card/${id}`, {
         headers: headers(), cache: 'no-store',
-      });
-      if (res.status === 401) { onUnauthorized?.(); return; }
+      }, 'Saved family profile');
       const data = await res.json().catch(() => ({})) as {
         profile?: SavedFamilyProfile; error?: string; detail?: string;
       };
+      if (res.status === 401) {
+        setError(data.error || data.detail
+          || 'Saved Family Card profile requires an Admin login session. Sign in again.');
+        onUnauthorized?.();
+        return;
+      }
       if (!res.ok || !data.profile) {
-        throw new Error(data.error || data.detail || 'Profile could not load.');
+        throw new Error(data.error || data.detail
+          || `Profile could not load (HTTP ${res.status}).`);
       }
       setProfile(data.profile);
+      window.setTimeout(() => {
+        profileRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 50);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Profile could not load.');
     } finally { setBusy(''); }
@@ -116,13 +165,20 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
   async function downloadJson(id: string) {
     setBusy(`json:${id}`); setError('');
     try {
-      const res = await fetch(`/api/admin/family-card/${id}/json`, {
+      const res = await fetchWithTimeout(`/api/admin/family-card/${id}/json`, {
         headers: headers(), cache: 'no-store',
-      });
-      if (res.status === 401) { onUnauthorized?.(); return; }
+      }, 'Saved family JSON');
+      if (res.status === 401) {
+        const data = await res.json().catch(() => ({})) as { error?: string; detail?: string };
+        setError(data.error || data.detail
+          || 'Saved Family Card JSON requires an Admin login session. Sign in again.');
+        onUnauthorized?.();
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({})) as { error?: string; detail?: string };
-        throw new Error(data.error || data.detail || 'JSON download failed.');
+        throw new Error(data.error || data.detail
+          || `JSON download failed (HTTP ${res.status}).`);
       }
       const blob = await res.blob();
       const disposition = res.headers.get('Content-Disposition') || '';
@@ -187,11 +243,32 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
         </div>
       )}
 
+      <p role="status" className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+        {busy === 'list'
+          ? 'Loading saved families…'
+          : loaded
+            ? `${families.length} saved ${families.length === 1 ? 'family' : 'families'} in MongoDB${loadedAt ? ` · checked ${loadedAt}` : ''}`
+            : 'Saved families not loaded yet.'}
+      </p>
+
       <div className="mt-4 space-y-2">
         {visible.length === 0 && (
-          <p className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-            {busy === 'list' ? 'Loading saved families…' : 'No saved family found.'}
-          </p>
+          <div className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+            {busy === 'list'
+              ? 'Loading saved families…'
+              : error
+                ? 'Saved families could not be shown. Fix the error above, then tap Refresh.'
+                : !loaded
+                  ? 'Saved families not loaded yet. Tap Refresh.'
+                  : query.trim()
+                    ? 'No saved family matches this search.'
+                    : 'No saved family in MongoDB yet. A family appears here only after panel Request finish shows “Saved to MongoDB family checker”. Manual website submit alone does not save here.'}
+            {busy !== 'list' && (
+              <button type="button" className={`${btn} ml-2`} onClick={() => void load()}>
+                <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              </button>
+            )}
+          </div>
         )}
         {visible.map((family) => (
           <div key={family.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 px-3.5 py-3 dark:border-slate-800">
@@ -206,11 +283,13 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
                 {family.family_id ? ` · Family ${family.family_id}` : ''}
                 {` · ${family.photo_count || 0} photos`}
                 {family.updated_at ? ` · ${new Date(family.updated_at).toLocaleString()}` : ''}
+                {family.label_error ? ' · label could not be decrypted — tap Profile for exact error' : ''}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={primaryBtn} disabled={!!busy} onClick={() => void viewProfile(family.id)}>
-                <UserRound className="h-3.5 w-3.5" /> Profile
+                <UserRound className="h-3.5 w-3.5" />
+                {busy === `profile:${family.id}` ? 'Loading profile…' : 'Profile'}
               </button>
               <button type="button" className={btn} disabled={!!busy} onClick={() => void downloadJson(family.id)}>
                 <FileJson className="h-3.5 w-3.5" /> Download JSON
@@ -221,7 +300,7 @@ export function FamilyCardAdminCard({ adminToken, onUnauthorized }: Props) {
       </div>
 
       {profile && (
-        <div className="mt-5 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/70 dark:bg-emerald-950/30">
+        <div ref={profileRef} className="mt-5 scroll-mt-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/70 dark:bg-emerald-950/30">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">

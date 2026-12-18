@@ -175,3 +175,51 @@ test('admin list labels only, profile/json full saved family', async () => {
   assert.equal((await service.adminGet('../etc')).status, 400);
 });
 
+
+test('admin list uses encrypted label, full blob only for profile', async () => {
+  const { collection, service } = makeService();
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const raw = [...collection.docs.values()][0];
+  assert.ok(raw.labelBlob, 'small encrypted label stored');
+  assert.ok(!JSON.stringify(raw).includes('TEST'), 'label name encrypted');
+  const id = raw._id;
+  const goodBlob = raw.blob;
+  raw.blob = 'broken-full-blob';
+  const list = await service.adminList({});
+  assert.equal(list.status, 200);
+  assert.equal(list.payload.count, 1);
+  assert.equal(list.payload.families[0].head_name_en, 'TEST');
+  assert.equal(list.payload.families[0].draft_id, 'draft-1');
+  assert.equal(list.payload.families[0].label_error, undefined);
+  const brokenProfile = await service.adminGet(id);
+  assert.equal(brokenProfile.status, 500);
+  assert.equal(brokenProfile.payload.code, 'decryption_failed');
+  raw.blob = goodBlob;
+  const profile = await service.adminGet(id);
+  assert.equal(profile.status, 200);
+  assert.equal(profile.payload.profile.status, 'submitted');
+});
+
+test('admin list timeout is exact 503, never stuck loading', async () => {
+  const hanging = {
+    async createIndex() { return 'idx'; },
+    find() {
+      const cursor = {
+        sort() { return cursor; },
+        skip() { return cursor; },
+        limit() { return cursor; },
+        maxTimeMS() { return cursor; },
+        toArray() { return new Promise(() => {}); },
+      };
+      return cursor;
+    },
+  };
+  const service = createFamilyCardRegistryService({
+    collection: hanging, secret: 'test-registry-secret', adminTimeoutMs: 25,
+  });
+  const list = await service.adminList({});
+  assert.equal(list.status, 503);
+  assert.equal(list.payload.code, 'store_timeout');
+  assert.match(list.payload.error, /timed out/);
+  assert.match(list.payload.error, /Tap Refresh/);
+});

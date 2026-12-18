@@ -828,7 +828,26 @@ async function route(req, res) {
     return;
   }
   if (method === 'GET' && pathname === '/api/admin/family-card') {
-    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    // Saved-family labels are citizen data too: same issued Admin
+    // session gate as Profile/JSON, with an exact JSON reason the
+    // Admin card can show instead of a misleading empty list.
+    if (!hasAdminSession(req)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Saved Family Card list requires an Admin login session. Sign in again, then tap Refresh.',
+        code: 'unauthorized',
+        detail: 'Saved Family Card list requires an Admin login session. Sign in again, then tap Refresh.',
+      }, cors);
+      return;
+    }
+    const verdict = FAMILY_CARD_ADMIN_LIMIT.hit(`admin:${clientIp(req)}`);
+    if (!verdict.allowed) {
+      sendJson(res, 429, {
+        ok: false, error: 'Too many saved-family requests. Wait a moment and try again.',
+        code: 'rate_limited', retry_after: verdict.retryAfter,
+      }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
+      return;
+    }
     const { status, payload } = await familyCardRegistryAdminList(query);
     sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
     return;

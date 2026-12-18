@@ -177,6 +177,8 @@ function sanitizePhotos(raw) {
 export function createFamilyCardRegistryService(options = {}) {
   const env = options.env || process.env;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const adminTimeoutMs = Number.isFinite(options.adminTimeoutMs)
+    && options.adminTimeoutMs > 0 ? options.adminTimeoutMs : 12_000;
 
   async function collection() {
     if (options.collection) return options.collection;
@@ -194,7 +196,9 @@ export function createFamilyCardRegistryService(options = {}) {
     }
     return secrets;
   }
-  async function withStore(fn) {
+  async function withStore(fn, storeOptions = {}) {
+    const timeoutMs = Number(storeOptions.timeoutMs || 0);
+    const run = async () => {
     let col;
     try { col = await collection(); } catch { col = null; }
     if (!col) {
@@ -225,14 +229,43 @@ export function createFamilyCardRegistryService(options = {}) {
         'Family checker unavailable — MongoDB is not configured or unreachable. '
         + 'Saved-family check could not run.');
     }
+    };
+    if (!timeoutMs) return run();
+    let timer = null;
+    try {
+      return await Promise.race([
+        run(),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(errorResult(503, 'store_timeout',
+            `Saved families timed out after ${Math.ceil(timeoutMs / 1000)} seconds `
+            + '— MongoDB did not answer. Tap Refresh to try again.')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
-  function decryptPayload(doc, secrets) {
+  function decryptBlob(blob, secrets) {
     for (const secret of secrets) {
-      try { return decryptJsonBlob(doc.blob, secret); } catch { /* next */ }
+      try { return decryptJsonBlob(blob, secret); } catch { /* next */ }
     }
     throw Object.assign(new Error(
       'Saved family cannot be decrypted; check the storage encryption secret.'),
     { code: 'decryption_failed' });
+  }
+  function decryptPayload(doc, secrets) {
+    return decryptBlob(doc.blob, secrets);
+  }
+  function labelPayload(payload) {
+    const head = payload && isPlainObject(payload.family)
+      && isPlainObject(payload.family.head) ? payload.family.head : {};
+    const text = (v) => (typeof v === 'string' && v.length <= 200 ? v : '');
+    return {
+      draft_id: payload ? (payload.draft_id || '') : '',
+      family_id: payload ? (payload.family_id || '') : '',
+      head_name_bn: text(head.name_bn || head.nameBn),
+      head_name_en: text(head.name_en || head.nameEn),
+    };
   }
   async function findByHashes(col, field, variants) {
     if (!variants.length) return null;
@@ -248,8 +281,8 @@ export function createFamilyCardRegistryService(options = {}) {
       status: doc.status,
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
-      head_name_bn: text(head.name_bn || head.nameBn),
-      head_name_en: text(head.name_en || head.nameEn),
+      head_name_bn: text(payload?.head_name_bn || head.name_bn || head.nameBn),
+      head_name_en: text(payload?.head_name_en || head.name_en || head.nameEn),
       source: doc.source || null,
       panel_version: doc.panelVersion || null,
       updated_at: doc.updatedAt,
@@ -305,7 +338,7 @@ export function createFamilyCardRegistryService(options = {}) {
           'Saved family not found.') };
       }
       return { doc, payload: decryptPayload(doc, secrets) };
-    });
+    }, { timeoutMs: adminTimeoutMs });
   }
 
   async function check(body) {
@@ -445,6 +478,9 @@ export function createFamilyCardRegistryService(options = {}) {
         photoCount, payloadBytes,
         strippedFields: stats.stripped,
         updatedAt: nowIso,
+        // Small encrypted label so Admin list never has to decrypt
+        // the full family + photos payload just to show a row.
+        labelBlob: encryptJsonBlob(labelPayload(payload), secrets[0]),
         blob: encryptJsonBlob(payload, secrets[0]),
       };
       const { _id, ...fields } = doc;
@@ -467,26 +503,57 @@ export function createFamilyCardRegistryService(options = {}) {
       return validationError('Invalid list query.');
     }
     return withStore(async (col) => {
-      let cursor = col.find({});
+      const secrets = requireSecrets();
+      // List rows need labels only. Exclude the full encrypted
+      // family/photos blob and lookup hashes from the list query;
+      // legacy records without labelBlob fetch their blob one by
+      // one below, still inside the admin timeout.
+      let cursor = col.find({}, {
+        projection: {
+          blob: 0, headHashes: 0, draftHashes: 0, familyHashes: 0,
+        },
+      });
       if (cursor && typeof cursor.sort === 'function') {
         cursor = cursor.sort({ updatedAt: -1 });
       }
       if (cursor && typeof cursor.skip === 'function') cursor = cursor.skip(offsetRaw);
       if (cursor && typeof cursor.limit === 'function') cursor = cursor.limit(limitRaw);
+      if (cursor && typeof cursor.maxTimeMS === 'function') {
+        cursor = cursor.maxTimeMS(Math.max(1000, adminTimeoutMs - 2000));
+      }
       const docs = await cursor.toArray();
-      const secrets = requireSecrets();
+      const families = [];
+      for (const doc of docs) {
+        let payload = null;
+        let labelError = false;
+        try {
+          if (doc.labelBlob) {
+            payload = decryptBlob(doc.labelBlob, secrets);
+          } else if (doc.blob) {
+            payload = labelPayload(decryptPayload(doc, secrets));
+          } else {
+            const legacy = await col.findOne(
+              { _id: doc._id }, { projection: { blob: 1 } });
+            if (!legacy || !legacy.blob) throw new Error('missing blob');
+            payload = labelPayload(decryptPayload(legacy, secrets));
+          }
+        } catch {
+          // Keep the row visible with exact status/date/photo
+          // count; Profile then names the decryption failure.
+          labelError = true;
+        }
+        families.push({
+          id: doc._id, ...metaView(doc, payload),
+          device_id: doc.deviceId || null,
+          ...(labelError ? { label_error: true } : {}),
+        });
+      }
       return result(200, {
         ok: true, limit: limitRaw, offset: offsetRaw,
-        families: docs.map((doc) => {
-          let payload = null;
-          try { payload = decryptPayload(doc, secrets); } catch { /* label only */ }
-          return {
-            id: doc._id, ...metaView(doc, payload),
-            device_id: doc.deviceId || null,
-          };
-        }),
+        count: families.length,
+        families,
       });
-    });
+    }, { timeoutMs: adminTimeoutMs });
   }
 
   async function adminGet(id) {
