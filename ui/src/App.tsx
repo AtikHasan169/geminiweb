@@ -311,8 +311,8 @@ function AdminSection({
   onToggle: () => void;
   children: ReactNode;
 }) {
-  const [everOpened, setEverOpened] = useState(open);
-  if (open && !everOpened) setEverOpened(true);
+  // Only an expanded section is mounted. Shrinking unmounts it, so
+  // its fetches, timers and WebSockets stop instead of running hidden.
   return (
     <div>
       <button
@@ -343,11 +343,7 @@ function AdminSection({
           className={`h-4 w-4 shrink-0 text-slate-500 transition-transform dark:text-slate-400 ${open ? 'rotate-180' : ''}`}
         />
       </button>
-      {everOpened && (
-        <div hidden={!open} className="mt-3 sm:mt-4">
-          {children}
-        </div>
-      )}
+      {open && <div className="mt-3 sm:mt-4">{children}</div>}
     </div>
   );
 }
@@ -411,7 +407,15 @@ export default function App() {
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('openai');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
+  // Token ref is declared before every callback that reads it.
+  // /api/auth/status reissues a sliding token on each call; if token
+  // state were a callback/effect dependency, storing that token would
+  // retrigger auth/status -> new token -> auth/status forever (the
+  // ProxyPin request explosion), dragging models/cookies and every
+  // expanded Admin card's load/socket reconnect along with it.
+  const adminTokenRef = useRef<string | null>(adminToken);
   const updateAdminToken = useCallback((nextToken: string | null) => {
+    adminTokenRef.current = nextToken;
     setAdminToken(nextToken);
     writeStoredAdminToken(nextToken);
   }, []);
@@ -472,18 +476,16 @@ export default function App() {
 
   const buildAdminHeaders = useCallback(
     (tokenOverride?: string | null): Record<string, string> => {
-      const t = tokenOverride ?? adminToken;
+      const t = tokenOverride ?? adminTokenRef.current;
       return t ? { Authorization: `Bearer ${t}` } : {};
     },
-    [adminToken],
+    [],
   );
 
   // Credential refs keep fetchUsage/fetchModels stable (no auth-effect
   // loops when the sliding token rotates) while still sending the
   // current login/API key: detailed usage and models refresh are
   // authenticated-only now.
-  const adminTokenRef = useRef<string | null>(adminToken);
-  adminTokenRef.current = adminToken;
   const apiKeyRef = useRef(apiKeyInput);
   apiKeyRef.current = apiKeyInput;
   const buildApiHeaders = useCallback(
@@ -635,7 +637,14 @@ export default function App() {
     refreshCookieStatusRef.current = refreshCookieStatus;
   }, [refreshCookieStatus]);
 
+  // Auth bootstrap runs exactly once per page load, whatever token
+  // rotation/re-renders follow. The delayed 401 re-check in
+  // handleUnauthorized is the only other auth/status caller and is
+  // throttled to once per 15s.
+  const authBootstrapStartedRef = useRef(false);
   useEffect(() => {
+    if (authBootstrapStartedRef.current) return;
+    authBootstrapStartedRef.current = true;
     const storedToken = readStoredAdminToken();
     fetch('/api/auth/status', {
       headers: storedToken ? { Authorization: `Bearer ${storedToken}` } : {},
@@ -659,7 +668,7 @@ export default function App() {
             handleUnauthorized();
           }
           if (!status.authRequired || status.authenticated) {
-            void refreshCookieStatus(storedToken);
+            void refreshCookieStatus(refreshed || storedToken);
           }
         } else {
           throw new Error('Unexpected response from /api/auth/status');

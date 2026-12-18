@@ -18,11 +18,12 @@ test('admin sections start shrunk and expand/shrink with one click', () => {
   assert.match(app, /Shrink all/);
 });
 
-test('section code/data load only on first expand, then stay mounted', () => {
-  // Children render only after first open; shrinking hides, never unmounts.
-  assert.match(app, /const \[everOpened, setEverOpened\] = useState\(open\)/);
-  assert.match(app, /\{everOpened && \(/);
-  assert.match(app, /<div hidden=\{!open\}/);
+test('section code/data load only while expanded; shrink unmounts', () => {
+  // Children render only while open. Shrinking unmounts the card, so
+  // its fetches, timers and WebSockets stop instead of running hidden
+  // (ProxyPin showed hidden sections still making requests).
+  assert.doesNotMatch(app, /everOpened/);
+  assert.match(app, /\{open && <div className="mt-3 sm:mt-4">\{children\}<\/div>\}/);
   // Every heavy admin card sits inside an AdminSection, so its lazy chunk
   // and mount fetches do not run while the section is shrunk.
   for (const title of [
@@ -44,4 +45,18 @@ test('usage polling runs only while usage is expanded (or Models view)', () => {
     app,
     /activeView === 'models' \|\| \(activeView === 'admin' && Boolean\(openAdminSections\.usage\)\)/,
   );
+});
+
+test('sliding-token rotation cannot retrigger the auth bootstrap loop', () => {
+  // /api/auth/status reissues a token every call. Token state must not
+  // be a dependency of the header builder or the bootstrap effect, and
+  // the bootstrap itself is guarded to run once per page load.
+  assert.match(app, /const t = tokenOverride \?\? adminTokenRef\.current;/);
+  assert.doesNotMatch(app, /const t = tokenOverride \?\? adminToken;/);
+  assert.match(app, /const authBootstrapStartedRef = useRef\(false\);/);
+  assert.match(app, /if \(authBootstrapStartedRef\.current\) return;/);
+  assert.match(app, /authBootstrapStartedRef\.current = true;/);
+  // Exactly two auth/status call sites: bootstrap once + throttled
+  // 401 re-check. No polling interval may call it.
+  assert.equal((app.match(/fetch\('\/api\/auth\/status'/g) || []).length, 2);
 });
