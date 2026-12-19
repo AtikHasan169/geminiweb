@@ -63,17 +63,27 @@ test('saved families card is stable: memo, load once, no lock loop', () => {
   assert.match(card, /showing latest/);
 });
 
-test('v466 submitted-by both names, dates, helping, search', () => {
+test('submitted-by concise: device + bhata account names only', () => {
   assert.match(card, /\['Device', b\?\.device_assigned_name/);
   assert.match(card, /\['Bhata account', b\?\.bhata_full_name/);
-  assert.match(card, /bhata_username/);
-  assert.match(card, /bhata_user_id/);
-  assert.match(card, /bhata_mobile_masked/);
-  assert.match(card, /bhata_role/);
+  // Username/Role/Area/Mobile/User ID/Device ID are not displayed;
+  // they remain backend/search data only.
+  assert.doesNotMatch(card, /\['Username'/);
+  assert.doesNotMatch(card, /\['Role'/);
+  assert.doesNotMatch(card, /\['Area'/);
+  assert.doesNotMatch(card, /\['Mobile'/);
+  assert.doesNotMatch(card, /\['Device ID'/);
+  assert.doesNotMatch(card, /\['User ID'/);
+  assert.match(card, /return b\.device_assigned_name \|\| 'Unnamed device'/);
+  assert.doesNotMatch(card, /\[b\.device_assigned_name, b\.device_id\]/);
+  // Search still covers the hidden fields internally.
+  assert.match(card, /f\.submitted_by\?\.bhata_username/);
+  assert.match(card, /f\.submitted_by\?\.bhata_user_id/);
+  assert.match(card, /f\.submitted_by\?\.device_id/);
   assert.match(card, /'First saved'/);
   assert.match(card, /'Last saved'/);
   assert.match(card, /'Submitted', family\.submitted_at/);
-  assert.match(card, /device, bhata username, user ID, ward, village or date/);
+  assert.match(card, /device, bhata account, ward, village or date/);
 });
 
 test('saved family card professional glass, definitions not chip soup', () => {
@@ -89,18 +99,17 @@ test('saved family card professional glass, definitions not chip soup', () => {
   // Name hierarchy, one status pill, quiet mono identity line.
   assert.match(card, /family\.head_name_en \|\| family\.head_name_bn/);
   assert.match(card, /statusPillClass\(family\.status\)/);
-  assert.match(card, /Application \{family\.application_id\}|>\s*Application</);
-  assert.match(card, /font-mono break-all/);
+  assert.match(card, /<CopyIdValue label="Application" value=\{family\.application_id\} \/>/);
+  assert.match(card, /font-mono text-xs font-medium break-all/);
   // Aligned summary strip: PMT/members/photos/saved date once.
   assert.match(card, /<SummaryStat label="PMT"/);
   assert.match(card, /<SummaryStat label="Members"/);
   assert.match(card, /<SummaryStat label="Photos"/);
   assert.match(card, /<SummaryStat label="Saved"/);
   assert.match(card, /grid-cols-\[0\.72fr_1fr_0\.78fr_1\.35fr\] divide-x/);
-  // Submitted-by is a two-column definition layout; long IDs span
-  // both columns and wrap safely. Dates live once in definitions.
+  // Submitted-by is a two-column definition layout with only the
+  // device and Bhata account names. Dates live once in definitions.
   assert.match(card, /<dl className="mt-3 grid grid-cols-2/);
-  assert.match(card, /\['Device ID', b\?\.device_id \|\| '', true, true\]/);
   assert.match(card, /function Definition/);
   assert.doesNotMatch(card, /submittedByLine|helpingLine/);
   assert.doesNotMatch(card, /\['Members', h\?\.member_count/);
@@ -146,13 +155,30 @@ test('head NID in list row, profile and search', () => {
   assert.match(card, /Search name, NID, Draft\/Family ID/);
 });
 
-test('NID click to copy with Copied feedback, session caches fast re-expand', () => {
+test('NID/Application/Family/Draft click to copy, caches fast re-expand', () => {
+  assert.match(card, /function CopyIdValue/);
   assert.match(card, /function CopyNid/);
-  assert.match(card, /navigator\.clipboard\.writeText\(nid\)/);
-  assert.match(card, /title="Click to copy NID"/);
+  assert.match(card, /navigator\.clipboard\.writeText\(clean\)/);
+  assert.match(card, /title=\{`Click to copy \$\{label\}`\}/);
+  assert.match(card, /aria-label=\{`Copy \$\{label\} \$\{clean\}`\}/);
   assert.match(card, /Copied/);
+  // Placeholder is never copyable.
+  assert.match(card, /if \(!clean \|\| clean === '—'\) return null/);
   assert.match(card, /<CopyNid nid=\{family\.head_nid\} \/>/);
   assert.match(card, /<CopyNid nid=\{profile\.head_nid\} \/>/);
+  assert.match(card, /<CopyIdValue label="Application" value=\{family\.application_id\} \/>/);
+  assert.match(card, /<CopyIdValue label="Family" value=\{family\.family_id\} \/>/);
+  assert.match(card, /<CopyIdValue label="Draft" value=\{family\.draft_id\} \/>/);
+  // Profile header IDs use the same copy renderer, real values only.
+  assert.match(card, /renderId=\{\(label, value\) => \(/);
+  assert.match(card, /<CopyIdValue label=\{label\} value=\{value\} showLabel=\{false\} \/>/);
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /renderId\?: \(label: string, value: string\) => ReactNode/);
+  assert.match(view, /renderId\('আবেদন আইডি', applicationId\)/);
+  assert.match(view, /renderId\('পরিবার আইডি', familyId\)/);
+  assert.match(view, /renderId\('খসড়া আইডি', draftId\)/);
+  assert.match(view, /applicationId !== '—'/);
   assert.match(card, /let listCache/);
   assert.match(card, /const thumbCache = new Map/);
   assert.match(card, /thumbCache\.has\(key\)/);
@@ -186,7 +212,7 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
   for (const label of ['আবেদন আইডি', 'পরিবার আইডি', 'খসড়া আইডি', 'PMT স্কোর']) {
     assert.ok(view.includes(label), `missing ID/PMT label ${label}`);
   }
-  assert.match(view, /applicationId \|\| '—'/);
+  assert.match(view, /applicationId && applicationId !== '—'/);
   assert.match(card, /family\.application_id/);
   assert.match(card, /<SummaryStat label="PMT"/);
 });

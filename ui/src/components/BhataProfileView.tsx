@@ -114,9 +114,12 @@ function PhotoBox({ title, photo, tall }: { title: string; photo?: BhataPhoto; t
   );
 }
 
-export function BhataProfileView({ profile, nidNode, statusText, savedText, footer }: {
+export function BhataProfileView({ profile, nidNode, renderId, statusText, savedText, footer }: {
   profile: BhataProfileData;
   nidNode?: ReactNode;
+  // Click-to-copy renderer for Application/Family/Draft IDs;
+  // called only with a real value, never the — placeholder.
+  renderId?: (label: string, value: string) => ReactNode;
   statusText: string;
   savedText?: string;
   footer?: ReactNode;
@@ -177,9 +180,15 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
           <p className="text-[15px] font-semibold text-slate-800">সমাজসেবা অধিদপ্তর</p>
           <p className="mt-1 text-base font-bold" style={{ color: NAVY }}>পরিবার কার্ড অনলাইন আবেদনপত্র</p>
           <p className="mt-1.5 text-[13px] leading-relaxed text-slate-700">
-            আবেদন আইডি: <b>{applicationId || '—'}</b>{' · '}
-            পরিবার আইডি: <b>{familyId || '—'}</b>{' · '}
-            খসড়া আইডি: <b>{draftId || '—'}</b>
+            আবেদন আইডি: {applicationId && applicationId !== '—'
+              ? (renderId ? renderId('আবেদন আইডি', applicationId) : <b>{applicationId}</b>)
+              : <b>—</b>}{' · '}
+            পরিবার আইডি: {familyId && familyId !== '—'
+              ? (renderId ? renderId('পরিবার আইডি', familyId) : <b>{familyId}</b>)
+              : <b>—</b>}{' · '}
+            খসড়া আইডি: {draftId && draftId !== '—'
+              ? (renderId ? renderId('খসড়া আইডি', draftId) : <b>{draftId}</b>)
+              : <b>—</b>}
           </p>
           <p className="mt-0.5 text-[13px] text-slate-700">
             PMT স্কোর: <b>{pmtScore !== null ? pmtScore : '—'}</b>{' · '}

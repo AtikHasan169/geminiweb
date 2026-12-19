@@ -215,7 +215,9 @@ function deviceKey(f: SavedFamilyMeta): string {
 function deviceLabel(f: SavedFamilyMeta): string {
   const b = f.submitted_by;
   if (!b?.device_id && !b?.device_assigned_name) return 'Device not recorded';
-  return [b.device_assigned_name, b.device_id].filter(Boolean).join(' · ');
+  // Device ID stays internal for filtering/Visit device; the
+  // assigned name is the only device label shown.
+  return b.device_assigned_name || 'Unnamed device';
 }
 // Submitted-by + family summary. Professional glass treatment:
 // one quiet translucent surface with a fine highlight edge, then
@@ -226,15 +228,11 @@ const glassSurface = 'border border-slate-200/80 bg-gradient-to-b from-white/85 
 const metaLabel = 'text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500';
 const metaValue = 'mt-0.5 min-w-0 text-[13px] leading-snug font-medium break-words text-slate-700 dark:text-slate-200';
 
-function Definition({ label, value, mono = false, wide = false }: {
-  label: string; value: string; mono?: boolean; wide?: boolean;
-}) {
+function Definition({ label, value }: { label: string; value: string }) {
   return (
-    <div className={`min-w-0 ${wide ? 'col-span-2' : ''}`}>
+    <div className="min-w-0">
       <dt className={metaLabel}>{label}</dt>
-      <dd className={`${metaValue} ${mono ? 'font-mono text-xs break-all text-slate-500 dark:text-slate-400' : ''}`}>
-        {value}
-      </dd>
+      <dd className={metaValue}>{value}</dd>
     </div>
   );
 }
@@ -242,16 +240,13 @@ function Definition({ label, value, mono = false, wide = false }: {
 function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
   const b = family.submitted_by;
   const h = family.helping;
-  const submittedRows: [string, string, boolean?, boolean?][] = [
+  // Only the assigned device and Bhata account names are shown;
+  // assignment already identifies who submitted. Username, role,
+  // area, mobile and IDs remain in backend/search data only.
+  const submittedRows: [string, string][] = [
     ['Device', b?.device_assigned_name || ''],
     ['Bhata account', b?.bhata_full_name || ''],
-    ['Username', b?.bhata_username || '', false, true],
-    ['Role', b?.bhata_role || ''],
-    ['Area', b?.bhata_area || ''],
-    ['Mobile', b?.bhata_mobile_masked || ''],
-    ['Device ID', b?.device_id || '', true, true],
-    ['User ID', b?.bhata_user_id || '', true],
-  ].filter(([, v]) => v) as [string, string, boolean?, boolean?][];
+  ].filter(([, v]) => v) as [string, string][];
   const recordRows: [string, string][] = [
     ['Ward', h?.ward_no || ''],
     ['Village', h?.village || ''],
@@ -277,8 +272,8 @@ function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
       </div>
       {submittedRows.length > 0 && (
         <dl className="mt-3 grid grid-cols-2 gap-x-5 gap-y-3 sm:gap-x-8">
-          {submittedRows.map(([label, value, mono, wide]) => (
-            <Definition key={label} label={label} value={value} mono={mono} wide={wide} />
+          {submittedRows.map(([label, value]) => (
+            <Definition key={label} label={label} value={value} />
           ))}
         </dl>
       )}
@@ -293,39 +288,51 @@ function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
   );
 }
 
-// Head NID click-to-copy (list row + profile). Clipboard API
-// first, textarea fallback for older mobile browsers; exact
-// Copied feedback, never a silent tap.
-function CopyNid({ nid }: { nid: string }) {
+// ID click-to-copy (NID, Application, Family and Draft IDs in
+// list row + profile). Clipboard API first, textarea fallback
+// for older mobile browsers; exact Copied feedback, never a
+// silent tap. Placeholder values are never copyable.
+function CopyIdValue({ label, value, showLabel = true }: {
+  label: string; value: string; showLabel?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
+  const clean = String(value || '').trim();
+  if (!clean || clean === '—') return null;
   async function copy() {
     try {
-      await navigator.clipboard.writeText(nid);
+      await navigator.clipboard.writeText(clean);
     } catch {
       const ta = document.createElement('textarea');
-      ta.value = nid;
+      ta.value = clean;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      try { document.execCommand('copy'); } catch { /* keep NID visible */ }
+      try { document.execCommand('copy'); } catch { /* keep ID visible */ }
       ta.remove();
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   }
   return (
-    <button type="button" title="Click to copy NID" aria-label={`Copy NID ${nid}`}
+    <button type="button" title={`Click to copy ${label}`}
+      aria-label={`Copy ${label} ${clean}`}
       onClick={() => void copy()}
       className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 font-mono text-xs font-medium break-all text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white">
-      <span className="font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">NID</span>
-      <span>{nid}</span>
+      {showLabel && (
+        <span className="font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">{label}</span>
+      )}
+      <span className={showLabel ? '' : 'font-sans text-[13px] font-bold text-slate-700'}>{clean}</span>
       {copied
         ? <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
         : <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-slate-300 transition group-hover:text-slate-500 dark:text-slate-600 dark:group-hover:text-slate-400" />}
       {copied && <span className="font-sans text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">Copied</span>}
     </button>
   );
+}
+
+function CopyNid({ nid }: { nid: string }) {
+  return <CopyIdValue label="NID" value={nid} />;
 }
 
 // Session caches: Admin sections unmount when shrunk, so
@@ -696,7 +703,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         aria-label="Search saved Family Card families"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search name, NID, Draft/Family ID, device, bhata username, user ID, ward, village or date…"
+        placeholder="Search name, NID, Draft/Family ID, device, bhata account, ward, village or date…"
         className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
       />
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -807,22 +814,13 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                   <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                     {family.head_nid && <CopyNid nid={family.head_nid} />}
                     {family.application_id && (
-                      <span className="min-w-0 font-mono break-all">
-                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Application</span>
-                        {family.application_id}
-                      </span>
+                      <CopyIdValue label="Application" value={family.application_id} />
                     )}
                     {family.family_id && (
-                      <span className="min-w-0 font-mono break-all">
-                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Family</span>
-                        {family.family_id}
-                      </span>
+                      <CopyIdValue label="Family" value={family.family_id} />
                     )}
                     {family.draft_id && (
-                      <span className="min-w-0 font-mono break-all">
-                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Draft</span>
-                        {family.draft_id}
-                      </span>
+                      <CopyIdValue label="Draft" value={family.draft_id} />
                     )}
                   </div>
                 )}
@@ -918,6 +916,9 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                   statusText={statusLabel(profile.status)}
                   savedText={fmtDate(profile.last_saved_at || profile.updated_at)}
                   nidNode={profile.head_nid ? <CopyNid nid={profile.head_nid} /> : undefined}
+                  renderId={(label, value) => (
+                    <CopyIdValue label={label} value={value} showLabel={false} />
+                  )}
                   footer={(
                     <div className="mt-4 border-t border-slate-300 pt-0.5">
                       <SubmittedByMeta family={profile} />
