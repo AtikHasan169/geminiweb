@@ -64,8 +64,8 @@ test('saved families card is stable: memo, load once, no lock loop', () => {
 });
 
 test('v466 submitted-by both names, dates, helping, search', () => {
-  assert.match(card, /\(Device\)/);
-  assert.match(card, /\(Bhata\)/);
+  assert.match(card, /\['Device', b\?\.device_assigned_name/);
+  assert.match(card, /\['Bhata account', b\?\.bhata_full_name/);
   assert.match(card, /bhata_username/);
   assert.match(card, /bhata_user_id/);
   assert.match(card, /bhata_mobile_masked/);
@@ -76,29 +76,35 @@ test('v466 submitted-by both names, dates, helping, search', () => {
   assert.match(card, /device, bhata username, user ID, ward, village or date/);
 });
 
-test('saved family card organised glass, no duplicated PMT/date', () => {
-  // Whole card + submitted-by group + chips use the Admin glass
-  // language: translucent surface, border, blur, shadow/ring.
+test('saved family card professional glass, definitions not chip soup', () => {
+  // One restrained translucent surface with highlight edge; status
+  // is the only pill, ordinary metadata uses aligned definitions.
   assert.match(card, /function SubmittedByMeta/);
-  assert.match(card, /const glassPanel = '[^']*bg-slate-50\/70[^']*backdrop-blur-md/);
-  assert.match(card, /const glassChip = '[^']*bg-white\/70[^']*backdrop-blur-md/);
-  assert.match(card, /bg-white\/70 px-3\.5 py-3 shadow-sm ring-1[^"]*backdrop-blur-md/);
+  assert.match(card, /const glassSurface = '[^']*bg-gradient-to-b from-white\/85[^']*backdrop-blur-xl/);
+  assert.match(card, /inset_0_1px_0_rgba\(255,255,255,0\.85\)/);
+  assert.match(card, /<article key=\{family\.id\}/);
+  assert.match(card, /rounded-\[20px\] p-4[^`]*\$\{glassSurface\}/);
   assert.equal((card.match(/<SubmittedByMeta family=/g) || []).length, 2);
-  // Name EN primary, BN secondary; status/NID/PMT/members/photos
-  // are compact chips, IDs mono wrap-safe.
+  assert.doesNotMatch(card, /glassChip|MetaChip/);
+  // Name hierarchy, one status pill, quiet mono identity line.
   assert.match(card, /family\.head_name_en \|\| family\.head_name_bn/);
-  assert.match(card, /statusLabel\(family\.status\)/);
-  assert.match(card, /<MetaChip label="PMT"/);
-  assert.match(card, /<MetaChip label="Members"/);
-  assert.match(card, /<MetaChip label="Photos"/);
-  assert.match(card, /glassChip\} font-mono break-all/);
-  assert.match(card, /break-all text-slate-500/);
-  // PMT/members only in header chips, dates only in summary:
-  // the old duplicated long lines are gone.
+  assert.match(card, /statusPillClass\(family\.status\)/);
+  assert.match(card, /Application \{family\.application_id\}|>\s*Application</);
+  assert.match(card, /font-mono break-all/);
+  // Aligned summary strip: PMT/members/photos/saved date once.
+  assert.match(card, /<SummaryStat label="PMT"/);
+  assert.match(card, /<SummaryStat label="Members"/);
+  assert.match(card, /<SummaryStat label="Photos"/);
+  assert.match(card, /<SummaryStat label="Saved"/);
+  assert.match(card, /grid-cols-\[0\.72fr_1fr_0\.78fr_1\.35fr\] divide-x/);
+  // Submitted-by is a two-column definition layout; long IDs span
+  // both columns and wrap safely. Dates live once in definitions.
+  assert.match(card, /<dl className="mt-3 grid grid-cols-2/);
+  assert.match(card, /\['Device ID', b\?\.device_id \|\| '', true, true\]/);
+  assert.match(card, /function Definition/);
   assert.doesNotMatch(card, /submittedByLine|helpingLine/);
   assert.doesNotMatch(card, /\['Members', h\?\.member_count/);
   assert.doesNotMatch(card, /\['PMT', typeof h\?\.pmt_score/);
-  assert.doesNotMatch(card, /family\.updated_at \? ` · \$\{fmtDate/);
 });
 
 test('list row applicant thumbnail visible before profile', () => {
@@ -181,8 +187,8 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
     assert.ok(view.includes(label), `missing ID/PMT label ${label}`);
   }
   assert.match(view, /applicationId \|\| '—'/);
-  assert.match(card, /Application \{family\.application_id\}/);
-  assert.match(card, /<MetaChip label="PMT" value=\{String\(family\.helping\.pmt_score\)\}/);
+  assert.match(card, /family\.application_id/);
+  assert.match(card, /<SummaryStat label="PMT"/);
 });
 
 test('PMT profile shows room label and full Bangla PMT answers', () => {

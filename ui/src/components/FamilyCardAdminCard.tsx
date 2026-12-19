@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown, ChevronUp, Download, FileJson,
+  Check, ChevronDown, ChevronUp, Copy, Download, FileJson,
   RefreshCw, ShieldCheck, UserRound, Users,
 } from 'lucide-react';
 import { BhataProfileView } from './BhataProfileView';
@@ -68,8 +68,8 @@ interface Props {
   onUnauthorized?: () => void;
 }
 
-const btn = 'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800';
-const primaryBtn = 'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50';
+const btn = 'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/80 px-3.5 whitespace-nowrap py-2 text-xs font-semibold text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.04)] backdrop-blur transition hover:border-slate-300 hover:bg-white hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:bg-slate-800';
+const primaryBtn = 'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 whitespace-nowrap py-2 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(6,78,59,0.18),inset_0_1px_0_rgba(255,255,255,0.16)] transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50';
 
 function text(v: unknown): string {
   return typeof v === 'string' || typeof v === 'number' ? String(v) : '';
@@ -217,48 +217,45 @@ function deviceLabel(f: SavedFamilyMeta): string {
   if (!b?.device_id && !b?.device_assigned_name) return 'Device not recorded';
   return [b.device_assigned_name, b.device_id].filter(Boolean).join(' · ');
 }
-// Submitted-by + family summary, organised as grouped glass
-// mini-panels/chips in the surrounding Admin style (translucent
-// slate/white surface, border, blur, soft shadow/ring, emerald
-// accent) instead of one long plain-text line. Used identically
-// in the list row and the profile footer; all data preserved,
-// wrap-safe on mobile (flex-wrap + break-all IDs, no overflow).
-const glassPanel = 'min-w-0 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-900/50 dark:ring-white/[0.03]';
-const glassChip = 'inline-flex max-w-full items-center gap-1 rounded-full border border-slate-200/80 bg-white/70 px-2 py-0.5 text-[11px] leading-relaxed text-slate-600 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-800/50 dark:text-slate-300 dark:ring-white/[0.03]';
-const glassChipLabel = 'font-semibold text-slate-500 dark:text-slate-400';
+// Submitted-by + family summary. Professional glass treatment:
+// one quiet translucent surface with a fine highlight edge, then
+// aligned label/value definitions. Chips are reserved for status;
+// ordinary metadata is not turned into a row of pills. The same
+// component is used in the list card and profile footer.
+const glassSurface = 'border border-slate-200/80 bg-gradient-to-b from-white/85 to-slate-50/65 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_1px_2px_rgba(15,23,42,0.04),0_16px_36px_-28px_rgba(15,23,42,0.35)] backdrop-blur-xl dark:border-slate-700/70 dark:from-slate-900/80 dark:to-slate-900/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_2px_rgba(0,0,0,0.25),0_16px_36px_-28px_rgba(0,0,0,0.8)]';
+const metaLabel = 'text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500';
+const metaValue = 'mt-0.5 min-w-0 text-[13px] leading-snug font-medium break-words text-slate-700 dark:text-slate-200';
 
-function MetaChip({ label, value }: { label: string; value: string }) {
+function Definition({ label, value, mono = false, wide = false }: {
+  label: string; value: string; mono?: boolean; wide?: boolean;
+}) {
   return (
-    <span className={glassChip}>
-      <span className={glassChipLabel}>{label}</span>
-      <span className="min-w-0 break-words font-medium text-slate-700 dark:text-slate-200">{value}</span>
-    </span>
+    <div className={`min-w-0 ${wide ? 'col-span-2' : ''}`}>
+      <dt className={metaLabel}>{label}</dt>
+      <dd className={`${metaValue} ${mono ? 'font-mono text-xs break-all text-slate-500 dark:text-slate-400' : ''}`}>
+        {value}
+      </dd>
+    </div>
   );
 }
 
 function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
   const b = family.submitted_by;
   const h = family.helping;
-  const names = [
-    b?.device_assigned_name ? `${b.device_assigned_name} (Device)` : '',
-    b?.bhata_full_name ? `${b.bhata_full_name} (Bhata)` : '',
-  ].filter(Boolean);
-  const detailChips: [string, string][] = [
-    ['Username', b?.bhata_username || ''],
+  const submittedRows: [string, string, boolean?, boolean?][] = [
+    ['Device', b?.device_assigned_name || ''],
+    ['Bhata account', b?.bhata_full_name || ''],
+    ['Username', b?.bhata_username || '', false, true],
     ['Role', b?.bhata_role || ''],
     ['Area', b?.bhata_area || ''],
     ['Mobile', b?.bhata_mobile_masked || ''],
-  ].filter(([, v]) => v) as [string, string][];
-  const idParts = [
-    b?.device_id ? `Device ID: ${b.device_id}` : '',
-    b?.bhata_user_id ? `User ID: ${b.bhata_user_id}` : '',
-  ].filter(Boolean);
-  // Members/PMT live once in the card header chips; dates live
-  // once here. No value is repeated in both places.
-  const summaryChips: [string, string][] = [
+    ['Device ID', b?.device_id || '', true, true],
+    ['User ID', b?.bhata_user_id || '', true],
+  ].filter(([, v]) => v) as [string, string, boolean?, boolean?][];
+  const recordRows: [string, string][] = [
     ['Ward', h?.ward_no || ''],
     ['Village', h?.village || ''],
-    ['Post', h?.post_code || ''],
+    ['Post code', h?.post_code || ''],
     ['Head mobile', h?.head_mobile_masked || ''],
     ['First saved', family.first_saved_at ? fmtDate(family.first_saved_at) : ''],
     ['Last saved', family.last_saved_at || family.updated_at
@@ -267,41 +264,30 @@ function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
   ].filter(([, v]) => v) as [string, string][];
 
   return (
-    <div className="mt-2 min-w-0 space-y-2">
-      <div className={glassPanel}>
-        <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
-          <span className="shrink-0 font-semibold tracking-wide text-emerald-700 uppercase dark:text-emerald-400">
-            Submitted by
+    <div className={`mt-4 min-w-0 rounded-2xl px-4 py-3.5 ${glassSurface}`}>
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-[11px] font-bold tracking-[0.1em] text-slate-500 uppercase dark:text-slate-400">
+          Submitted by
+        </h3>
+        {!submittedRows.length && (
+          <span className="text-xs text-slate-400 dark:text-slate-500">
+            Not recorded (older save)
           </span>
-          {names.length ? (
-            <span className="min-w-0 break-words font-semibold text-slate-800 dark:text-slate-100">
-              {names.join(' · ')}
-            </span>
-          ) : (
-            <span className="text-slate-500 dark:text-slate-400">
-              not recorded (older save)
-            </span>
-          )}
-        </p>
-        {detailChips.length > 0 && (
-          <div className="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
-            {detailChips.map(([label, value]) => (
-              <MetaChip key={label} label={label} value={value} />
-            ))}
-          </div>
-        )}
-        {idParts.length > 0 && (
-          <p className="mt-1.5 min-w-0 font-mono text-[11px] leading-relaxed break-all text-slate-500 dark:text-slate-400">
-            {idParts.join(' · ')}
-          </p>
         )}
       </div>
-      {summaryChips.length > 0 && (
-        <div className="flex min-w-0 flex-wrap gap-1.5">
-          {summaryChips.map(([label, value]) => (
-            <MetaChip key={label} label={label} value={value} />
+      {submittedRows.length > 0 && (
+        <dl className="mt-3 grid grid-cols-2 gap-x-5 gap-y-3 sm:gap-x-8">
+          {submittedRows.map(([label, value, mono, wide]) => (
+            <Definition key={label} label={label} value={value} mono={mono} wide={wide} />
           ))}
-        </div>
+        </dl>
+      )}
+      {recordRows.length > 0 && (
+        <dl className="mt-3.5 grid grid-cols-2 gap-x-6 gap-y-3 border-t border-slate-200/70 pt-3.5 sm:grid-cols-3 dark:border-slate-700/60">
+          {recordRows.map(([label, value]) => (
+            <Definition key={label} label={label} value={value} />
+          ))}
+        </dl>
       )}
     </div>
   );
@@ -331,8 +317,13 @@ function CopyNid({ nid }: { nid: string }) {
   return (
     <button type="button" title="Click to copy NID" aria-label={`Copy NID ${nid}`}
       onClick={() => void copy()}
-      className="inline-flex max-w-full cursor-pointer items-center rounded-full border border-emerald-200/80 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold break-all text-emerald-700 shadow-sm ring-1 ring-emerald-900/[0.02] backdrop-blur-md transition hover:bg-emerald-100/80 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-white/[0.03] dark:hover:bg-emerald-900/60">
-      NID {nid}{copied ? ' · Copied' : ''}
+      className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 font-mono text-xs font-medium break-all text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white">
+      <span className="font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">NID</span>
+      <span>{nid}</span>
+      {copied
+        ? <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        : <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-slate-300 transition group-hover:text-slate-500 dark:text-slate-600 dark:group-hover:text-slate-400" />}
+      {copied && <span className="font-sans text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">Copied</span>}
     </button>
   );
 }
@@ -350,6 +341,31 @@ const thumbCache = new Map<string, string>();
 function statusLabel(status?: string): string {
   const v = (status || 'saved').replace(/[-_]/g, ' ');
   return v.charAt(0).toUpperCase() + v.slice(1);
+}
+
+function statusPillClass(status?: string): string {
+  const v = (status || '').toLowerCase();
+  if (v.includes('submit')) {
+    return 'border-emerald-200/80 bg-emerald-50/80 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/50 dark:text-emerald-300';
+  }
+  if (v.includes('stop') || v.includes('fail') || v.includes('error')) {
+    return 'border-red-200/80 bg-red-50/80 text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300';
+  }
+  if (v.includes('consent') || v.includes('draft')) {
+    return 'border-amber-200/80 bg-amber-50/80 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300';
+  }
+  return 'border-slate-200/90 bg-slate-50/80 text-slate-600 dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-300';
+}
+
+function SummaryStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0 px-2.5 first:pl-0 sm:px-4 sm:first:pl-0">
+      <dt className={metaLabel}>{label}</dt>
+      <dd className="mt-0.5 truncate text-sm font-semibold tracking-tight text-slate-800 tabular-nums dark:text-slate-100">
+        {value}
+      </dd>
+    </div>
+  );
 }
 
 // Applicant photo thumbnail in the list row, visible before
@@ -381,12 +397,12 @@ function FamilyThumb({ id, photoCount, cacheKey, headers }: {
   if (src) {
     return (
       <img src={src} alt="Applicant photo"
-        className="h-14 w-14 shrink-0 rounded-xl border border-slate-200 object-cover dark:border-slate-700" />
+        className="h-16 w-16 shrink-0 rounded-2xl object-cover shadow-[0_1px_2px_rgba(15,23,42,0.08)] ring-1 ring-slate-900/10 dark:ring-white/10" />
     );
   }
   return (
     <div aria-hidden="true"
-      className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-[10px] text-slate-400 dark:border-slate-700 dark:bg-slate-900">
+      className="flex h-16 w-16 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-b from-slate-50 to-slate-100 px-1 text-center text-[10px] font-medium text-slate-400 ring-1 ring-slate-900/[0.06] dark:from-slate-800 dark:to-slate-900 dark:text-slate-500 dark:ring-white/[0.06]">
       {photoCount ? 'Photo…' : 'No photo'}
     </div>
   );
@@ -744,7 +760,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
             : 'Saved families not loaded yet.'}
       </p>
 
-      <div className="mt-4 space-y-2">
+      <div className="mt-4 space-y-3">
         {visible.length === 0 && (
           <div className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-500 dark:bg-slate-900 dark:text-slate-400">
             {busy === 'list' && !loaded
@@ -764,61 +780,82 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
           </div>
         )}
         {visible.map((family) => (
-          <div key={family.id} className="flex min-w-0 flex-wrap items-start gap-3 rounded-2xl border border-slate-200/80 bg-white/70 px-3.5 py-3 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-900/50 dark:ring-white/[0.03]">
-            <FamilyThumb id={family.id} photoCount={family.photo_count}
-              cacheKey={`${family.id}:${family.updated_at || ''}`} headers={headers} />
-            <div className="min-w-0 flex-1">
-              <p className="min-w-0 text-sm font-semibold break-words text-slate-900 dark:text-slate-100">
-                {family.head_name_en || family.head_name_bn || 'Saved family'}
-              </p>
-              {family.head_name_bn && family.head_name_en
-                && family.head_name_bn !== family.head_name_en && (
-                <p className="mt-0.5 min-w-0 text-xs break-words text-slate-500 dark:text-slate-400">
-                  {family.head_name_bn}
-                </p>
-              )}
-              <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="inline-flex max-w-full items-center rounded-full border border-emerald-200/80 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 capitalize shadow-sm ring-1 ring-emerald-900/[0.02] backdrop-blur-md dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-white/[0.03]">
-                  {statusLabel(family.status)}
-                </span>
-                {family.head_nid && <CopyNid nid={family.head_nid} />}
-                {typeof family.helping?.pmt_score === 'number' && (
-                  <MetaChip label="PMT" value={String(family.helping.pmt_score)} />
-                )}
-                {family.helping?.member_count ? (
-                  <MetaChip label="Members" value={String(family.helping.member_count)} />
-                ) : null}
-                <MetaChip label="Photos" value={String(family.photo_count || 0)} />
-                {family.application_id && (
-                  <span className={`${glassChip} font-mono break-all`}>
-                    Application {family.application_id}
+          <article key={family.id}
+            className={`min-w-0 rounded-[20px] p-4 transition duration-200 hover:border-slate-300/90 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_4px_rgba(15,23,42,0.04),0_20px_40px_-28px_rgba(15,23,42,0.4)] sm:p-5 dark:hover:border-slate-600/80 ${glassSurface}`}>
+            <div className="flex min-w-0 items-start gap-3.5 sm:gap-4">
+              <FamilyThumb id={family.id} photoCount={family.photo_count}
+                cacheKey={`${family.id}:${family.updated_at || ''}`} headers={headers} />
+              <div className="min-w-0 flex-1 pt-0.5">
+                <div className="flex min-w-0 items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="min-w-0 text-[15px] leading-snug font-semibold tracking-[-0.01em] break-words text-slate-900 dark:text-slate-50">
+                      {family.head_name_en || family.head_name_bn || 'Saved family'}
+                    </h3>
+                    {family.head_name_bn && family.head_name_en
+                      && family.head_name_bn !== family.head_name_en && (
+                      <p className="mt-0.5 min-w-0 text-[13px] leading-snug break-words text-slate-500 dark:text-slate-400">
+                        {family.head_name_bn}
+                      </p>
+                    )}
+                  </div>
+                  <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] leading-none font-semibold capitalize ${statusPillClass(family.status)}`}>
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current opacity-70" />
+                    {statusLabel(family.status)}
                   </span>
-                )}
-                {family.family_id && (
-                  <span className={`${glassChip} font-mono break-all`}>
-                    Family {family.family_id}
-                  </span>
-                )}
-                {family.draft_id && (
-                  <span className={`${glassChip} font-mono break-all`}>
-                    Draft {family.draft_id}
-                  </span>
+                </div>
+                {(family.head_nid || family.application_id || family.family_id || family.draft_id) && (
+                  <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                    {family.head_nid && <CopyNid nid={family.head_nid} />}
+                    {family.application_id && (
+                      <span className="min-w-0 font-mono break-all">
+                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Application</span>
+                        {family.application_id}
+                      </span>
+                    )}
+                    {family.family_id && (
+                      <span className="min-w-0 font-mono break-all">
+                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Family</span>
+                        {family.family_id}
+                      </span>
+                    )}
+                    {family.draft_id && (
+                      <span className="min-w-0 font-mono break-all">
+                        <span className="mr-1.5 font-sans text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Draft</span>
+                        {family.draft_id}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
-              {family.label_error && (
-                <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
-                  Label could not be decrypted — tap Profile for exact error
-                </p>
-              )}
-              <SubmittedByMeta family={family} />
             </div>
-            <div className="flex flex-wrap gap-2">
+
+            <dl className="mt-4 grid grid-cols-[0.72fr_1fr_0.78fr_1.35fr] divide-x divide-slate-200/80 border-y border-slate-200/70 py-3 dark:divide-slate-700/60 dark:border-slate-700/60">
+              <SummaryStat label="PMT"
+                value={typeof family.helping?.pmt_score === 'number'
+                  ? String(family.helping.pmt_score) : '—'} />
+              <SummaryStat label="Members"
+                value={family.helping?.member_count
+                  ? String(family.helping.member_count) : '—'} />
+              <SummaryStat label="Photos"
+                value={String(family.photo_count || 0)} />
+              <SummaryStat label="Saved"
+                value={(fmtDate(family.last_saved_at || family.updated_at) || '—').split(',')[0]} />
+            </dl>
+
+            {family.label_error && (
+              <p role="alert" className="mt-3 text-xs font-medium text-red-600 dark:text-red-400">
+                Label could not be decrypted — tap Profile for exact error
+              </p>
+            )}
+            <SubmittedByMeta family={family} />
+
+            <div className="mt-4 grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
               {deviceKey(family) && deviceFilter !== deviceKey(family) && (
-                <button type="button" className={btn} onClick={() => setDeviceFilter(deviceKey(family))}>
+                <button type="button" className={`${btn} col-span-2 sm:mr-auto sm:col-span-1`} onClick={() => setDeviceFilter(deviceKey(family))}>
                   Visit device
                 </button>
               )}
-              <button type="button" className={primaryBtn} disabled={!!busy}
+              <button type="button" className={`${primaryBtn} w-full sm:w-auto`} disabled={!!busy}
                 aria-expanded={profile?.id === family.id && !profileMinimized}
                 onClick={() => {
                   if (profile?.id === family.id) {
@@ -839,11 +876,11 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                     : <ChevronUp className="h-3.5 w-3.5" />)
                   : null}
               </button>
-              <button type="button" className={btn} disabled={!!busy} onClick={() => void downloadJson(family.id)}>
+              <button type="button" className={`${btn} w-full sm:w-auto`} disabled={!!busy} onClick={() => void downloadJson(family.id)}>
                 <FileJson className="h-3.5 w-3.5" /> Download JSON
               </button>
             </div>
-          </div>
+          </article>
         ))}
       </div>
 
@@ -882,7 +919,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                   savedText={fmtDate(profile.last_saved_at || profile.updated_at)}
                   nidNode={profile.head_nid ? <CopyNid nid={profile.head_nid} /> : undefined}
                   footer={(
-                    <div className="mt-4 border-t border-slate-300 pt-1">
+                    <div className="mt-4 border-t border-slate-300 pt-0.5">
                       <SubmittedByMeta family={profile} />
                     </div>
                   )}
