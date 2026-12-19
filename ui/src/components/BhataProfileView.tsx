@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { formatIncome, householdIncome } from './bhata-income.mjs';
 
 /**
  * Saved Family profile rendered like the bhata website profile / official
@@ -158,9 +159,10 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
     || (typeof head.no_of_room === 'number' && head.no_of_room >= 1 && head.no_of_room <= 20
       ? String(head.no_of_room) : '');
 
+  const income = householdIncome(head, members);
   const memberRows = [
     { r: head, relation: 'নিজ (খানাপ্রধান)' },
-    ...members.map((r) => ({
+    ...income.members.map((r) => ({
       r,
       relation: label(REL, r.relationship_id) || pick(r, ['relation', 'relationship', 'relation_name']) || 'সদস্য',
     })),
@@ -206,7 +208,8 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
           ['পেশা', label(PROF, head.livelihood_profession_id ?? head.profession)
             || pick(head, ['profession_alias', 'profession_name'])],
           ['মোবাইল নম্বর', profile.helping?.head_mobile_masked || ''],
-          ['বার্ষিক আয় (টাকা)', txt(head.estimate_annual_income)],
+          ['বার্ষিক আয় (টাকা)', formatIncome(head.estimate_annual_income)],
+          ['মোট বার্ষিক আয় (টাকা)', formatIncome(income.total)],
           ['প্রতিবন্ধী কি না', yesNo(head.is_disabled)],
           ['সামাজিক নিরাপত্তা কর্মসূচির আওতাভুক্ত', yesNo(head.is_ssnp_covered)],
           ['সমাজসেবা অধিদপ্তরের সুবিধাভোগী', yesNo(head.is_dss_training_or_financial_benefit)],
@@ -258,10 +261,10 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
 
       <Section title="পরিবারের সদস্যদের তথ্য">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[560px] border-collapse text-sm">
+          <table className="w-full min-w-[640px] border-collapse text-sm">
             <thead>
               <tr className="bg-[#eef2f7] text-left text-slate-700">
-                {['ক্রমিক', 'নাম', 'সম্পর্ক', 'বয়স', 'শিক্ষা', 'পেশা', 'জন্ম তারিখ'].map((h) => (
+                {['ক্রমিক', 'নাম', 'সম্পর্ক', 'বয়স', 'শিক্ষা', 'পেশা', 'আয় (টাকা)', 'জন্ম তারিখ'].map((h) => (
                   <th key={h} className="border-b border-r border-slate-300 px-2.5 py-1.5 font-semibold last:border-r-0">{h}</th>
                 ))}
               </tr>
@@ -282,11 +285,19 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
                       {label(PROF, r.livelihood_profession_id ?? r.profession)
                         || pick(r, ['profession_alias', 'profession_name']) || '—'}
                     </td>
+                    <td className="border-r border-slate-300 px-2.5 py-1.5 text-right">{formatIncome(r.estimate_annual_income)}</td>
                     <td className="px-2.5 py-1.5">{mDob || '—'}</td>
                   </tr>
                 );
               })}
             </tbody>
+            <tfoot>
+              <tr className="bg-[#eef2f7] font-bold">
+                <td colSpan={6} className="border-r border-slate-300 px-2.5 py-1.5 text-right">মোট বার্ষিক আয় (টাকা)</td>
+                <td className="border-r border-slate-300 px-2.5 py-1.5 text-right">{formatIncome(income.total)}</td>
+                <td className="px-2.5 py-1.5" />
+              </tr>
+            </tfoot>
           </table>
         </div>
       </Section>

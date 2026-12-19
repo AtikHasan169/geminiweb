@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  formatIncome, householdIncome,
+} from '../ui/src/components/bhata-income.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const card = fs.readFileSync(
@@ -165,4 +168,42 @@ test('PMT profile shows room label and full Bangla PMT answers', () => {
   assert.doesNotMatch(view, /\['ঘরের সংখ্যা', txt\(head\.no_of_room\)/);
   assert.match(view, /pmtRows\s*\n\s*\.filter\(\(row\) => row\.qid !== 500\)/);
   assert.match(view, /\[row\.question, row\.answer\]/);
+});
+
+
+test('profile shows every member income and household total once', () => {
+  const head = {
+    nid: '1111111111', dob: '1990-01-01', estimate_annual_income: 0,
+  };
+  const members = [
+    { relationship_id: 159, estimate_annual_income: 70000 },
+    { relationship_id: 161, estimate_annual_income: 0 },
+  ];
+  const income = householdIncome(head, members);
+  assert.deepEqual(income.incomes, [0, 70000, 0]);
+  assert.equal(income.total, 70000);
+  assert.equal(formatIncome(income.total), '70,000');
+  assert.equal(formatIncome(0), '0');
+  assert.equal(formatIncome(undefined), '—');
+
+  // A duplicated self/head row inside family_members is not counted
+  // or displayed a second time.
+  const deduped = householdIncome(head, [
+    { is_self: true, relationship_id: 260, estimate_annual_income: 0 },
+    ...members,
+  ]);
+  assert.equal(deduped.members.length, 2);
+  assert.equal(deduped.total, 70000);
+
+  // Missing member income makes the household total unknown, not 0.
+  assert.equal(householdIncome(head, [
+    { relationship_id: 159 },
+  ]).total, null);
+
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /'আয় \(টাকা\)'/);
+  assert.match(view, /formatIncome\(r\.estimate_annual_income\)/);
+  assert.match(view, /মোট বার্ষিক আয় \(টাকা\)/);
+  assert.match(view, /formatIncome\(income\.total\)/);
 });
