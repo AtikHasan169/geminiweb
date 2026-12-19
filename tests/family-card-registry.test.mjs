@@ -309,6 +309,57 @@ test('admin profile timeout names profile, not list/Auto-Fill', async () => {
   assert.doesNotMatch(profile.payload.error, /Auto-Fill/);
 });
 
+test('admin JSON retries transient store failure, projects blob only, stays full', async () => {
+  const { collection, service } = makeService({ retryDelayMs: 1 });
+  await service.save(saveBody(HEAD_A), DEVICE);
+  const list = await service.adminList({});
+  const id = list.payload.families[0].id;
+  const realFindOne = collection.findOne.bind(collection);
+  let calls = 0;
+  let seenOptions = null;
+  collection.findOne = async (query, options) => {
+    calls += 1;
+    seenOptions = options;
+    if (calls === 1) throw new Error('transient MongoDB failure');
+    return realFindOne(query, options);
+  };
+  const json = await service.adminJson(id);
+  assert.equal(json.status, 200);
+  assert.equal(calls, 2, 'one safe retry for transient store failure');
+  assert.deepEqual(Object.keys(seenOptions.projection).sort(), [
+    '_id', 'blob', 'createdAt', 'deviceId', 'panelVersion',
+    'photoCount', 'status', 'updatedAt',
+  ], 'no hashes/label/thumb blobs in JSON load');
+  assert.ok(seenOptions.maxTimeMS > 0
+    && seenOptions.maxTimeMS < 40_000,
+  'each attempt bounded inside the 40s server budget');
+  const imported = JSON.parse(json.payload.data.toString('utf8'));
+  assert.equal(imported.images.pulled[0].dataUrl, PHOTO,
+    'Download JSON remains full after retry');
+  assert.match(json.payload.fileName, /\.json$/);
+});
+
+test('admin JSON hanging store retries once then exact JSON timeout', async () => {
+  let calls = 0;
+  const hanging = {
+    async createIndex() { return 'idx'; },
+    async findOne() { calls += 1; return new Promise(() => {}); },
+  };
+  const service = createFamilyCardRegistryService({
+    collection: hanging, secret: 'test-registry-secret',
+    adminDocTimeoutMs: 120, retryDelayMs: 1,
+  });
+  const id = `fcfam_${'b'.repeat(64)}`;
+  const json = await service.adminJson(id);
+  assert.equal(calls, 2, 'one retry inside the total budget');
+  assert.equal(json.status, 503);
+  assert.equal(json.payload.code, 'store_timeout');
+  assert.match(json.payload.error,
+    /Saved family JSON timed out on server after 1 seconds/);
+  assert.match(json.payload.error, /MongoDB did not answer/);
+  assert.doesNotMatch(json.payload.error, /Auto-Fill/);
+});
+
 test('admin list timeout is exact 503, never stuck loading', async () => {
   const hanging = {
     async createIndex() { return 'idx'; },

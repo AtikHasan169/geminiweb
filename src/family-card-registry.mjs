@@ -269,6 +269,16 @@ export function createFamilyCardRegistryService(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const adminTimeoutMs = Number.isFinite(options.adminTimeoutMs)
     && options.adminTimeoutMs > 0 ? options.adminTimeoutMs : 12_000;
+  // Profile/photo/JSON load one full encrypted document. The
+  // Admin UI allows 45s for these GETs, so the server budget is
+  // 40s total (one transient retry inside that budget), not the
+  // 12s list bound that timed out Download JSON while the list
+  // itself loaded. Tests may shrink it via adminDocTimeoutMs;
+  // an explicit adminTimeoutMs also shrinks it for timeout tests.
+  const adminDocTimeoutMs = Number.isFinite(options.adminDocTimeoutMs)
+    && options.adminDocTimeoutMs > 0 ? options.adminDocTimeoutMs
+    : (Number.isFinite(options.adminTimeoutMs)
+      && options.adminTimeoutMs > 0 ? options.adminTimeoutMs : 40_000);
   // Panel fetch aborts at 12s and then shows a generic
   // "MongoDB unreachable". Bound check/save server-side well
   // inside that, retry one transient store failure, and return
@@ -375,14 +385,14 @@ export function createFamilyCardRegistryService(options = {}) {
                 new Error(`no answer in ${timeoutMs}ms`));
               resolve(errorResult(503, 'store_timeout',
                 action === 'list'
-                  ? `Saved families timed out after ${Math.ceil(timeoutMs / 1000)} seconds `
+                  ? `Saved families timed out after ${Math.ceil((storeOptions.timeoutLabelMs || timeoutMs) / 1000)} seconds `
                     + '— MongoDB did not answer. Tap Refresh to try again.'
                   : action.startsWith('admin-')
                     ? `Saved family ${action.replace('admin-', '')} timed out `
-                      + `on server after ${Math.ceil(timeoutMs / 1000)} seconds `
+                      + `on server after ${Math.ceil((storeOptions.timeoutLabelMs || timeoutMs) / 1000)} seconds `
                       + '— MongoDB did not answer. Tap Refresh to try again.'
                     : `Family checker ${action} timed out on server after `
-                      + `${Math.ceil(timeoutMs / 1000)} seconds — MongoDB did not `
+                      + `${Math.ceil((storeOptions.timeoutLabelMs || timeoutMs) / 1000)} seconds — MongoDB did not `
                       + 'answer. Press Auto-Fill again to retry.'));
             }, timeoutMs);
           }),
@@ -575,15 +585,36 @@ export function createFamilyCardRegistryService(options = {}) {
     if (!/^fcfam_[a-f0-9]{64}$/.test(String(id || ''))) {
       return { error: validationError('Saved family id is invalid.') };
     }
+    // _id is MongoDB's built-in indexed key; no extra index is
+    // needed for this lookup. Project only the encrypted blob
+    // plus the small metadata profile/JSON views read, never the
+    // lookup hashes, label blob, or thumbnail blob.
+    const attemptTimeoutMs = Math.max(1,
+      Math.floor((adminDocTimeoutMs - 400) / 2));
     return withStore(async (col) => {
       const secrets = requireSecrets();
-      const doc = await col.findOne({ _id: id });
+      const doc = await col.findOne({ _id: id }, {
+        projection: {
+          _id: 1, blob: 1, status: 1, deviceId: 1,
+          panelVersion: 1, updatedAt: 1, createdAt: 1,
+          photoCount: 1,
+        },
+        maxTimeMS: attemptTimeoutMs,
+      });
       if (!doc) {
         return { error: errorResult(404, 'not_found',
           'Saved family not found.') };
       }
       return { doc, payload: decryptPayload(doc, secrets) };
-    }, { timeoutMs: adminTimeoutMs, action: `admin-${actionLabel}` });
+    }, {
+      // Two attempts share the 40s server budget inside the
+      // UI's 45s GET bound; a transient store timeout or
+      // unavailable answer retries once, exact label retained.
+      timeoutMs: attemptTimeoutMs,
+      timeoutLabelMs: adminDocTimeoutMs,
+      action: `admin-${actionLabel}`,
+      retryOnce: true,
+    });
   }
 
   async function check(body) {
