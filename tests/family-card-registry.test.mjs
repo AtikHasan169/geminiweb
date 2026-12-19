@@ -578,3 +578,31 @@ test('application id + PMT score exact visible, preserved on snapshot', async ()
   assert.equal(list.payload.families[0].draft_id, 'draft-1');
   assert.equal(list.payload.families[0].helping.pmt_score, 812);
 });
+
+test('registry indexes are ensured once across fresh collection objects', async () => {
+  const { resetMongoIndexCacheForTests } = await import('../src/mongo.mjs');
+  resetMongoIndexCacheForTests();
+  let createIndexCalls = 0;
+  let collectionObjects = 0;
+  const service = createFamilyCardRegistryService({
+    secret: 'test-registry-secret',
+    getCollection: async () => {
+      collectionObjects += 1;
+      // getMongoCollection returns a fresh object per operation; the
+      // old WeakSet therefore retriggered all four indexes every time.
+      return {
+        namespace: 'gemini_gateway.family_card_families',
+        async createIndex() { createIndexCalls += 1; return 'idx'; },
+        async findOne() { return null; },
+      };
+    },
+  });
+  assert.equal((await service.check({ ...HEAD_A })).status, 200);
+  assert.equal((await service.check({ ...HEAD_A })).status, 200);
+  assert.equal((await service.check({ ...HEAD_B })).status, 200);
+  // Index creation is fire-and-forget; let its promises settle.
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(collectionObjects, 3);
+  assert.equal(createIndexCalls, 4);
+  resetMongoIndexCacheForTests();
+});

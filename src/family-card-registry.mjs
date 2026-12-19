@@ -28,6 +28,7 @@ import {
   cleanEnvValue,
   decryptJsonBlob,
   encryptJsonBlob,
+  ensureMongoIndexesOnce,
   getMongoCollection,
 } from './mongo.mjs';
 
@@ -43,7 +44,6 @@ const STATUS_RANK = { stopped: 0, autofill: 1, consent: 2, 'draft-ready': 3, sub
 const PHOTO_CATEGORIES = ['head', 'other', 'pulled'];
 const MAX_PHOTOS_PER_CATEGORY = 30;
 const MAX_PHOTO_CHARS = 4 * 1024 * 1024;
-const indexedCollections = new WeakSet();
 
 function result(status, payload) { return { status, payload }; }
 function errorResult(status, code, error) {
@@ -344,16 +344,27 @@ export function createFamilyCardRegistryService(options = {}) {
               + 'not configured on the backend.');
       }
       try {
-        if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
-          indexedCollections.add(col);
-          Promise.allSettled([
-            col.createIndex({ headHashes: 1 }),
-            col.createIndex({ draftHashes: 1 }),
-            col.createIndex({ familyHashes: 1 }),
-            col.createIndex({ updatedAt: -1 }),
-          ]).catch(() => {});
+        // Fire-and-forget once per process/collection. The old
+        // WeakSet keyed by Collection object never matched because
+        // getMongoCollection returns a fresh object every call, so
+        // every operation issued four competing createIndex commands.
+        void ensureMongoIndexesOnce(FAMILY_CARD_REGISTRY_COLLECTION, col, [
+          [{ headHashes: 1 }],
+          [{ draftHashes: 1 }],
+          [{ familyHashes: 1 }],
+          [{ updatedAt: -1 }],
+        ]);
+        const operationStartedAt = Date.now();
+        const operationResult = await fn(col);
+        const operationMs = Date.now() - operationStartedAt;
+        if (operationMs >= 2000) {
+          try {
+            console.warn('[family-card-registry] slow store operation', {
+              action, stage: 'operation', ms: operationMs,
+            });
+          } catch { /* logging must never break the response */ }
         }
-        return await fn(col);
+        return operationResult;
       } catch (err) {
         if (err && err.code === 'validation_error') return validationError(err.message);
         if (err && err.code === 'encryption_not_configured') {

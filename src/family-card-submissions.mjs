@@ -18,6 +18,7 @@ import {
   cleanEnvValue,
   decryptJsonBlob,
   encryptJsonBlob,
+  ensureMongoIndexesOnce,
   getMongoCollection,
 } from './mongo.mjs';
 
@@ -60,7 +61,6 @@ const PHOTO_KEY_PARTS = [
   'applicantphoto',
 ];
 
-const indexedCollections = new WeakSet();
 
 function result(status, payload) {
   return { status, payload };
@@ -354,18 +354,14 @@ export function createFamilyCardSubmissionService(options = {}) {
         'Family Card submission store is unavailable (MongoDB is not configured or unreachable).');
     }
     try {
-      if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
-        indexedCollections.add(col);
-        // Best-effort indexes; deterministic _id already enforces dedupe.
-        Promise.allSettled([
-          col.createIndex(
-            { familyId: 1, deviceId: 1, userKeyHash: 1 },
-            { unique: true },
-          ),
-          col.createIndex({ submittedAt: -1 }),
-          col.createIndex({ deviceId: 1, submittedAt: -1 }),
-        ]).catch(() => {});
-      }
+      // Best-effort indexes once per process/collection; deterministic
+      // _id already enforces dedupe. Fresh Collection objects must not
+      // retrigger createIndex on every operation.
+      void ensureMongoIndexesOnce(FAMILY_CARD_SUBMISSION_COLLECTION, col, [
+        [{ familyId: 1, deviceId: 1, userKeyHash: 1 }, { unique: true }],
+        [{ submittedAt: -1 }],
+        [{ deviceId: 1, submittedAt: -1 }],
+      ]);
       return await fn(col);
     } catch (err) {
       if (err && err.code === 'validation_error') return validationError(err.message);

@@ -338,3 +338,43 @@ test('usage file state migrates to MongoDB; no MongoDB keeps file backend', asyn
   assert.equal(fileSnap.storageBackend, 'file');
   assert.equal(fileSnap.mongoConfigured, false);
 });
+
+test('index creation is once across fresh Collection objects and retries after failure', async () => {
+  mongo.resetMongoIndexCacheForTests();
+  let calls = 0;
+  const makeCollection = () => ({
+    namespace: 'gemini_gateway.family_card_families',
+    async createIndex() {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return 'idx';
+    },
+  });
+  const specs = [[{ headHashes: 1 }], [{ updatedAt: -1 }]];
+  const first = mongo.ensureMongoIndexesOnce(
+    'family_card_families', makeCollection(), specs);
+  const concurrent = mongo.ensureMongoIndexesOnce(
+    'family_card_families', makeCollection(), specs);
+  assert.equal(concurrent, first, 'concurrent callers share one promise');
+  assert.equal(await first, true);
+  assert.equal(await mongo.ensureMongoIndexesOnce(
+    'family_card_families', makeCollection(), specs), true);
+  assert.equal(calls, 2, 'two indexes created once, not per operation/object');
+
+  mongo.resetMongoIndexCacheForTests();
+  let attempts = 0;
+  const flaky = () => ({
+    namespace: 'gemini_gateway.flaky',
+    async createIndex() {
+      attempts += 1;
+      if (attempts === 1) throw new Error('transient index failure');
+      return 'idx';
+    },
+  });
+  assert.equal(await mongo.ensureMongoIndexesOnce(
+    'flaky', flaky(), [[{ a: 1 }]]), false);
+  assert.equal(await mongo.ensureMongoIndexesOnce(
+    'flaky', flaky(), [[{ a: 1 }]]), true);
+  assert.equal(attempts, 2, 'failed attempt is forgotten for a later retry');
+  mongo.resetMongoIndexCacheForTests();
+});

@@ -18,7 +18,8 @@
 // (only the hash is received/stored; raw citizen identifiers are ignored).
 import crypto from 'node:crypto';
 import {
-  decryptJsonBlob, encryptJsonBlob, getMongoCollection,
+  decryptJsonBlob, encryptJsonBlob, ensureMongoIndexesOnce,
+  getMongoCollection,
   storageSecretFromEnv, storageSecretsFromEnv,
 } from './mongo.mjs';
 
@@ -53,7 +54,6 @@ const SIDEBAR_FIELDS = [
 ];
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
-const indexedCollections = new WeakSet();
 
 // Live-socket hooks (device-socket.mjs hub, wired in server.mjs):
 // onChange(evt) mirrors device writes to Admin/panel sockets;
@@ -430,11 +430,11 @@ export function createDeviceService(options = {}) {
     }
     if (!col) return storeUnavailable();
     try {
-      if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
-        indexedCollections.add(col);
-        // Lookup by key hash; a failed index build must not block use.
-        col.createIndex({ keyHash: 1 }, { unique: true }).catch(() => {});
-      }
+      // Lookup by key hash; ensure the index once per process/
+      // collection, without blocking use on a failed index build.
+      void ensureMongoIndexesOnce(DEVICE_COLLECTION, col, [
+        [{ keyHash: 1 }, { unique: true }],
+      ]);
       return await fn(col);
     } catch {
       return storeUnavailable();

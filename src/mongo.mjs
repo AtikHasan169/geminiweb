@@ -220,7 +220,61 @@ export async function getMongoClient(env = process.env, options = {}) {
 export async function getMongoCollection(collectionName, env = process.env, options = {}) {
   const resolved = await getMongoClient(env, options);
   if (!resolved) return null;
+  // The driver returns a fresh Collection object on every call, so
+  // callers must not key "indexes ensured" state by object identity.
   return resolved.db.collection(collectionName);
+}
+
+// Index creation is once per process + collection identity. Concurrent
+// callers share the same in-flight promise; normal operations do not
+// await it. A failed attempt is forgotten after it settles so a later
+// operation can retry, without concurrent callers stampeding MongoDB
+// with duplicate createIndex commands on every request.
+const mongoIndexPromises = new Map();
+
+function mongoIndexIdentity(key, collection) {
+  const namespace = collection && (
+    collection.namespace
+    || (collection.s && collection.s.namespace)
+    || [collection.dbName || (collection.s && collection.s.dbName),
+      collection.collectionName || (collection.s && collection.s.name)]
+      .filter(Boolean).join('.')
+  );
+  return `${String(key)}|${String(namespace || '')}`;
+}
+
+export function ensureMongoIndexesOnce(key, collection, specs) {
+  if (!collection || typeof collection.createIndex !== 'function'
+    || !Array.isArray(specs) || !specs.length) {
+    return Promise.resolve(false);
+  }
+  const identity = mongoIndexIdentity(key, collection);
+  const existing = mongoIndexPromises.get(identity);
+  if (existing) return existing;
+
+  const pending = (async () => {
+    const settled = await Promise.allSettled(specs.map((spec) => {
+      const [indexKey, indexOptions] = Array.isArray(spec)
+        ? spec : [spec && spec.key, spec && spec.options];
+      return collection.createIndex(indexKey, indexOptions);
+    }));
+    return settled.every((item) => item.status === 'fulfilled');
+  })();
+  mongoIndexPromises.set(identity, pending);
+  pending.then((ok) => {
+    if (!ok && mongoIndexPromises.get(identity) === pending) {
+      mongoIndexPromises.delete(identity);
+    }
+  }, () => {
+    if (mongoIndexPromises.get(identity) === pending) {
+      mongoIndexPromises.delete(identity);
+    }
+  });
+  return pending;
+}
+
+export function resetMongoIndexCacheForTests() {
+  mongoIndexPromises.clear();
 }
 
 export async function resetMongoClientCache() {
