@@ -23,6 +23,7 @@ import {
   calculateFamilyPmtScore,
   familyPmtBreakdown,
   familyPmtDisplayRows,
+  PMT_CALCULATION_VERSION,
 } from './family-card-pmt.mjs';
 import { sanitizeSubmissionValue } from './family-card-submissions.mjs';
 import {
@@ -186,6 +187,15 @@ function derivePmtScore(payload) {
   const provided = providedPmtScore(payload);
   return provided !== null ? provided : calculateFamilyPmtScore(fam);
 }
+function pmtLabelInfo(payload) {
+  const breakdown = derivePmtBreakdown(payload);
+  return {
+    pmt_score: breakdown.score,
+    pmt_source: breakdown.source,
+    pmt_missing: breakdown.complete ? []
+      : breakdown.missing.map((m) => ({ qid: m.qid, question: m.question })),
+  };
+}
 function derivePmtBreakdown(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
   return familyPmtBreakdown(fam, providedPmtScore(payload));
@@ -193,17 +203,18 @@ function derivePmtBreakdown(payload) {
 function helping466(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
   const head = isPlainObject(fam.head) ? fam.head : {};
-  const members = Array.isArray(fam.family_members) ? fam.family_members : [];
+  const members = Array.isArray(fam.family_members) ? fam.family_members
+    : (Array.isArray(fam.familyMembers) ? fam.familyMembers
+      : (Array.isArray(fam.members) ? fam.members : []));
   const text = (v) => (typeof v === 'string' || typeof v === 'number'
     ? String(v).slice(0, 120) : '');
-  const score = derivePmtScore(payload);
   return {
     member_count: members.length + (Object.keys(head).length ? 1 : 0),
     ward_no: text(fam.ward_no || head.ward_no),
     village: text(fam.village || fam.gram || head.village || head.gram),
     post_code: text(fam.post_code || head.post_code),
     head_mobile_masked: maskMobile466(head.mobile || fam.mobile) || '',
-    pmt_score: score,
+    ...pmtLabelInfo(payload),
   };
 }
 
@@ -455,9 +466,10 @@ export function createFamilyCardRegistryService(options = {}) {
       family_id: payload ? (payload.family_id || '') : '',
       application_id: payload ? deriveApplicationId(payload) : '',
       ids_checked: true,
-      // Lets legacy labels self-heal once for calculated PMT
-      // score without decrypting full payloads on every list.
-      pmt_score_checked: true,
+      // Versioned: a label whose PMT score is null is rechecked
+      // once when the calculation learns new payload shapes.
+      // The old boolean marked null scores checked forever.
+      pmt_score_checked: PMT_CALCULATION_VERSION,
       // Head NID lives only inside this encrypted label (and the
       // encrypted full payload); Admin list/profile may show it,
       // plaintext storage/logs never carry it.
@@ -504,6 +516,14 @@ export function createFamilyCardRegistryService(options = {}) {
         ...(payload.family ? helping466(payload) : {}),
         pmt_score: derivePmtScore(payload)
           ?? (payload.helping ? payload.helping.pmt_score ?? null : null),
+        pmt_source: payload.family
+          ? derivePmtBreakdown(payload).source
+          : (payload.helping?.pmt_source
+            ?? (payload.helping?.pmt_score != null ? 'server' : 'incomplete')),
+        pmt_missing: payload.family
+          ? pmtLabelInfo(payload).pmt_missing
+          : (Array.isArray(payload.helping?.pmt_missing)
+            ? payload.helping.pmt_missing : []),
       } : null,
       photo_count: doc.photoCount || 0,
     };
@@ -892,34 +912,68 @@ export function createFamilyCardRegistryService(options = {}) {
           ? col.countDocuments({}).catch(() => null)
           : Promise.resolve(null),
       ]);
-      // Rows decrypt in parallel; a legacy row that still needs
-      // the full blob (no label / label without head NID)
-      // self-heals its small encrypted label once, so every
-      // later list load is label-only and fast.
-      const families = await Promise.all(docs.map(async (doc) => {
+      // Rows decrypt in small batches. A legacy row, or a row
+      // whose label PMT score is null from an older calculation
+      // version, self-heals its small encrypted label once from
+      // the full payload. Bounded per list load (20 full blobs,
+      // 4 at a time) so a page of stale labels cannot stampede
+      // MongoDB; remaining rows say exact pending and heal on
+      // the next Refresh. A healed incomplete row stores its
+      // exact missing PMT questions and is not rechecked until
+      // the calculation version changes or the family is saved.
+      let fullBlobBudget = 20;
+      const loadRow = async (doc) => {
         let payload = null;
         let labelError = false;
         try {
           if (doc.labelBlob) {
             payload = decryptBlob(doc.labelBlob, secrets);
           }
-          if (!payload || !payload.head_nid || !payload.ids_checked
-            || !payload.pmt_score_checked) {
-            const legacy = doc.blob ? doc : await col.findOne(
-              { _id: doc._id }, { projection: { blob: 1 } });
-            if (!legacy || !legacy.blob) {
+          const labelScore = payload && payload.helping
+            ? payload.helping.pmt_score : null;
+          const stalePmtLabel = !!payload
+            && (labelScore === null || labelScore === undefined)
+            && Number(payload.pmt_score_checked || 0)
+              < PMT_CALCULATION_VERSION;
+          const needsFull = !payload || !payload.head_nid
+            || !payload.ids_checked || stalePmtLabel;
+          if (needsFull) {
+            if (fullBlobBudget <= 0) {
               if (!payload) throw new Error('missing blob');
+              payload = { ...payload,
+                helping: { ...(payload.helping || {}),
+                  pmt_score: null, pmt_source: 'incomplete',
+                  pmt_missing: [{ qid: 0,
+                    question: 'PMT হিসাব যাচাই বাকি — Refresh করুন' }] } };
             } else {
-              const full = decryptPayload(legacy, secrets);
-              payload = labelPayload(full);
-              try {
-                await col.updateOne({ _id: doc._id }, {
-                  $set: {
-                    labelBlob: encryptJsonBlob(
-                      labelPayload(full), secrets[0]),
-                  },
-                });
-              } catch { /* next save rewrites the label */ }
+              fullBlobBudget -= 1;
+              const legacy = doc.blob ? doc : await col.findOne(
+                { _id: doc._id }, { projection: { blob: 1 } });
+              if (!legacy || !legacy.blob) {
+                if (!payload) throw new Error('missing blob');
+              } else {
+                const full = decryptPayload(legacy, secrets);
+                const healed = labelPayload(full);
+                if (payload) {
+                  // Preserve label metadata a full-payload label
+                  // rebuild could blank (submitted-by/dates).
+                  for (const key of ['submitted_by', 'submitted_at',
+                    'first_saved_at', 'head_nid', 'head_name_bn',
+                    'head_name_en']) {
+                    if (!healed[key] && payload[key]) {
+                      healed[key] = payload[key];
+                    }
+                  }
+                }
+                payload = healed;
+                try {
+                  await col.updateOne({ _id: doc._id }, {
+                    $set: {
+                      labelBlob: encryptJsonBlob(healed, secrets[0]),
+                    },
+                  });
+                } catch { /* next save rewrites the label */ }
+              }
             }
           }
         } catch {
@@ -933,7 +987,12 @@ export function createFamilyCardRegistryService(options = {}) {
           device_id: doc.deviceId || null,
           ...(labelError ? { label_error: true } : {}),
         };
-      }));
+      };
+      const families = [];
+      for (let i = 0; i < docs.length; i += 4) {
+        families.push(...await Promise.all(
+          docs.slice(i, i + 4).map(loadRow)));
+      }
       return result(200, {
         ok: true, limit: limitRaw, offset: offsetRaw,
         count: typeof total === 'number' ? total : families.length,

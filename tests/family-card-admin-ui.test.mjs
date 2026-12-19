@@ -245,6 +245,11 @@ test('PMT profile shows room label, full answers, transparent math', () => {
   // Incomplete: exact missing, no invented math.
   assert.match(view, /PMT হিসাব অসম্পূর্ণ/);
   assert.match(view, /pmtBreakdown\.missing\.map/);
+  const card = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/FamilyCardAdminCard.tsx'), 'utf8');
+  assert.match(card, /pmt_missing\?:/);
+  assert.match(card, /PMT হিসাব অসম্পূর্ণ — সংরক্ষিত উত্তর নেই/);
+  assert.match(card, /family\.helping\.pmt_missing\.map/);
 });
 
 

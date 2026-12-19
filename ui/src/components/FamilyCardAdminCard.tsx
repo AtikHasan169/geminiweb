@@ -23,6 +23,8 @@ interface Helping {
   post_code?: string;
   head_mobile_masked?: string;
   pmt_score?: number | null;
+  pmt_source?: 'server' | 'calculated' | 'incomplete' | string;
+  pmt_missing?: { qid: number; question: string }[];
 }
 interface SavedFamilyMeta {
   id: string;
@@ -364,11 +366,13 @@ function statusPillClass(status?: string): string {
   return 'border-slate-200/90 bg-slate-50/80 text-slate-600 dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-300';
 }
 
-function SummaryStat({ label, value }: { label: string; value: string }) {
+function SummaryStat({ label, value, title }: {
+  label: string; value: string; title?: string;
+}) {
   return (
     <div className="min-w-0 px-2.5 first:pl-0 sm:px-4 sm:first:pl-0">
       <dt className={metaLabel}>{label}</dt>
-      <dd className="mt-0.5 truncate text-sm font-semibold tracking-tight text-slate-800 tabular-nums dark:text-slate-100">
+      <dd title={title} className="mt-0.5 truncate text-sm font-semibold tracking-tight text-slate-800 tabular-nums dark:text-slate-100">
         {value}
       </dd>
     </div>
@@ -829,6 +833,12 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
 
             <dl className="mt-4 grid grid-cols-[0.72fr_1fr_0.78fr_1.35fr] divide-x divide-slate-200/80 border-y border-slate-200/70 py-3 dark:divide-slate-700/60 dark:border-slate-700/60">
               <SummaryStat label="PMT"
+                title={typeof family.helping?.pmt_score === 'number'
+                  ? (family.helping.pmt_source === 'server'
+                    ? 'Server PMT score' : 'Calculated PMT score')
+                  : (family.helping?.pmt_missing?.length
+                    ? `PMT incomplete — missing: ${family.helping.pmt_missing.map((m) => m.question).join('; ')}`
+                    : 'PMT score not saved')}
                 value={typeof family.helping?.pmt_score === 'number'
                   ? String(family.helping.pmt_score) : '—'} />
               <SummaryStat label="Members"
@@ -840,6 +850,13 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 value={(fmtDate(family.last_saved_at || family.updated_at) || '—').split(',')[0]} />
             </dl>
 
+            {typeof family.helping?.pmt_score !== 'number'
+              && !!family.helping?.pmt_missing?.length && (
+              <p className="mt-3 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                PMT হিসাব অসম্পূর্ণ — সংরক্ষিত উত্তর নেই:{' '}
+                {family.helping.pmt_missing.map((m) => m.question).join(' · ')}
+              </p>
+            )}
             {family.label_error && (
               <p role="alert" className="mt-3 text-xs font-medium text-red-600 dark:text-red-400">
                 Label could not be decrypted — tap Profile for exact error

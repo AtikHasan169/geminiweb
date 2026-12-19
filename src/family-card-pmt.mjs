@@ -30,44 +30,147 @@ const PICK_DEFAULTS = {
 const ASSET_DEFAULT_IDS = [559, 563, 435, 591];
 const AGRICULTURE_IDS = new Set([151, 210]);
 const LABOUR_IDS = new Set([109, 150, 214, 215, 216, 217, 218, 219, 221]);
+// Legacy panel home_combo index -> floor/wall/roof option IDs.
+const HOME_COMBOS = [
+  { floor: 539, wall: 340, roof: 396 },
+  { floor: 539, wall: 338, roof: 396 },
+  { floor: 539, wall: 341, roof: 396 },
+  { floor: 537, wall: 338, roof: 396 },
+  { floor: 537, wall: 341, roof: 396 },
+  { floor: 537, wall: 341, roof: 398 },
+];
+export const PMT_CALCULATION_VERSION = 2;
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
-function ageYears(person) {
-  const dob = String((person && (person.dob || person.date_of_birth)) || '').trim();
-  const m = dob.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-  if (m) {
-    const now = new Date();
-    let age = now.getFullYear() - Number(m[1]);
-    if (now.getMonth() + 1 < Number(m[2])
-      || (now.getMonth() + 1 === Number(m[2]) && now.getDate() < Number(m[3]))) age -= 1;
-    return age >= 0 && age < 130 ? age : null;
+function banglaDigits(v) {
+  return String(v ?? '').replace(/[০-৯]/g,
+    (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d));
+}
+function numericValue(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (isPlainObject(v)) {
+    return numericValue(v.id ?? v.value_id ?? v.value
+      ?? v.option_id ?? v.sub_variable_id);
   }
-  const age = Number(person && person.age);
-  return Number.isFinite(age) && age >= 0 && age < 130 ? Math.floor(age) : null;
+  const text = banglaDigits(v).trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
+}
+function truthyFlag(v) {
+  if (v === true) return true;
+  const n = numericValue(v);
+  if (n !== null) return n === 1;
+  return /^(?:yes|y|true|হ্যা|হ্যাঁ)$/i.test(String(v ?? '').trim());
+}
+function dobParts(v) {
+  const raw = banglaDigits(v).trim()
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\s+/g, '');
+  let m = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+  m = raw.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (m) return { y: Number(m[3]), m: Number(m[2]), d: Number(m[1]) };
+  return null;
+}
+function dobKey(v) {
+  const p = dobParts(v);
+  return p ? `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}` : '';
+}
+function ageYears(person) {
+  const p = dobParts(person && (person.dob || person.date_of_birth
+    || person.dateOfBirth || person.birth_date));
+  if (p && p.y >= 1900 && p.m >= 1 && p.m <= 12 && p.d >= 1 && p.d <= 31) {
+    const now = new Date();
+    let age = now.getFullYear() - p.y;
+    if (now.getMonth() + 1 < p.m
+      || (now.getMonth() + 1 === p.m && now.getDate() < p.d)) age -= 1;
+    if (age >= 0 && age < 130) return age;
+  }
+  const age = numericValue(person && person.age);
+  return age !== null && age >= 0 && age < 130 ? Math.floor(age) : null;
+}
+function answerIds(raw) {
+  if (raw === undefined || raw === null || raw === false || raw === '') return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  return [...new Set(list.map((v) => numericValue(isPlainObject(v)
+    ? (v.id ?? v.sub_variable_id ?? v.subVariableId ?? v.option_id
+      ?? v.optionId ?? v.value_id ?? v.value)
+    : v)).filter((n) => n !== null && n > 0))];
 }
 function pulledIds(pulled, qid) {
   if (!Array.isArray(pulled)) return undefined;
-  const entry = pulled.find((e) => e && Number(e.variable_id ?? e.question_id ?? e.id) === qid);
-  const answers = entry && (entry.answers || entry.sub_variables || entry.children);
-  if (!Array.isArray(answers) || !answers.length) return undefined;
-  const ids = answers.map((a) => Number(isPlainObject(a) ? (a.id ?? a.value) : a))
-    .filter((n) => Number.isFinite(n) && n > 0);
+  const entry = pulled.find((e) => e && numericValue(
+    e.variable_id ?? e.question_id ?? e.pmt_variable_id
+      ?? e.variableId ?? e.questionId ?? e.id) === qid);
+  if (!entry) return undefined;
+  const answers = entry.answers ?? entry.sub_variables
+    ?? entry.subvariables ?? entry.subVariables ?? entry.children
+    ?? entry.selected_options ?? entry.selectedOptions
+    ?? entry.option_ids ?? entry.optionIds ?? entry.value
+    ?? entry.answer_id ?? entry.answerId;
+  const ids = answerIds(answers);
   return ids.length ? ids : undefined;
+}
+function pmtMapIds(map, qid) {
+  if (!isPlainObject(map)) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(map, qid)
+      && !Object.prototype.hasOwnProperty.call(map, String(qid))) {
+    return undefined;
+  }
+  return answerIds(map[qid] ?? map[String(qid)]);
+}
+function firstPlainObject(...values) {
+  return values.find(isPlainObject) || {};
+}
+function firstArray(...values) {
+  return values.find(Array.isArray) || [];
+}
+function personIdentity(person) {
+  if (!isPlainObject(person)) return '';
+  const id = banglaDigits(person.nid ?? person.nid_or_brn
+    ?? person.verification_number ?? person.brn_id ?? '')
+    .replace(/\D+/g, '');
+  const dob = dobKey(person.dob ?? person.date_of_birth
+    ?? person.dateOfBirth ?? person.birth_date);
+  return id && dob ? `${id}|${dob}` : '';
 }
 
 export function familyPmtSelection(family) {
   const fam = isPlainObject(family) ? family : {};
-  const head = isPlainObject(fam.head) ? fam.head : null;
-  const members = Array.isArray(fam.family_members)
-    ? fam.family_members.filter(isPlainObject) : [];
-  const defs = isPlainObject(fam.form_defaults) ? fam.form_defaults : {};
-  const overrides = isPlainObject(defs.pmt) ? defs.pmt : {};
-  const corrections = isPlainObject(fam.corrections) && isPlainObject(fam.corrections.head)
-    ? fam.corrections.head : {};
-  const correctionPmt = isPlainObject(corrections.pmt) ? corrections.pmt : {};
-  const pulled = head && Array.isArray(head.pmt_answers) ? head.pmt_answers : [];
+  const head = [fam.head, fam.applicant, fam.beneficiary,
+    fam.self_member, fam.selfMember].find(isPlainObject)
+    || (fam.head === undefined && (fam.nid || fam.nid_or_brn
+      || fam.verification_number) ? fam : null);
+  const rawMembers = firstArray(fam.family_members, fam.familyMembers,
+    fam.members, head && head.family_members, head && head.members)
+    .filter(isPlainObject);
+  const headIdentity = personIdentity(head);
+  const members = rawMembers.filter((m) => {
+    const rel = numericValue(m.relationship_id ?? m.relation_id
+      ?? m.relationshipId ?? m.relationId);
+    if (rel === 260 || truthyFlag(m.is_self ?? m.isSelf ?? m.self)
+      || /^(?:self|head|head\/self)$/i.test(String(m.relation || '').trim())) {
+      return false;
+    }
+    const identity = personIdentity(m);
+    return !(headIdentity && identity && identity === headIdentity);
+  });
+  const defs = firstPlainObject(fam.form_defaults, fam.formDefaults,
+    fam.defaults, head && head.form_defaults);
+  const overrideMaps = [defs.pmt, fam.pmt, head && head.pmt,
+    fam.application_pmt, fam.pmt_values].filter(isPlainObject);
+  const corrections = firstPlainObject(
+    isPlainObject(fam.corrections) ? fam.corrections.head : null,
+    isPlainObject(fam.corrections) ? fam.corrections.applicant : null);
+  const correctionPmt = isPlainObject(corrections.pmt)
+    ? corrections.pmt : {};
+  const pulled = firstArray(head && head.pmt_answers,
+    fam.pmt_answers, fam.application_pmt, fam.pmt_values,
+    defs.pmt_answers, head && head.application_pmt);
   const selected = {};
   if (!head) {
     return {
@@ -76,12 +179,7 @@ export function familyPmtSelection(family) {
     };
   }
 
-  const idsOf = (raw) => {
-    if (raw === undefined || raw === null || raw === false || raw === '') return [];
-    return [...new Set((Array.isArray(raw) ? raw : [raw])
-      .map((v) => Number(isPlainObject(v) ? (v.id ?? v.value) : v))
-      .filter((n) => Number.isFinite(n) && n > 0))];
-  };
+  const idsOf = answerIds;
   const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const set = (qid, raw, allowEmpty = false) => {
     let ids = idsOf(raw);
@@ -92,8 +190,9 @@ export function familyPmtSelection(family) {
     return ok;
   };
   const source = (qid, headKey) => {
-    if (has(correctionPmt, qid) || has(correctionPmt, String(qid))) {
-      return { present: true, explicit: true, ids: idsOf(correctionPmt[qid] ?? correctionPmt[String(qid)]) };
+    const correctionIds = pmtMapIds(correctionPmt, qid);
+    if (correctionIds !== undefined) {
+      return { present: true, explicit: true, ids: correctionIds };
     }
     if (headKey && head[headKey] !== undefined && head[headKey] !== null
       && String(head[headKey]).trim() !== '') {
@@ -102,8 +201,11 @@ export function familyPmtSelection(family) {
     if (headKey && has(corrections, headKey)) {
       return { present: true, explicit: true, ids: idsOf(corrections[headKey]) };
     }
-    if (has(overrides, qid) || has(overrides, String(qid))) {
-      return { present: true, explicit: true, ids: idsOf(overrides[qid] ?? overrides[String(qid)]) };
+    for (const map of overrideMaps) {
+      const ids = pmtMapIds(map, qid);
+      if (ids !== undefined) {
+        return { present: true, explicit: true, ids };
+      }
     }
     const ids = pulledIds(pulled, qid);
     if (ids && ids.length) return { present: true, explicit: false, ids };
@@ -127,25 +229,28 @@ export function familyPmtSelection(family) {
   };
 
   const ethnic = defs.is_ethnic ?? head.is_ethnic ?? 0;
-  pickDerived(576, [Number(ethnic) === 1 ? 577 : 578]);
-  const area = Number(defs.area_type_id ?? head.area_type_id ?? 1);
+  pickDerived(576, [truthyFlag(ethnic) ? 577 : 578]);
+  const area = numericValue(defs.area_type_id ?? defs.areaTypeId
+    ?? head.area_type_id ?? head.areaTypeId ?? 1);
   pickDerived(530, [area === 2 ? 532 : (area === 3 ? 531 : 534)]);
 
-  const householdSize = Array.isArray(fam.family_members)
+  const declaredHousehold = numericValue(defs.total_members
+    ?? defs.totalMembers ?? fam.total_members ?? fam.household_size
+    ?? fam.householdSize ?? head.household_size);
+  const householdSize = rawMembers.length
     ? 1 + members.length
-    : Math.max(1, Math.floor(Number(defs.total_members) || 1));
+    : Math.max(1, Math.floor(declaredHousehold || 1));
   set(1, [COUNT_OPTION[1][Math.min(10, householdSize)]]);
 
-  if (defs.children_under_18 !== undefined && defs.children_under_18 !== null
-    && String(defs.children_under_18).trim() !== ''
-    && Number.isFinite(Number(defs.children_under_18))
-    && Number(defs.children_under_18) >= 0) {
-    set(7, [COUNT_OPTION[7][Math.min(7, Math.floor(Number(defs.children_under_18)))]]);
+  const declaredChildren = numericValue(defs.children_under_18
+    ?? defs.childrenUnder18 ?? fam.children_under_18);
+  if (declaredChildren !== null && declaredChildren >= 0) {
+    set(7, [COUNT_OPTION[7][Math.min(7, Math.floor(declaredChildren))]]);
   } else {
     const kids = [head, ...members].filter((person) => {
       const age = ageYears(person);
-      const marital = Number(person.maritial_status_id
-        ?? person.marital_status_id ?? person.marital_status ?? 0);
+      const marital = numericValue(person.maritial_status_id
+        ?? person.marital_status_id ?? person.marital_status) || 0;
       const marriedMinor = age !== null && age < 18
         && (marital === 101 || ['Husband', 'Wife', 'Daughter-in-law', 'Son-in-law']
           .includes(person.relation));
@@ -162,15 +267,17 @@ export function familyPmtSelection(family) {
     193: 1, 90: 1, 91: 1, 92: 2, 93: 2, 194: 2, 195: 2,
     196: 2, 197: 2, 198: 2, 199: 0, 94: 0,
   };
-  const headBand = eduBand[Number(head.education_status_id
-    ?? corrections.education_status_id)];
+  const headBand = eduBand[numericValue(head.education_status_id
+    ?? head.educationStatusId ?? corrections.education_status_id)];
   pickDerived(14, headBand === undefined ? []
     : [{ illit: 385, 0: 382, 1: 383, 2: 384 }[headBand]]);
-  const spouse = members.find((m) => m.relation === 'Husband' || m.relation === 'Wife'
-    || [159, 186].includes(Number(m.relationship_id ?? m.relation_id ?? 0)));
+  const spouse = members.find((m) => /^(?:husband|wife)$/i
+      .test(String(m.relation || m.relationship || '').trim())
+    || [159, 186].includes(numericValue(m.relationship_id
+      ?? m.relation_id ?? m.relationshipId ?? m.relationId) || 0));
   if (!spouse) pickDerived(18, [604]);
   else {
-    const spouseBand = eduBand[Number(spouse.education_status_id)];
+    const spouseBand = eduBand[numericValue(spouse.education_status_id ?? spouse.educationStatusId)];
     pickDerived(18, spouseBand === undefined ? []
       : [{ illit: 412, 0: 409, 1: 410, 2: 411 }[spouseBand]]);
   }
@@ -185,8 +292,8 @@ export function familyPmtSelection(family) {
   pickGeneric(25, 'pmt_land', PICK_DEFAULTS.land);
   pickGeneric(595, 'pmt_diesel', PICK_DEFAULTS.diesel);
 
-  const abroadAny = members.some((m) => Number(m.is_abroad) === 1);
-  if (abroadAny || head.abroad_derived_from_members === true) {
+  const abroadAny = members.some((m) => truthyFlag(m.is_abroad ?? m.isAbroad ?? m.abroad));
+  if (abroadAny || truthyFlag(head.abroad_derived_from_members)) {
     const src = source(29, 'pmt_remittance');
     if (!(src.present && src.explicit && !src.ids.length)) {
       set(29, [abroadAny ? 275 : 276]);
@@ -196,12 +303,29 @@ export function familyPmtSelection(family) {
   pickManual(536, 'pmt_floor');
   pickManual(30, 'pmt_wall');
   pickManual(393, 'pmt_roof');
+  const homeCombo = HOME_COMBOS[numericValue(
+    head.home_combo ?? fam.home_combo ?? defs.home_combo)];
+  if (homeCombo) {
+    if (!selected[536]) set(536, [homeCombo.floor]);
+    if (!selected[30]) set(30, [homeCombo.wall]);
+    if (!selected[393]) set(393, [homeCombo.roof]);
+  }
   pickManual(500, 'no_of_room');
+  if (!selected[500]) {
+    // Room count may be saved only as its Bangla/English label
+    // (no_of_room_name) or as a count on the family/defaults.
+    const roomLabel = numericValue(head.no_of_room_name
+      ?? head.noOfRoomName ?? fam.no_of_room ?? fam.noOfRoom
+      ?? defs.no_of_room ?? defs.rooms ?? fam.rooms);
+    if (roomLabel !== null && roomLabel >= 1 && roomLabel <= 20) {
+      set(500, [500 + Math.floor(roomLabel)]);
+    }
+  }
 
   const professionIds = [head, ...members].flatMap((person) => [
-    person.profession, person.livelihood_profession_id,
-  ].filter((v) => v !== undefined && v !== null && String(v).trim() !== ''
-    && Number.isFinite(Number(v))).map(Number));
+    person.profession, person.profession_id,
+    person.livelihood_profession_id, person.livelihoodProfessionId,
+  ].map(numericValue).filter((n) => n !== null));
   if (professionIds.some((id) => AGRICULTURE_IDS.has(id))) set(22, [402]);
   else {
     const src = source(22, 'pmt_occupation');
@@ -220,7 +344,7 @@ export function familyPmtSelection(family) {
   } else if (!lpg.explicit && fuel !== 556) set(579, [PICK_DEFAULTS.lpg]);
 
   const assets = source(47, 'pmt_assets');
-  if (head.pmt_assets_explicit === true && Array.isArray(head.pmt_assets)
+  if (truthyFlag(head.pmt_assets_explicit) && Array.isArray(head.pmt_assets)
     && !assets.explicit) {
     set(47, head.pmt_assets, true);
   } else if (assets.present) {

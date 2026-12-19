@@ -7,6 +7,7 @@ import {
   familyPmtDisplayRows,
 } from '../src/family-card-pmt.mjs';
 import { createFamilyCardRegistryService } from '../src/family-card-registry.mjs';
+import { encryptJsonBlob } from '../src/mongo.mjs';
 
 function sampleFamily() {
   return {
@@ -197,4 +198,143 @@ test('registry calculates missing score, preserves provided score, returns PMT r
   assert.equal(profile.payload.profile.pmt_breakdown.calculated_score, 826);
   assert.equal(
     profile.payload.profile.pmt_breakdown.calculated_matches_server, false);
+});
+
+test('PMT calculation accepts real panel payload shape variants', () => {
+  const panelShape = sampleFamily();
+  panelShape.head.dob = '15-03[Mar]-1965';
+  delete panelShape.head.age;
+  panelShape.head.no_of_room = '';
+  panelShape.head.no_of_room_name = '২';
+  panelShape.head.pmt_floor = '537';
+  panelShape.head.pmt_wall = { id: '338' };
+  panelShape.head.pmt_roof = [396];
+  panelShape.family_members[0].dob = '20-08[Aug]-1971';
+  delete panelShape.family_members[0].age;
+  panelShape.family_members[1].dob = '13/08/2009';
+  delete panelShape.family_members[1].age;
+  delete panelShape.form_defaults.children_under_18;
+  delete panelShape.form_defaults.pmt[500];
+  assert.equal(calculateFamilyPmtScore(panelShape), 826);
+
+  const aliasShape = sampleFamily();
+  aliasShape.members = [
+    { relation: 'Self', relationship_id: 260, age: 61 },
+    ...aliasShape.family_members,
+  ];
+  delete aliasShape.family_members;
+  aliasShape.formDefaults = aliasShape.form_defaults;
+  delete aliasShape.form_defaults;
+  delete aliasShape.head.pmt_floor;
+  delete aliasShape.head.pmt_wall;
+  delete aliasShape.head.pmt_roof;
+  delete aliasShape.formDefaults.pmt[536];
+  delete aliasShape.formDefaults.pmt[30];
+  delete aliasShape.formDefaults.pmt[393];
+  aliasShape.head.home_combo = '3';
+  aliasShape.head.education_status_id = '190';
+  aliasShape.members[1].education_status_id = { id: 190 };
+  aliasShape.head.pmt_occupation = { value_id: '402' };
+  assert.equal(calculateFamilyPmtScore(aliasShape), 826);
+  assert.equal(familyPmtBreakdown(aliasShape).household_size, 3);
+
+  const pulledShape = sampleFamily();
+  delete pulledShape.head.pmt_floor;
+  delete pulledShape.head.pmt_wall;
+  delete pulledShape.head.pmt_roof;
+  delete pulledShape.head.no_of_room;
+  delete pulledShape.head.no_of_room_name;
+  delete pulledShape.form_defaults.pmt;
+  pulledShape.application_pmt = [
+    { variable_id: '536', sub_variables: [{ sub_variable_id: '537' }] },
+    { question_id: 30, answers: [{ option_id: 338 }] },
+    { pmt_variable_id: 393, selected_options: [{ value_id: 396 }] },
+    { id: 500, value: { id: 502 } },
+  ];
+  assert.equal(calculateFamilyPmtScore(pulledShape), 826);
+});
+
+test('list backfills stale null PMT label once and names incomplete missing', async () => {
+  const collection = new FakeCollection();
+  const service = createFamilyCardRegistryService({
+    collection, secret: 'test-pmt-secret',
+  });
+  const actor = { type: 'device', id: 'device-pmt-backfill' };
+  await service.save({
+    head_nid: '19651234567890123', head_dob: '1965-01-01',
+    status: 'autofill', family: sampleFamily(), result: { score: null },
+  }, actor);
+  const doc = [...collection.docs.values()][0];
+  doc.labelBlob = encryptJsonBlob({
+    head_nid: '19651234567890123', ids_checked: true,
+    pmt_score_checked: true,
+    helping: { member_count: 3, pmt_score: null },
+    submitted_by: { device_assigned_name: 'KeepMe' },
+  }, 'test-pmt-secret');
+  let blobReads = 0;
+  const originalUpdateOne = collection.updateOne.bind(collection);
+  collection.updateOne = async (query, update, options) => {
+    if (update?.$set?.labelBlob) blobReads += 1;
+    return originalUpdateOne(query, update, options);
+  };
+  let list = await service.adminList({});
+  assert.equal(list.payload.families[0].helping.pmt_score, 826);
+  assert.equal(list.payload.families[0].helping.pmt_source, 'calculated');
+  assert.deepEqual(list.payload.families[0].helping.pmt_missing, []);
+  assert.ok(list.payload.families[0].submitted_by);
+  assert.equal(blobReads, 1);
+  list = await service.adminList({});
+  assert.equal(list.payload.families[0].helping.pmt_score, 826);
+  assert.equal(blobReads, 1, 'healed label is not backfilled again');
+
+  const incomplete = sampleFamily();
+  delete incomplete.head.pmt_floor;
+  delete incomplete.form_defaults.pmt[536];
+  await service.save({
+    head_nid: '19701234567890123', head_dob: '1970-01-01',
+    status: 'submitted', family: incomplete, result: { score: null },
+  }, actor);
+  list = await service.adminList({});
+  const row = list.payload.families.find(
+    (f) => f.head_nid === '19701234567890123');
+  assert.equal(row.helping.pmt_score, null);
+  assert.equal(row.helping.pmt_source, 'incomplete');
+  assert.deepEqual(row.helping.pmt_missing.map((m) => m.qid), [536]);
+  const profile = await service.adminGet(row.id);
+  assert.equal(profile.payload.profile.pmt_score, null);
+  assert.deepEqual(
+    profile.payload.profile.pmt_breakdown.missing.map((m) => m.qid), [536]);
+});
+
+test('list PMT backfill is bounded per load, remainder exact pending', async () => {
+  const collection = new FakeCollection();
+  const service = createFamilyCardRegistryService({
+    collection, secret: 'test-pmt-secret',
+  });
+  const actor = { type: 'device', id: 'device-pmt-bound' };
+  for (let i = 0; i < 25; i += 1) {
+    const nid = `19651234567890${String(100 + i)}`;
+    await service.save({
+      head_nid: nid, head_dob: '1965-01-01', status: 'autofill',
+      family: sampleFamily(), result: { score: null },
+    }, actor);
+    const doc = [...collection.docs.values()]
+      .find((d) => d.labelBlob && d._id.includes('fcfam_')
+        && !d._stalePmtTest);
+    doc._stalePmtTest = true;
+    doc.labelBlob = encryptJsonBlob({
+      head_nid: nid, ids_checked: true, pmt_score_checked: true,
+      helping: { member_count: 3, pmt_score: null },
+    }, 'test-pmt-secret');
+  }
+  let list = await service.adminList({ limit: 25 });
+  assert.equal(list.payload.families.filter(
+    (f) => f.helping.pmt_score === 826).length, 20);
+  const pending = list.payload.families.filter(
+    (f) => f.helping.pmt_score === null);
+  assert.equal(pending.length, 5);
+  assert.match(pending[0].helping.pmt_missing[0].question, /Refresh/);
+  list = await service.adminList({ limit: 25 });
+  assert.equal(list.payload.families.filter(
+    (f) => f.helping.pmt_score === 826).length, 25);
 });
