@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateFamilyPmtScore,
+  familyPmtBreakdown,
   familyPmtDisplayRows,
 } from '../src/family-card-pmt.mjs';
 import { createFamilyCardRegistryService } from '../src/family-card-registry.mjs';
@@ -55,14 +56,46 @@ test('PMT score calculates from saved answers when score is null shape', () => {
   assert.equal(calculateFamilyPmtScore(sampleFamily()), 826);
   const rows = familyPmtDisplayRows(sampleFamily());
   assert.equal(rows.length, 24);
-  assert.deepEqual(rows.find((row) => row.qid === 500), {
-    qid: 500,
-    question: 'খানায় মোট রুম/কক্ষ সংখ্যা',
-    answer: '২',
-  });
+  const room = rows.find((row) => row.qid === 500);
+  assert.equal(room.question, 'খানায় মোট রুম/কক্ষ সংখ্যা');
+  assert.equal(room.answer, '২');
+  assert.equal(room.score, 0);
   assert.match(rows.find((row) => row.qid === 47).answer, /মোবাইল ফোন/);
   assert.equal(rows.find((row) => row.qid === 536).answer,
     'ঢালাই (সিমেন্ট/কংক্রিট/ইট /পোড়ামাটি)');
+  // Per-question scores sum exactly to the raw option total.
+  const breakdown = familyPmtBreakdown(sampleFamily());
+  assert.equal(rows.reduce((sum, row) => sum + row.score, 0),
+    breakdown.raw_option_total);
+});
+
+test('PMT breakdown sample 826 sums exact with rounding', () => {
+  const b = familyPmtBreakdown(sampleFamily());
+  assert.equal(b.source, 'calculated');
+  assert.equal(b.complete, true);
+  assert.equal(b.base, 871);
+  assert.equal(b.household_size, 3);
+  assert.equal(b.rooms, 2);
+  assert.equal(b.deduction, 10.5);
+  assert.equal(b.unrounded, 871 + b.raw_option_total - 10.5);
+  assert.equal(b.rounded, 826);
+  assert.equal(b.calculated_score, 826);
+  assert.equal(b.score, 826);
+  assert.equal(b.server_score, null);
+  assert.deepEqual(b.missing, []);
+});
+
+test('PMT breakdown server score preserved, exact check flagged', () => {
+  const exact = familyPmtBreakdown(sampleFamily(), 826);
+  assert.equal(exact.source, 'server');
+  assert.equal(exact.score, 826);
+  assert.equal(exact.server_score, 826);
+  assert.equal(exact.calculated_matches_server, true);
+  const different = familyPmtBreakdown(sampleFamily(), 812);
+  assert.equal(different.source, 'server');
+  assert.equal(different.score, 812);
+  assert.equal(different.calculated_score, 826);
+  assert.equal(different.calculated_matches_server, false);
 });
 
 test('incomplete manual PMT answers are not guessed', () => {
@@ -71,6 +104,15 @@ test('incomplete manual PMT answers are not guessed', () => {
   delete family.form_defaults.pmt[536];
   assert.equal(calculateFamilyPmtScore(family), null);
   assert.equal(familyPmtDisplayRows(family).some((row) => row.qid === 536), false);
+  const b = familyPmtBreakdown(family);
+  assert.equal(b.source, 'incomplete');
+  assert.equal(b.complete, false);
+  assert.equal(b.score, null);
+  assert.equal(b.raw_option_total, null);
+  assert.equal(b.deduction, null);
+  assert.equal(b.unrounded, null);
+  assert.deepEqual(b.missing.map((m) => m.qid), [536]);
+  assert.match(b.missing[0].question, /মেঝে/);
 });
 
 class FakeCollection {
@@ -130,9 +172,15 @@ test('registry calculates missing score, preserves provided score, returns PMT r
   assert.equal(list.payload.families[0].helping.pmt_score, 826);
   let profile = await service.adminGet(list.payload.families[0].id);
   assert.equal(profile.payload.profile.pmt_score, 826);
+  assert.equal(profile.payload.profile.pmt_breakdown.source, 'calculated');
+  assert.equal(profile.payload.profile.pmt_breakdown.base, 871);
+  assert.equal(profile.payload.profile.pmt_breakdown.rounded, 826);
   assert.equal(profile.payload.profile.pmt_rows.length, 24);
   assert.equal(profile.payload.profile.pmt_rows
     .find((row) => row.qid === 500).answer, '২');
+  assert.equal(profile.payload.profile.pmt_rows
+    .reduce((sum, row) => sum + row.score, 0),
+  profile.payload.profile.pmt_breakdown.raw_option_total);
 
   await service.save({
     ...identity,
@@ -144,4 +192,9 @@ test('registry calculates missing score, preserves provided score, returns PMT r
   assert.equal(list.payload.families[0].helping.pmt_score, 812);
   profile = await service.adminGet(list.payload.families[0].id);
   assert.equal(profile.payload.profile.pmt_score, 812);
+  assert.equal(profile.payload.profile.pmt_breakdown.source, 'server');
+  assert.equal(profile.payload.profile.pmt_breakdown.server_score, 812);
+  assert.equal(profile.payload.profile.pmt_breakdown.calculated_score, 826);
+  assert.equal(
+    profile.payload.profile.pmt_breakdown.calculated_matches_server, false);
 });

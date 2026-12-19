@@ -217,14 +217,34 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
   assert.match(card, /<SummaryStat label="PMT"/);
 });
 
-test('PMT profile shows room label and full Bangla PMT answers', () => {
+test('PMT profile shows room label, full answers, transparent math', () => {
   const view = fs.readFileSync(
     path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
-  assert.match(view, /pmt_rows\?: \{ qid: number; question: string; answer: string \}\[\]/);
+  assert.match(view, /pmt_breakdown\?: \{/);
+  assert.match(view, /source: 'server' \| 'calculated' \| 'incomplete'/);
   assert.match(view, /roomRow\?\.answer \|\| txt\(head\.no_of_room_name\)/);
   assert.doesNotMatch(view, /\['ঘরের সংখ্যা', txt\(head\.no_of_room\)/);
-  assert.match(view, /pmtRows\s*\n\s*\.filter\(\(row\) => row\.qid !== 500\)/);
-  assert.match(view, /\[row\.question, row\.answer\]/);
+  assert.match(view, /\.filter\(\(row\) => row\.qid !== 500\)/);
+  // Per-question option score beside each answer.
+  assert.match(view, /স্কোর \{signed\(row\.score\)\}/);
+  assert.match(view, /row\.option_scores/);
+  // Transparent calculation with exact numbers and rounding.
+  assert.match(view, /স্কোরের হিসাব/);
+  assert.match(view, /ভিত্তি/);
+  assert.match(view, /অপশন স্কোরের যোগফল/);
+  assert.match(view, /রাউন্ড করে/);
+  assert.match(view, /pmtBreakdown\.raw_option_total/);
+  assert.match(view, /pmtBreakdown\.household_size/);
+  assert.match(view, /pmtBreakdown\.deduction/);
+  assert.match(view, /pmtBreakdown\.unrounded/);
+  // Server score labelled server; math only as exact check.
+  assert.match(view, /PMT স্কোর \(সার্ভার\)/);
+  assert.match(view, /PMT স্কোর \(হিসাব করা\)/);
+  assert.match(view, /calculated_matches_server === true/);
+  assert.match(view, /হিসাব যাচাই \(সার্ভার স্কোরের সঙ্গে মিলেছে\)/);
+  // Incomplete: exact missing, no invented math.
+  assert.match(view, /PMT হিসাব অসম্পূর্ণ/);
+  assert.match(view, /pmtBreakdown\.missing\.map/);
 });
 
 

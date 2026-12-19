@@ -25,7 +25,26 @@ export interface BhataProfileData {
   head_nid?: string;
   head_dob?: string;
   pmt_score?: number | null;
-  pmt_rows?: { qid: number; question: string; answer: string }[];
+  pmt_breakdown?: {
+    source: 'server' | 'calculated' | 'incomplete';
+    complete: boolean;
+    base: number;
+    raw_option_total: number | null;
+    household_size: number | null;
+    rooms: number | null;
+    deduction: number | null;
+    unrounded: number | null;
+    rounded: number | null;
+    calculated_score: number | null;
+    server_score: number | null;
+    score: number | null;
+    calculated_matches_server: boolean | null;
+    missing: { qid: number; question: string }[];
+  } | null;
+  pmt_rows?: {
+    qid: number; question: string; answer: string; score?: number;
+    option_scores?: { id: number; label: string; score: number }[];
+  }[];
   family?: Record<string, unknown>;
   photos?: Record<string, BhataPhoto[]>;
   helping?: {
@@ -155,6 +174,25 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
     : (typeof scoreRaw === 'string' && /^-?\d+(\.\d+)?$/.test(scoreRaw.trim())
       ? Number(scoreRaw) : null);
   const pmtRows = Array.isArray(profile.pmt_rows) ? profile.pmt_rows : [];
+  const pmtBreakdown = profile.pmt_breakdown || null;
+  // Show the math when geminiweb calculated the score, or as an
+  // exact check beside a server score. A server score is never
+  // presented as calculated, and incomplete PMT shows no math.
+  const showPmtMath = !!pmtBreakdown && pmtBreakdown.complete
+    && (pmtBreakdown.source === 'calculated'
+      || (pmtBreakdown.source === 'server'
+        && pmtBreakdown.calculated_matches_server === true));
+  const pmtScoreLabel = pmtBreakdown?.source === 'server'
+    ? 'PMT স্কোর (সার্ভার)'
+    : pmtBreakdown?.source === 'calculated'
+      ? 'PMT স্কোর (হিসাব করা)'
+      : 'PMT স্কোর';
+  const fmtNum = (v: number | null | undefined): string => (
+    typeof v === 'number' && Number.isFinite(v)
+      ? String(Math.round(v * 100) / 100) : '—');
+  const signed = (v: number | null | undefined): string => (
+    typeof v === 'number' && Number.isFinite(v)
+      ? `${v > 0 ? '+' : ''}${fmtNum(v)}` : '—');
   const roomRow = pmtRows.find((row) => row.qid === 500);
   // no_of_room is the internal PMT option ID (for example 502);
   // the visible room count is its Bangla label (for example ২).
@@ -260,12 +298,64 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
 
       <Section title="PMT তথ্য">
         <Rows rows={[
-          ['PMT স্কোর', pmtScore !== null ? String(pmtScore) : '—'],
+          [pmtScoreLabel, pmtScore !== null ? String(pmtScore) : '—'],
           ['ঘরের সংখ্যা', roomCount],
-          ...pmtRows
-            .filter((row) => row.qid !== 500)
-            .map((row): [string, string] => [row.question, row.answer]),
         ]} />
+        {showPmtMath && pmtBreakdown && (
+          <div className="border-t border-slate-300 bg-gradient-to-b from-white/85 to-slate-50/70 px-3 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.85)] backdrop-blur-xl">
+            <p className="text-[11px] font-bold tracking-[0.08em] text-slate-500 uppercase">
+              {pmtBreakdown.source === 'server'
+                ? 'হিসাব যাচাই (সার্ভার স্কোরের সঙ্গে মিলেছে)'
+                : 'স্কোরের হিসাব'}
+            </p>
+            <p className="mt-1.5 text-sm leading-relaxed text-slate-800">
+              ভিত্তি <b>{fmtNum(pmtBreakdown.base)}</b>
+              {' + '}অপশন স্কোরের যোগফল <b>{signed(pmtBreakdown.raw_option_total)}</b>
+              {' − '}(7 × খানার সদস্য <b>{fmtNum(pmtBreakdown.household_size)}</b>
+              {' ÷ '}ঘর <b>{fmtNum(pmtBreakdown.rooms)}</b>
+              {' = '}<b>{fmtNum(pmtBreakdown.deduction)}</b>)
+              {' = '}<b>{fmtNum(pmtBreakdown.unrounded)}</b>
+              {' → '}রাউন্ড করে <b>{fmtNum(pmtBreakdown.rounded)}</b>
+            </p>
+            <p className="mt-1 font-mono text-xs break-all text-slate-500">
+              {fmtNum(pmtBreakdown.base)} + ({fmtNum(pmtBreakdown.raw_option_total)})
+              {' − '}(7 × {fmtNum(pmtBreakdown.household_size)} ÷ {fmtNum(pmtBreakdown.rooms)})
+              {' = '}{fmtNum(pmtBreakdown.unrounded)} → {fmtNum(pmtBreakdown.rounded)}
+            </p>
+          </div>
+        )}
+        {pmtBreakdown && !pmtBreakdown.complete
+          && pmtBreakdown.missing.length > 0 && (
+          <div className="border-t border-slate-300 bg-amber-50/80 px-3 py-3">
+            <p className="text-sm font-semibold text-amber-900">
+              PMT হিসাব অসম্পূর্ণ — নিচের উত্তর সংরক্ষিত নেই, তাই স্কোর হিসাব করা হয়নি:
+            </p>
+            <ul className="mt-1 list-disc pl-5 text-sm text-amber-900">
+              {pmtBreakdown.missing.map((m) => (
+                <li key={m.qid}>{m.question}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <Rows rows={pmtRows
+          .filter((row) => row.qid !== 500)
+          .map((row): [string, ReactNode] => [
+            row.question,
+            <span key={row.qid}>
+              {row.answer}
+              {typeof row.score === 'number' && (
+                <span className="ml-2 inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                  স্কোর {signed(row.score)}
+                </span>
+              )}
+              {row.option_scores && row.option_scores.length > 1 && (
+                <span className="mt-1 block text-xs text-slate-500">
+                  {row.option_scores
+                    .map((o) => `${o.label} (${signed(o.score)})`).join(' · ')}
+                </span>
+              )}
+            </span>,
+          ])} />
       </Section>
 
       <Section title="পরিবারের সদস্যদের তথ্য">

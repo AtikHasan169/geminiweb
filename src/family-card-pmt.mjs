@@ -69,7 +69,12 @@ export function familyPmtSelection(family) {
   const correctionPmt = isPlainObject(corrections.pmt) ? corrections.pmt : {};
   const pulled = head && Array.isArray(head.pmt_answers) ? head.pmt_answers : [];
   const selected = {};
-  if (!head) return { selected, householdSize: 0, rooms: null, complete: false };
+  if (!head) {
+    return {
+      selected, householdSize: 0, rooms: null, complete: false,
+      missing: PMT_QUESTIONS.map(([qid, question]) => ({ qid, question })),
+    };
+  }
 
   const idsOf = (raw) => {
     if (raw === undefined || raw === null || raw === false || raw === '') return [];
@@ -225,20 +230,60 @@ export function familyPmtSelection(family) {
   } else set(47, ASSET_DEFAULT_IDS);
 
   const rooms = selected[500] && selected[500][0] ? selected[500][0] - 500 : null;
-  const complete = PMT_QUESTIONS.every(([qid]) => selected[qid]
-    && (selected[qid].length || qid === 47)) && !!rooms;
-  return { selected, householdSize, rooms, complete };
+  const missing = PMT_QUESTIONS
+    .filter(([qid]) => !selected[qid]
+      || (!selected[qid].length && qid !== 47)
+      || (qid === 500 && !rooms))
+    .map(([qid, question]) => ({ qid, question }));
+  const complete = missing.length === 0 && !!rooms;
+  return { selected, householdSize, rooms, complete, missing };
 }
 
-export function calculateFamilyPmtScore(family) {
-  const { selected, householdSize, rooms, complete } = familyPmtSelection(family);
-  if (!complete) return null;
+export const PMT_BASE_SCORE = 871;
+
+// Transparent calculation breakdown for Admin. A provided/server
+// score is labelled source:'server' and never replaced; the
+// calculated check is included only as calculated_score. With no
+// server score, a complete PMT is source:'calculated'. Incomplete
+// manual answers are source:'incomplete' with exact missing
+// questions and no invented score or math.
+export function familyPmtBreakdown(family, providedScore = null) {
+  const { selected, householdSize, rooms, complete, missing }
+    = familyPmtSelection(family);
+  const serverScore = typeof providedScore === 'number'
+    && Number.isFinite(providedScore) ? providedScore : null;
   let raw = 0;
   for (const [qid, ids] of Object.entries(selected)) {
     const options = QUESTION_BY_ID.get(Number(qid))?.options;
     for (const id of ids) raw += options?.get(id)?.score || 0;
   }
-  return Math.round(871 + raw - 7 * householdSize / rooms);
+  const deduction = complete ? 7 * householdSize / rooms : null;
+  const unrounded = complete ? PMT_BASE_SCORE + raw - deduction : null;
+  const calculatedScore = complete ? Math.round(unrounded) : null;
+  return {
+    source: serverScore !== null ? 'server'
+      : (complete ? 'calculated' : 'incomplete'),
+    complete,
+    base: PMT_BASE_SCORE,
+    raw_option_total: complete ? raw : null,
+    household_size: householdSize || null,
+    rooms: rooms || null,
+    deduction,
+    unrounded,
+    rounded: calculatedScore,
+    calculated_score: calculatedScore,
+    server_score: serverScore,
+    score: serverScore !== null ? serverScore : calculatedScore,
+    // Exact check only: UI shows the math as a check beside a
+    // server score only when it reproduces that score exactly.
+    calculated_matches_server: serverScore !== null && complete
+      ? calculatedScore === serverScore : null,
+    missing,
+  };
+}
+
+export function calculateFamilyPmtScore(family) {
+  return familyPmtBreakdown(family).calculated_score;
 }
 
 export function familyPmtDisplayRows(family) {
@@ -248,12 +293,21 @@ export function familyPmtDisplayRows(family) {
     const ids = selected[qid];
     if (!ids || (!ids.length && qid !== 47)) continue;
     const options = QUESTION_BY_ID.get(qid).options;
+    const optionScores = ids.map((id) => ({
+      id,
+      label: options.get(id)?.label || '',
+      score: options.get(id)?.score || 0,
+    }));
     rows.push({
       qid,
       question,
       answer: ids.length
-        ? ids.map((id) => options.get(id)?.label || '').filter(Boolean).join(', ')
+        ? optionScores.map((o) => o.label).filter(Boolean).join(', ')
         : 'কোনটি নেই',
+      // Per-question option score so the raw total can be verified
+      // by adding the PMT rows (assets question sums its options).
+      score: optionScores.reduce((sum, o) => sum + o.score, 0),
+      option_scores: optionScores,
     });
   }
   return rows;

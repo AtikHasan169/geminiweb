@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
 import { sanitizeBhataUser } from './devices.mjs';
 import {
   calculateFamilyPmtScore,
+  familyPmtBreakdown,
   familyPmtDisplayRows,
 } from './family-card-pmt.mjs';
 import { sanitizeSubmissionValue } from './family-card-submissions.mjs';
@@ -164,7 +165,7 @@ function deriveApplicationId(payload) {
   }
   return '';
 }
-function derivePmtScore(payload) {
+function providedPmtScore(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
   const head = isPlainObject(fam.head) ? fam.head : {};
   const res = payload && isPlainObject(payload.result) ? payload.result : {};
@@ -175,10 +176,19 @@ function derivePmtScore(payload) {
     if (typeof c === 'number' && Number.isFinite(c)) return c;
     if (typeof c === 'string' && /^-?\d+(\.\d+)?$/.test(c.trim())) return Number(c);
   }
+  return null;
+}
+function derivePmtScore(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
   // Existing Auto-Fill snapshots may carry score:null. Calculate
-  // from the saved PMT answers in geminiweb; a provided score
-  // above always wins and incomplete PMT stays null.
-  return calculateFamilyPmtScore(fam);
+  // from the saved PMT answers in geminiweb; a provided/server
+  // score always wins and incomplete PMT stays null.
+  const provided = providedPmtScore(payload);
+  return provided !== null ? provided : calculateFamilyPmtScore(fam);
+}
+function derivePmtBreakdown(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  return familyPmtBreakdown(fam, providedPmtScore(payload));
 }
 function helping466(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
@@ -526,6 +536,7 @@ export function createFamilyCardRegistryService(options = {}) {
       head_dob: payload.head_dob || '',
       family: payload.family,
       pmt_score: derivePmtScore(payload),
+      pmt_breakdown: derivePmtBreakdown(payload),
       pmt_rows: familyPmtDisplayRows(payload.family),
       photos: options.photoMeta
         ? photoMetaView(payload.photos)
