@@ -20,6 +20,8 @@ export interface BhataProfileData {
   head_name_en?: string;
   head_nid?: string;
   head_dob?: string;
+  pmt_score?: number | null;
+  pmt_rows?: { qid: number; question: string; answer: string }[];
   family?: Record<string, unknown>;
   photos?: Record<string, BhataPhoto[]>;
   helping?: {
@@ -140,11 +142,18 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
     || pick(head, ['application_id', 'applicationId']);
   const familyId = profile.family_id || pick(result, ['familyId', 'family_id']);
   const draftId = profile.draft_id || pick(result, ['draftId', 'draft_id']);
-  const scoreRaw = profile.helping?.pmt_score ?? result.score
+  const scoreRaw = profile.pmt_score ?? profile.helping?.pmt_score ?? result.score
     ?? result.pmt_score ?? fam.pmt_score ?? head.pmt_score;
   const pmtScore = typeof scoreRaw === 'number' ? scoreRaw
     : (typeof scoreRaw === 'string' && /^-?\d+(\.\d+)?$/.test(scoreRaw.trim())
       ? Number(scoreRaw) : null);
+  const pmtRows = Array.isArray(profile.pmt_rows) ? profile.pmt_rows : [];
+  const roomRow = pmtRows.find((row) => row.qid === 500);
+  // no_of_room is the internal PMT option ID (for example 502);
+  // the visible room count is its Bangla label (for example ২).
+  const roomCount = roomRow?.answer || txt(head.no_of_room_name)
+    || (typeof head.no_of_room === 'number' && head.no_of_room >= 1 && head.no_of_room <= 20
+      ? String(head.no_of_room) : '');
 
   const memberRows = [
     { r: head, relation: 'নিজ (খানাপ্রধান)' },
@@ -237,7 +246,10 @@ export function BhataProfileView({ profile, nidNode, statusText, savedText, foot
       <Section title="PMT তথ্য">
         <Rows rows={[
           ['PMT স্কোর', pmtScore !== null ? String(pmtScore) : '—'],
-          ['ঘরের সংখ্যা', txt(head.no_of_room) || txt(head.no_of_room_name)],
+          ['ঘরের সংখ্যা', roomCount],
+          ...pmtRows
+            .filter((row) => row.qid !== 500)
+            .map((row): [string, string] => [row.question, row.answer]),
         ]} />
       </Section>
 

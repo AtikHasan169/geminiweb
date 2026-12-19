@@ -142,3 +142,13 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
   assert.match(card, /Application \$\{family\.application_id\}/);
   assert.match(card, /PMT \$\{family\.helping\.pmt_score\}/);
 });
+
+test('PMT profile shows room label and full Bangla PMT answers', () => {
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /pmt_rows\?: \{ qid: number; question: string; answer: string \}\[\]/);
+  assert.match(view, /roomRow\?\.answer \|\| txt\(head\.no_of_room_name\)/);
+  assert.doesNotMatch(view, /\['ঘরের সংখ্যা', txt\(head\.no_of_room\)/);
+  assert.match(view, /pmtRows\s*\n\s*\.filter\(\(row\) => row\.qid !== 500\)/);
+  assert.match(view, /\[row\.question, row\.answer\]/);
+});

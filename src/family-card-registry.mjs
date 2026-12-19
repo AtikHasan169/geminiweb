@@ -19,6 +19,10 @@
 // and live only inside the encrypted blob.
 import crypto from 'node:crypto';
 import { sanitizeBhataUser } from './devices.mjs';
+import {
+  calculateFamilyPmtScore,
+  familyPmtDisplayRows,
+} from './family-card-pmt.mjs';
 import { sanitizeSubmissionValue } from './family-card-submissions.mjs';
 import {
   cleanEnvValue,
@@ -171,7 +175,10 @@ function derivePmtScore(payload) {
     if (typeof c === 'number' && Number.isFinite(c)) return c;
     if (typeof c === 'string' && /^-?\d+(\.\d+)?$/.test(c.trim())) return Number(c);
   }
-  return null;
+  // Existing Auto-Fill snapshots may carry score:null. Calculate
+  // from the saved PMT answers in geminiweb; a provided score
+  // above always wins and incomplete PMT stays null.
+  return calculateFamilyPmtScore(fam);
 }
 function helping466(payload) {
   const fam = payload && isPlainObject(payload.family) ? payload.family : {};
@@ -402,6 +409,9 @@ export function createFamilyCardRegistryService(options = {}) {
       family_id: payload ? (payload.family_id || '') : '',
       application_id: payload ? deriveApplicationId(payload) : '',
       ids_checked: true,
+      // Lets legacy labels self-heal once for calculated PMT
+      // score without decrypting full payloads on every list.
+      pmt_score_checked: true,
       // Head NID lives only inside this encrypted label (and the
       // encrypted full payload); Admin list/profile may show it,
       // plaintext storage/logs never carry it.
@@ -459,6 +469,8 @@ export function createFamilyCardRegistryService(options = {}) {
       head_nid: payload.head_nid || '',
       head_dob: payload.head_dob || '',
       family: payload.family,
+      pmt_score: derivePmtScore(payload),
+      pmt_rows: familyPmtDisplayRows(payload.family),
       photos: payload.photos || { head: [], other: [], pulled: [] },
       result: payload.result || null,
       bhata_user: payload.bhata_user ? { ...payload.bhata_user,
@@ -801,7 +813,8 @@ export function createFamilyCardRegistryService(options = {}) {
           if (doc.labelBlob) {
             payload = decryptBlob(doc.labelBlob, secrets);
           }
-          if (!payload || !payload.head_nid || !payload.ids_checked) {
+          if (!payload || !payload.head_nid || !payload.ids_checked
+            || !payload.pmt_score_checked) {
             const legacy = doc.blob ? doc : await col.findOne(
               { _id: doc._id }, { projection: { blob: 1 } });
             if (!legacy || !legacy.blob) {
