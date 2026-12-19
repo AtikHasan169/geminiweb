@@ -64,16 +64,41 @@ test('saved families card is stable: memo, load once, no lock loop', () => {
 });
 
 test('v466 submitted-by both names, dates, helping, search', () => {
-  assert.match(card, /Device \(assigned\)/);
-  assert.match(card, /Bhata \(server\)/);
+  assert.match(card, /\(Device\)/);
+  assert.match(card, /\(Bhata\)/);
   assert.match(card, /bhata_username/);
   assert.match(card, /bhata_user_id/);
   assert.match(card, /bhata_mobile_masked/);
   assert.match(card, /bhata_role/);
-  assert.match(card, /First saved/);
-  assert.match(card, /Submitted \$\{fmtDate/);
-  assert.match(card, /PMT score/);
+  assert.match(card, /'First saved'/);
+  assert.match(card, /'Last saved'/);
+  assert.match(card, /'Submitted', family\.submitted_at/);
   assert.match(card, /device, bhata username, user ID, ward, village or date/);
+});
+
+test('saved family card organised glass, no duplicated PMT/date', () => {
+  // Whole card + submitted-by group + chips use the Admin glass
+  // language: translucent surface, border, blur, shadow/ring.
+  assert.match(card, /function SubmittedByMeta/);
+  assert.match(card, /const glassPanel = '[^']*bg-slate-50\/70[^']*backdrop-blur-md/);
+  assert.match(card, /const glassChip = '[^']*bg-white\/70[^']*backdrop-blur-md/);
+  assert.match(card, /bg-white\/70 px-3\.5 py-3 shadow-sm ring-1[^"]*backdrop-blur-md/);
+  assert.equal((card.match(/<SubmittedByMeta family=/g) || []).length, 2);
+  // Name EN primary, BN secondary; status/NID/PMT/members/photos
+  // are compact chips, IDs mono wrap-safe.
+  assert.match(card, /family\.head_name_en \|\| family\.head_name_bn/);
+  assert.match(card, /statusLabel\(family\.status\)/);
+  assert.match(card, /<MetaChip label="PMT"/);
+  assert.match(card, /<MetaChip label="Members"/);
+  assert.match(card, /<MetaChip label="Photos"/);
+  assert.match(card, /glassChip\} font-mono break-all/);
+  assert.match(card, /break-all text-slate-500/);
+  // PMT/members only in header chips, dates only in summary:
+  // the old duplicated long lines are gone.
+  assert.doesNotMatch(card, /submittedByLine|helpingLine/);
+  assert.doesNotMatch(card, /\['Members', h\?\.member_count/);
+  assert.doesNotMatch(card, /\['PMT', typeof h\?\.pmt_score/);
+  assert.doesNotMatch(card, /family\.updated_at \? ` · \$\{fmtDate/);
 });
 
 test('list row applicant thumbnail visible before profile', () => {
@@ -156,8 +181,8 @@ test('profile matches bhata website/PDF style with minimize toggle', () => {
     assert.ok(view.includes(label), `missing ID/PMT label ${label}`);
   }
   assert.match(view, /applicationId \|\| '—'/);
-  assert.match(card, /Application \$\{family\.application_id\}/);
-  assert.match(card, /PMT \$\{family\.helping\.pmt_score\}/);
+  assert.match(card, /Application \{family\.application_id\}/);
+  assert.match(card, /<MetaChip label="PMT" value=\{String\(family\.helping\.pmt_score\)\}/);
 });
 
 test('PMT profile shows room label and full Bangla PMT answers', () => {

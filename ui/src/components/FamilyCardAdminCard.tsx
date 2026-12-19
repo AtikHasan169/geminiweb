@@ -217,37 +217,94 @@ function deviceLabel(f: SavedFamilyMeta): string {
   if (!b?.device_id && !b?.device_assigned_name) return 'Device not recorded';
   return [b.device_assigned_name, b.device_id].filter(Boolean).join(' · ');
 }
-function submittedByLine(f: SavedFamilyMeta): string {
-  const b = f.submitted_by;
-  if (!b) return 'Submitted by: not recorded (older save)';
-  const parts = [
-    b.device_assigned_name ? `Device (assigned): ${b.device_assigned_name}` : '',
-    b.device_id ? `Device ID: ${b.device_id}` : '',
-    b.bhata_full_name ? `Bhata (server): ${b.bhata_full_name}` : '',
-    b.bhata_username ? `Username: ${b.bhata_username}` : '',
-    b.bhata_user_id ? `User ID: ${b.bhata_user_id}` : '',
-    b.bhata_mobile_masked ? `Mobile: ${b.bhata_mobile_masked}` : '',
-    b.bhata_role ? `Role: ${b.bhata_role}` : '',
-    b.bhata_area ? `Area: ${b.bhata_area}` : '',
-  ].filter(Boolean);
-  return parts.length ? `Submitted by — ${parts.join(' · ')}`
-    : 'Submitted by: not recorded (older save)';
+// Submitted-by + family summary, organised as grouped glass
+// mini-panels/chips in the surrounding Admin style (translucent
+// slate/white surface, border, blur, soft shadow/ring, emerald
+// accent) instead of one long plain-text line. Used identically
+// in the list row and the profile footer; all data preserved,
+// wrap-safe on mobile (flex-wrap + break-all IDs, no overflow).
+const glassPanel = 'min-w-0 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-900/50 dark:ring-white/[0.03]';
+const glassChip = 'inline-flex max-w-full items-center gap-1 rounded-full border border-slate-200/80 bg-white/70 px-2 py-0.5 text-[11px] leading-relaxed text-slate-600 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-800/50 dark:text-slate-300 dark:ring-white/[0.03]';
+const glassChipLabel = 'font-semibold text-slate-500 dark:text-slate-400';
+
+function MetaChip({ label, value }: { label: string; value: string }) {
+  return (
+    <span className={glassChip}>
+      <span className={glassChipLabel}>{label}</span>
+      <span className="min-w-0 break-words font-medium text-slate-700 dark:text-slate-200">{value}</span>
+    </span>
+  );
 }
-function helpingLine(f: SavedFamilyMeta): string {
-  const h = f.helping;
-  const parts = [
-    h?.member_count ? `${h.member_count} members` : '',
-    h?.ward_no ? `Ward ${h.ward_no}` : '',
-    h?.village || '',
-    h?.post_code ? `Post ${h.post_code}` : '',
-    h?.head_mobile_masked ? `Head mobile ${h.head_mobile_masked}` : '',
-    typeof h?.pmt_score === 'number' ? `PMT score ${h.pmt_score}` : '',
-    f.first_saved_at ? `First saved ${fmtDate(f.first_saved_at)}` : '',
-    f.last_saved_at || f.updated_at
-      ? `Last saved ${fmtDate(f.last_saved_at || f.updated_at)}` : '',
-    f.submitted_at ? `Submitted ${fmtDate(f.submitted_at)}` : '',
+
+function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
+  const b = family.submitted_by;
+  const h = family.helping;
+  const names = [
+    b?.device_assigned_name ? `${b.device_assigned_name} (Device)` : '',
+    b?.bhata_full_name ? `${b.bhata_full_name} (Bhata)` : '',
   ].filter(Boolean);
-  return parts.join(' · ');
+  const detailChips: [string, string][] = [
+    ['Username', b?.bhata_username || ''],
+    ['Role', b?.bhata_role || ''],
+    ['Area', b?.bhata_area || ''],
+    ['Mobile', b?.bhata_mobile_masked || ''],
+  ].filter(([, v]) => v) as [string, string][];
+  const idParts = [
+    b?.device_id ? `Device ID: ${b.device_id}` : '',
+    b?.bhata_user_id ? `User ID: ${b.bhata_user_id}` : '',
+  ].filter(Boolean);
+  // Members/PMT live once in the card header chips; dates live
+  // once here. No value is repeated in both places.
+  const summaryChips: [string, string][] = [
+    ['Ward', h?.ward_no || ''],
+    ['Village', h?.village || ''],
+    ['Post', h?.post_code || ''],
+    ['Head mobile', h?.head_mobile_masked || ''],
+    ['First saved', family.first_saved_at ? fmtDate(family.first_saved_at) : ''],
+    ['Last saved', family.last_saved_at || family.updated_at
+      ? fmtDate(family.last_saved_at || family.updated_at) : ''],
+    ['Submitted', family.submitted_at ? fmtDate(family.submitted_at) : ''],
+  ].filter(([, v]) => v) as [string, string][];
+
+  return (
+    <div className="mt-2 min-w-0 space-y-2">
+      <div className={glassPanel}>
+        <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+          <span className="shrink-0 font-semibold tracking-wide text-emerald-700 uppercase dark:text-emerald-400">
+            Submitted by
+          </span>
+          {names.length ? (
+            <span className="min-w-0 break-words font-semibold text-slate-800 dark:text-slate-100">
+              {names.join(' · ')}
+            </span>
+          ) : (
+            <span className="text-slate-500 dark:text-slate-400">
+              not recorded (older save)
+            </span>
+          )}
+        </p>
+        {detailChips.length > 0 && (
+          <div className="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
+            {detailChips.map(([label, value]) => (
+              <MetaChip key={label} label={label} value={value} />
+            ))}
+          </div>
+        )}
+        {idParts.length > 0 && (
+          <p className="mt-1.5 min-w-0 font-mono text-[11px] leading-relaxed break-all text-slate-500 dark:text-slate-400">
+            {idParts.join(' · ')}
+          </p>
+        )}
+      </div>
+      {summaryChips.length > 0 && (
+        <div className="flex min-w-0 flex-wrap gap-1.5">
+          {summaryChips.map(([label, value]) => (
+            <MetaChip key={label} label={label} value={value} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // Head NID click-to-copy (list row + profile). Clipboard API
@@ -274,7 +331,7 @@ function CopyNid({ nid }: { nid: string }) {
   return (
     <button type="button" title="Click to copy NID" aria-label={`Copy NID ${nid}`}
       onClick={() => void copy()}
-      className="cursor-pointer rounded px-1 font-semibold text-emerald-700 underline decoration-dotted underline-offset-2 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950">
+      className="inline-flex max-w-full cursor-pointer items-center rounded-full border border-emerald-200/80 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold break-all text-emerald-700 shadow-sm ring-1 ring-emerald-900/[0.02] backdrop-blur-md transition hover:bg-emerald-100/80 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-white/[0.03] dark:hover:bg-emerald-900/60">
       NID {nid}{copied ? ' · Copied' : ''}
     </button>
   );
@@ -707,34 +764,53 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
           </div>
         )}
         {visible.map((family) => (
-          <div key={family.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 px-3.5 py-3 dark:border-slate-800">
+          <div key={family.id} className="flex min-w-0 flex-wrap items-start gap-3 rounded-2xl border border-slate-200/80 bg-white/70 px-3.5 py-3 shadow-sm ring-1 ring-slate-900/[0.02] backdrop-blur-md dark:border-slate-700/70 dark:bg-slate-900/50 dark:ring-white/[0.03]">
             <FamilyThumb id={family.id} photoCount={family.photo_count}
               cacheKey={`${family.id}:${family.updated_at || ''}`} headers={headers} />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <p className="min-w-0 text-sm font-semibold break-words text-slate-900 dark:text-slate-100">
                 {family.head_name_en || family.head_name_bn || 'Saved family'}
               </p>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {family.head_name_bn && family.head_name_en ? `${family.head_name_bn} · ` : ''}
-                {family.status || 'saved'}
-                {family.head_nid ? <> · <CopyNid nid={family.head_nid} /></> : ''}
-                {family.application_id ? ` · Application ${family.application_id}` : ''}
-                {family.family_id ? ` · Family ${family.family_id}` : ''}
-                {family.draft_id ? ` · Draft ${family.draft_id}` : ''}
-                {typeof family.helping?.pmt_score === 'number'
-                  ? ` · PMT ${family.helping.pmt_score}` : ''}
-                {` · ${family.photo_count || 0} photos`}
-                {family.updated_at ? ` · ${fmtDate(family.updated_at)}` : ''}
-                {family.label_error ? ' · label could not be decrypted — tap Profile for exact error' : ''}
-              </p>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {submittedByLine(family)}
-              </p>
-              {helpingLine(family) && (
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  {helpingLine(family)}
+              {family.head_name_bn && family.head_name_en
+                && family.head_name_bn !== family.head_name_en && (
+                <p className="mt-0.5 min-w-0 text-xs break-words text-slate-500 dark:text-slate-400">
+                  {family.head_name_bn}
                 </p>
               )}
+              <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="inline-flex max-w-full items-center rounded-full border border-emerald-200/80 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 capitalize shadow-sm ring-1 ring-emerald-900/[0.02] backdrop-blur-md dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-white/[0.03]">
+                  {statusLabel(family.status)}
+                </span>
+                {family.head_nid && <CopyNid nid={family.head_nid} />}
+                {typeof family.helping?.pmt_score === 'number' && (
+                  <MetaChip label="PMT" value={String(family.helping.pmt_score)} />
+                )}
+                {family.helping?.member_count ? (
+                  <MetaChip label="Members" value={String(family.helping.member_count)} />
+                ) : null}
+                <MetaChip label="Photos" value={String(family.photo_count || 0)} />
+                {family.application_id && (
+                  <span className={`${glassChip} font-mono break-all`}>
+                    Application {family.application_id}
+                  </span>
+                )}
+                {family.family_id && (
+                  <span className={`${glassChip} font-mono break-all`}>
+                    Family {family.family_id}
+                  </span>
+                )}
+                {family.draft_id && (
+                  <span className={`${glassChip} font-mono break-all`}>
+                    Draft {family.draft_id}
+                  </span>
+                )}
+              </div>
+              {family.label_error && (
+                <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
+                  Label could not be decrypted — tap Profile for exact error
+                </p>
+              )}
+              <SubmittedByMeta family={family} />
             </div>
             <div className="flex flex-wrap gap-2">
               {deviceKey(family) && deviceFilter !== deviceKey(family) && (
@@ -806,9 +882,8 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                   savedText={fmtDate(profile.last_saved_at || profile.updated_at)}
                   nidNode={profile.head_nid ? <CopyNid nid={profile.head_nid} /> : undefined}
                   footer={(
-                    <div className="mt-4 border-t border-slate-300 pt-2 text-xs leading-relaxed text-slate-600">
-                      <p>{submittedByLine(profile)}</p>
-                      {helpingLine(profile) && <p>{helpingLine(profile)}</p>}
+                    <div className="mt-4 border-t border-slate-300 pt-1">
+                      <SubmittedByMeta family={profile} />
                     </div>
                   )}
                 />
