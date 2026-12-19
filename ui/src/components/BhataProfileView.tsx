@@ -47,9 +47,17 @@ export interface BhataProfileData {
   }[];
   family?: Record<string, unknown>;
   photos?: Record<string, BhataPhoto[]>;
+  head_mobile?: string;
+  head_mobile_pending?: boolean;
+  mfs_provider_id?: string;
+  mfs_provider_name?: string;
+  mfs_provider_pending?: boolean;
   helping?: {
     member_count?: number; ward_no?: string; village?: string;
-    post_code?: string; head_mobile_masked?: string; pmt_score?: number | null;
+    post_code?: string; head_mobile?: string; head_mobile_masked?: string;
+    head_mobile_pending?: boolean; mfs_provider_id?: string;
+    mfs_provider_name?: string; mfs_provider_pending?: boolean;
+    pmt_score?: number | null;
   } | null;
 }
 
@@ -199,6 +207,16 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
   const roomCount = roomRow?.answer || txt(head.no_of_room_name)
     || (typeof head.no_of_room === 'number' && head.no_of_room >= 1 && head.no_of_room <= 20
       ? String(head.no_of_room) : '');
+  const headMobile = profile.head_mobile
+    || profile.helping?.head_mobile || '';
+  const headMobilePending = !headMobile
+    && !!(profile.head_mobile_pending
+      || profile.helping?.head_mobile_pending);
+  const mfsProviderName = profile.mfs_provider_name
+    || profile.helping?.mfs_provider_name || '';
+  const mfsProviderPending = !mfsProviderName
+    && !!(profile.mfs_provider_pending
+      || profile.helping?.mfs_provider_pending);
 
   const income = householdIncome(head, members);
   const memberRows = [
@@ -254,7 +272,15 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
           ['শিক্ষাগত যোগ্যতা', label(EDU, head.education_status_id)],
           ['পেশা', label(PROF, head.livelihood_profession_id ?? head.profession)
             || pick(head, ['profession_alias', 'profession_name'])],
-          ['মোবাইল নম্বর', profile.helping?.head_mobile_masked || ''],
+          ['মোবাইল নম্বর', headMobile
+            ? (renderId
+              ? renderId('মোবাইল নম্বর', headMobile)
+              : <b>{headMobile}</b>)
+            : (headMobilePending
+              ? 'যাচাই বাকি — Refresh করুন' : '—')],
+          ['মোবাইল ব্যাংকিং হিসাব', mfsProviderName
+            || (mfsProviderPending
+              ? 'যাচাই বাকি — Refresh করুন' : '—')],
           ['বার্ষিক আয় (টাকা)', formatIncome(head.estimate_annual_income)],
           ['মোট বার্ষিক আয় (টাকা)', formatIncome(income.total)],
           ['প্রতিবন্ধী কি না', yesNo(head.is_disabled)],

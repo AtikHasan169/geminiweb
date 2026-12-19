@@ -477,7 +477,7 @@ test('v466 submitted-by device assigned + server bhata, masked, dates/helping', 
       password: 'must-strip',
     },
     family: {
-      head: { name_en: 'TEST', mobile: '01800000123' },
+      head: { name_en: 'TEST', mobile: '01800000123', mfs_provider_id: 680 },
       family_members: [{ name_en: 'M1' }], ward_no: '8',
       village: 'Test Village', post_code: '7010',
     },
@@ -488,6 +488,7 @@ test('v466 submitted-by device assigned + server bhata, masked, dates/helping', 
   assert.ok(!rawJson.includes('Assigned Device Name'), 'assigned name encrypted');
   assert.ok(!rawJson.includes('Server Full Name'), 'server name encrypted');
   assert.ok(!rawJson.includes('01700000608'), 'bhata mobile never plaintext');
+  assert.ok(!rawJson.includes('01800000123'), 'head mobile encrypted at rest');
   const list = await service.adminList({});
   const row = list.payload.families[0];
   assert.equal(row.submitted_by.device_assigned_name, 'Assigned Device Name');
@@ -501,7 +502,12 @@ test('v466 submitted-by device assigned + server bhata, masked, dates/helping', 
   assert.equal(row.submitted_at, null);
   assert.equal(row.helping.member_count, 2);
   assert.equal(row.helping.ward_no, '8');
+  assert.equal(row.head_mobile, '01800000123');
+  assert.equal(row.helping.head_mobile, '01800000123');
   assert.equal(row.helping.head_mobile_masked, '••••0123');
+  assert.equal(row.mfs_provider_id, '680');
+  assert.equal(row.mfs_provider_name, 'নগদ (Nagad)');
+  assert.equal(row.helping.mfs_provider_name, 'নগদ (Nagad)');
   assert.equal(row.helping.pmt_score, 840);
   assert.ok(!JSON.stringify(list.payload).includes('01700000608'));
   // Submit overwrite keeps both names + first date, sets submitted date.
@@ -514,6 +520,9 @@ test('v466 submitted-by device assigned + server bhata, masked, dates/helping', 
     'Assigned Device Name');
   assert.equal(profile.payload.profile.bhata_user.mobile, '••••0608',
     'profile bhata mobile masked');
+  assert.equal(profile.payload.profile.head_mobile, '01800000123');
+  assert.equal(profile.payload.profile.helping.head_mobile, '01800000123');
+  assert.equal(profile.payload.profile.mfs_provider_name, 'নগদ (Nagad)');
 });
 
 test('admin thumb returns applicant photo bytes, exact 404 without', async () => {
@@ -712,4 +721,62 @@ test('v470 submitted source label backfills once, bounded pending exact', async 
   assert.equal(labelWrites, 1);
   list = await service.adminList({});
   assert.equal(labelWrites, 1, 'healed source label not backfilled again');
+});
+
+test('head phone + MFS provider variants, invalid missing, stale label backfill once', async () => {
+  const { encryptJsonBlob } = await import('../src/mongo.mjs');
+  const { collection, service } = makeService();
+  await service.save(saveBody(HEAD_A, {
+    family: {
+      head: {
+        name_en: 'TEST', mobile: '+880 1812-345678',
+        mfs_name: 'বিকাশ',
+      },
+      family_members: [],
+    },
+  }), DEVICE);
+  let list = await service.adminList({});
+  assert.equal(list.payload.families[0].head_mobile, '01812345678');
+  assert.equal(list.payload.families[0].mfs_provider_id, '679');
+  assert.equal(list.payload.families[0].mfs_provider_name, 'বিকাশ (Bkash)');
+
+  // Older label: masked phone only, no provider/check flags.
+  const doc = [...collection.docs.values()][0];
+  doc.labelBlob = encryptJsonBlob({
+    head_nid: HEAD_A.head_nid, ids_checked: true,
+    pmt_score_checked: 999, submitted_source_checked: 1,
+    helping: {
+      member_count: 1, pmt_score: 840,
+      head_mobile_masked: '••••5678',
+    },
+  }, 'test-registry-secret');
+  let labelWrites = 0;
+  const originalUpdateOne = collection.updateOne.bind(collection);
+  collection.updateOne = async (query, update, options) => {
+    if (update?.$set?.labelBlob) labelWrites += 1;
+    return originalUpdateOne(query, update, options);
+  };
+  list = await service.adminList({});
+  assert.equal(list.payload.families[0].head_mobile, '01812345678');
+  assert.equal(list.payload.families[0].mfs_provider_name, 'বিকাশ (Bkash)');
+  assert.equal(labelWrites, 1);
+  list = await service.adminList({});
+  assert.equal(labelWrites, 1, 'healed phone/provider label not backfilled again');
+
+  // Invalid phone/provider stays missing, never invented.
+  const invalid = makeService();
+  await invalid.service.save(saveBody(HEAD_B, {
+    family: {
+      head: { name_en: 'TEST', mobile: '12345', mfs_provider_id: 999 },
+      family_members: [],
+    },
+  }), DEVICE);
+  const invalidList = await invalid.service.adminList({});
+  assert.equal(invalidList.payload.families[0].head_mobile, '');
+  assert.equal(invalidList.payload.families[0].mfs_provider_id, '');
+  assert.equal(invalidList.payload.families[0].mfs_provider_name, '');
+  const invalidProfile = await invalid.service.adminGet(
+    invalidList.payload.families[0].id);
+  assert.equal(invalidProfile.payload.profile.head_mobile, '');
+  assert.equal(invalidProfile.payload.profile.mfs_provider_name, '');
 });

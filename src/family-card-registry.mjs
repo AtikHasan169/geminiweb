@@ -125,6 +125,81 @@ export function maskMobile466(v) {
   if (d.length < 4) return null;
   return `••••${d.slice(-4)}`;
 }
+// Head/applicant phone for Admin list/profile. Only a valid
+// Bangladesh mobile stands; Bangla digits and +880 normalize to
+// the saved 01... form. Invalid/short values stay missing rather
+// than being presented as a phone number. The full value lives
+// only inside the encrypted payload/label and Admin responses.
+export function normalizeHeadMobile(v) {
+  let d = digitsOnly(v);
+  if (d.length === 13 && d.startsWith('880')) d = `0${d.slice(3)}`;
+  return /^01[3-9]\d{8}$/.test(d) ? d : '';
+}
+function headMobileInfo(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  const head = isPlainObject(fam.head) ? fam.head : {};
+  const candidates = [
+    head.mobile, head.mobile_number, head.phone, head.applicant_mobile,
+    fam.mobile, fam.applicant_mobile, fam.mobile_number, fam.phone,
+  ];
+  for (const candidate of candidates) {
+    const mobile = normalizeHeadMobile(candidate);
+    if (mobile) return mobile;
+  }
+  // Label payloads carry the already-validated summary.
+  return normalizeHeadMobile(payload && payload.helping
+    && payload.helping.head_mobile);
+}
+// Saved mobile-banking account provider only. This is the
+// provider/type (bKash/Nagad/etc.), never an invented account
+// number. Panel payload carries head.mfs_provider_id; pulled /
+// imported variants may carry a name/provider string instead.
+const MFS_PROVIDERS = new Map([
+  ['679', { id: '679', label: 'বিকাশ (Bkash)' }],
+  ['680', { id: '680', label: 'নগদ (Nagad)' }],
+  ['681', { id: '681', label: 'রকেট (Rocket)' }],
+  ['682', { id: '682', label: 'উপায় (Upay)' }],
+  ['683', { id: '683', label: 'এমক্যাশ (mCash)' }],
+  ['684', { id: '684', label: 'কোন হিসাব খোলা নাই' }],
+]);
+function mfsProviderInfo(payload) {
+  const fam = payload && isPlainObject(payload.family) ? payload.family : {};
+  const head = isPlainObject(fam.head) ? fam.head : {};
+  const candidates = [
+    head.mfs_provider_id, head.mfs_provider, head.mfs_name,
+    head.mobile_banking_provider_id, head.mobile_banking_provider,
+    fam.mfs_provider_id, fam.mfs_provider, fam.mfs_name,
+    fam.mobile_banking_provider_id, fam.mobile_banking_provider,
+    payload && payload.helping && payload.helping.mfs_provider_id,
+    payload && payload.helping && payload.helping.mfs_provider_name,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === null || candidate === undefined) continue;
+    const raw = String(candidate).trim();
+    if (!raw) continue;
+    const byId = MFS_PROVIDERS.get(digitsOnly(raw));
+    if (byId && /^\d+$/.test(digitsOnly(raw))
+        && digitsOnly(raw).length === raw.replace(/[০-৯]/g, '0').length) {
+      return byId;
+    }
+    const lower = raw.toLowerCase();
+    if (raw.includes('বিকাশ') || lower.includes('bkash')
+        || lower.includes('bikash')) return MFS_PROVIDERS.get('679');
+    if (raw.includes('নগদ') || lower.includes('nagad')) {
+      return MFS_PROVIDERS.get('680');
+    }
+    if (raw.includes('রকেট') || lower.includes('rocket')) {
+      return MFS_PROVIDERS.get('681');
+    }
+    if (raw.includes('উপায়') || raw.includes('উপায়')
+        || lower.includes('upay')) return MFS_PROVIDERS.get('682');
+    if (raw.includes('এমক্যাশ') || lower.includes('mcash')
+        || lower.includes('m-cash')) return MFS_PROVIDERS.get('683');
+    if (raw.includes('কোন হিসাব খোলা নাই')
+        || lower.includes('no account')) return MFS_PROVIDERS.get('684');
+  }
+  return { id: '', label: '' };
+}
 function submittedBy466(actor, bhataUser, previous) {
   const prev = isPlainObject(previous) ? previous : {};
   const u = isPlainObject(bhataUser) ? bhataUser : null;
@@ -303,12 +378,22 @@ function helping466(payload) {
       : (Array.isArray(fam.members) ? fam.members : []));
   const text = (v) => (typeof v === 'string' || typeof v === 'number'
     ? String(v).slice(0, 120) : '');
+  const headMobile = headMobileInfo(payload);
+  const mfsProvider = mfsProviderInfo(payload);
   return {
     member_count: members.length + (Object.keys(head).length ? 1 : 0),
     ward_no: text(fam.ward_no || head.ward_no),
     village: text(fam.village || fam.gram || head.village || head.gram),
     post_code: text(fam.post_code || head.post_code),
-    head_mobile_masked: maskMobile466(head.mobile || fam.mobile) || '',
+    head_mobile: headMobile,
+    head_mobile_masked: maskMobile466(headMobile) || '',
+    // Versioned checked flag: older labels carried only the
+    // masked mobile, so adminList backfills the full Admin-only
+    // value once, inside the existing bounded full-blob budget.
+    head_mobile_checked: 1,
+    mfs_provider_id: mfsProvider.id,
+    mfs_provider_name: mfsProvider.label,
+    mfs_provider_checked: 1,
     ...pmtLabelInfo(payload),
   };
 }
@@ -603,6 +688,13 @@ export function createFamilyCardRegistryService(options = {}) {
       application_id: payload ? deriveApplicationId(payload) : '',
       head_name_bn: text(payload?.head_name_bn || head.name_bn || head.nameBn),
       head_name_en: text(payload?.head_name_en || head.name_en || head.nameEn),
+      head_mobile: headMobileInfo(payload),
+      head_mobile_pending:
+        !!(payload && payload.head_mobile_pending),
+      mfs_provider_id: mfsProviderInfo(payload).id,
+      mfs_provider_name: mfsProviderInfo(payload).label,
+      mfs_provider_pending:
+        !!(payload && payload.mfs_provider_pending),
       source: doc.source || null,
       panel_version: doc.panelVersion || null,
       updated_at: doc.updatedAt,
@@ -619,6 +711,13 @@ export function createFamilyCardRegistryService(options = {}) {
           payload && payload.bhata_user, null),
       helping: payload ? { ...(payload.helping || {}),
         ...(payload.family ? helping466(payload) : {}),
+        head_mobile: headMobileInfo(payload),
+        head_mobile_masked:
+          maskMobile466(headMobileInfo(payload)) || '',
+        head_mobile_pending: !!payload.head_mobile_pending,
+        mfs_provider_id: mfsProviderInfo(payload).id,
+        mfs_provider_name: mfsProviderInfo(payload).label,
+        mfs_provider_pending: !!payload.mfs_provider_pending,
         pmt_score: derivePmtScore(payload)
           ?? (payload.helping ? payload.helping.pmt_score ?? null : null),
         pmt_source: payload.family
@@ -915,6 +1014,20 @@ export function createFamilyCardRegistryService(options = {}) {
             payload.result = { ...(isPlainObject(payload.result)
               ? payload.result : {}), score: derivePmtScore(old) };
           }
+          // A later snapshot with blank/invalid contact fields
+          // never erases the saved valid phone/provider. A new
+          // valid value always wins.
+          if (!isPlainObject(payload.family.head)) {
+            payload.family.head = {};
+          }
+          if (!headMobileInfo(payload) && headMobileInfo(old)) {
+            payload.family.head.mobile = headMobileInfo(old);
+          }
+          if (!mfsProviderInfo(payload).id
+              && mfsProviderInfo(old).id) {
+            payload.family.head.mfs_provider_id =
+              mfsProviderInfo(old).id;
+          }
           previousSubmittedBy = old.submitted_by
             || submittedBy466(existing.deviceId
               ? { type: 'device', id: existing.deviceId } : null,
@@ -1050,27 +1163,57 @@ export function createFamilyCardRegistryService(options = {}) {
               < PMT_CALCULATION_VERSION;
           const staleSourceLabel = !!payload
             && Number(payload.submitted_source_checked || 0) < 1;
+          const stalePhoneLabel = !!payload
+            && Number(payload.helping?.head_mobile_checked || 0) < 1;
+          const staleMfsLabel = !!payload
+            && Number(payload.helping?.mfs_provider_checked || 0) < 1;
           const needsFull = !payload || !payload.head_nid
             || !payload.ids_checked || stalePmtLabel
-            || staleSourceLabel;
+            || staleSourceLabel || stalePhoneLabel || staleMfsLabel;
           if (needsFull) {
             if (fullBlobBudget <= 0) {
               if (!payload) throw new Error('missing blob');
               payload = { ...payload,
                 ...(staleSourceLabel && doc.status === 'submitted'
                   ? { submitted_data_source_pending: true } : {}),
-                ...(stalePmtLabel ? {
-                  helping: { ...(payload.helping || {}),
+                ...(stalePhoneLabel
+                  ? { head_mobile_pending: true } : {}),
+                ...(staleMfsLabel
+                  ? { mfs_provider_pending: true } : {}),
+                helping: { ...(payload.helping || {}),
+                  ...(stalePhoneLabel
+                    ? { head_mobile: '', head_mobile_pending: true }
+                    : {}),
+                  ...(staleMfsLabel
+                    ? { mfs_provider_id: '', mfs_provider_name: '',
+                      mfs_provider_pending: true }
+                    : {}),
+                  ...(stalePmtLabel ? {
                     pmt_score: null, pmt_source: 'incomplete',
                     pmt_missing: [{ qid: 0,
-                      question: 'PMT হিসাব যাচাই বাকি — Refresh করুন' }] },
-                } : {}) };
+                      question: 'PMT হিসাব যাচাই বাকি — Refresh করুন' }],
+                  } : {}) } };
             } else {
               fullBlobBudget -= 1;
               const legacy = doc.blob ? doc : await col.findOne(
                 { _id: doc._id }, { projection: { blob: 1 } });
               if (!legacy || !legacy.blob) {
                 if (!payload) throw new Error('missing blob');
+                if (stalePhoneLabel || staleMfsLabel) {
+                  payload = { ...payload,
+                    ...(stalePhoneLabel
+                      ? { head_mobile_pending: true } : {}),
+                    ...(staleMfsLabel
+                      ? { mfs_provider_pending: true } : {}),
+                    helping: { ...(payload.helping || {}),
+                      ...(stalePhoneLabel
+                        ? { head_mobile: '', head_mobile_pending: true }
+                        : {}),
+                      ...(staleMfsLabel
+                        ? { mfs_provider_id: '', mfs_provider_name: '',
+                          mfs_provider_pending: true }
+                        : {}) } };
+                }
               } else {
                 const full = decryptPayload(legacy, secrets);
                 const healed = labelPayload(full);

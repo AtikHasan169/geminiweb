@@ -21,7 +21,12 @@ interface Helping {
   ward_no?: string;
   village?: string;
   post_code?: string;
+  head_mobile?: string;
   head_mobile_masked?: string;
+  head_mobile_pending?: boolean;
+  mfs_provider_id?: string;
+  mfs_provider_name?: string;
+  mfs_provider_pending?: boolean;
   pmt_score?: number | null;
   pmt_source?: 'server' | 'calculated' | 'incomplete' | string;
   pmt_missing?: { qid: number; question: string }[];
@@ -45,6 +50,11 @@ interface SavedFamilyMeta {
   head_name_bn?: string;
   head_name_en?: string;
   head_nid?: string;
+  head_mobile?: string;
+  head_mobile_pending?: boolean;
+  mfs_provider_id?: string;
+  mfs_provider_name?: string;
+  mfs_provider_pending?: boolean;
   source?: string | null;
   panel_version?: string | null;
   updated_at?: string;
@@ -356,7 +366,6 @@ function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
     ['Ward', h?.ward_no || ''],
     ['Village', h?.village || ''],
     ['Post code', h?.post_code || ''],
-    ['Head mobile', h?.head_mobile_masked || ''],
     ['First saved', family.first_saved_at ? fmtDate(family.first_saved_at) : ''],
     ['Last saved', family.last_saved_at || family.updated_at
       ? fmtDate(family.last_saved_at || family.updated_at) : ''],
@@ -654,6 +663,9 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
         f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
         f.helping?.ward_no, f.helping?.village, f.helping?.post_code, f.helping?.pmt_score,
+        f.head_mobile, f.helping?.head_mobile, f.helping?.head_mobile_masked,
+        f.mfs_provider_id, f.mfs_provider_name,
+        f.helping?.mfs_provider_id, f.helping?.mfs_provider_name,
         f.submitted_data_source?.data_source,
         f.submitted_data_source?.warning,
         f.submitted_data_source?.readback_source,
@@ -817,7 +829,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         aria-label="Search saved Family Card families"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search name, NID, Draft/Family ID, device, bhata account, ward, village or date…"
+        placeholder="Search name, NID, phone, bKash/Nagad, Draft/Family ID, device, ward, village or date…"
         className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
       />
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -924,20 +936,45 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                     {statusLabel(family.status)}
                   </span>
                 </div>
-                {(family.head_nid || family.application_id || family.family_id || family.draft_id) && (
-                  <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                    {family.head_nid && <CopyNid nid={family.head_nid} />}
-                    {family.application_id && (
-                      <CopyIdValue label="Application" value={family.application_id} />
+                <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                  {family.head_nid && <CopyNid nid={family.head_nid} />}
+                  {(family.head_mobile || family.helping?.head_mobile)
+                    ? (
+                      <CopyIdValue label="Phone"
+                        value={family.head_mobile || family.helping?.head_mobile || ''} />
+                    )
+                    : (
+                      <span className="inline-flex items-center gap-1.5 px-1 py-0.5">
+                        <span className="text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">Phone</span>
+                        <span className="font-mono text-xs font-medium text-slate-600 dark:text-slate-300">
+                          {(family.head_mobile_pending
+                            || family.helping?.head_mobile_pending)
+                            ? 'যাচাই বাকি — Refresh করুন' : '—'}
+                        </span>
+                      </span>
                     )}
-                    {family.family_id && (
-                      <CopyIdValue label="Family" value={family.family_id} />
-                    )}
-                    {family.draft_id && (
-                      <CopyIdValue label="Draft" value={family.draft_id} />
-                    )}
-                  </div>
-                )}
+                  <span className="inline-flex min-w-0 items-center gap-1.5 px-1 py-0.5">
+                    <span className="text-[10px] font-semibold tracking-[0.08em] text-slate-400 uppercase dark:text-slate-500">
+                      মোবাইল ব্যাংকিং হিসাব
+                    </span>
+                    <span className="min-w-0 text-xs font-medium break-words text-slate-600 dark:text-slate-300">
+                      {family.mfs_provider_name
+                        || family.helping?.mfs_provider_name
+                        || ((family.mfs_provider_pending
+                          || family.helping?.mfs_provider_pending)
+                          ? 'যাচাই বাকি — Refresh করুন' : '—')}
+                    </span>
+                  </span>
+                  {family.application_id && (
+                    <CopyIdValue label="Application" value={family.application_id} />
+                  )}
+                  {family.family_id && (
+                    <CopyIdValue label="Family" value={family.family_id} />
+                  )}
+                  {family.draft_id && (
+                    <CopyIdValue label="Draft" value={family.draft_id} />
+                  )}
+                </div>
               </div>
             </div>
 

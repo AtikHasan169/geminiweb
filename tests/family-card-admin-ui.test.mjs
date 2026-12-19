@@ -83,7 +83,7 @@ test('submitted-by concise: device + bhata account names only', () => {
   assert.match(card, /'First saved'/);
   assert.match(card, /'Last saved'/);
   assert.match(card, /'Submitted', family\.submitted_at/);
-  assert.match(card, /device, bhata account, ward, village or date/);
+  assert.match(card, /phone, bKash\/Nagad, Draft\/Family ID, device, ward, village or date/);
 });
 
 test('saved family card professional glass, definitions not chip soup', () => {
@@ -152,7 +152,7 @@ test('head NID in list row, profile and search', () => {
   assert.match(card, /<CopyNid nid=\{family\.head_nid\} \/>/);
   assert.match(card, /<CopyNid nid=\{profile\.head_nid\} \/>/);
   assert.match(card, /f\.head_name_en, f\.head_nid, f\.application_id, f\.draft_id/);
-  assert.match(card, /Search name, NID, Draft\/Family ID/);
+  assert.match(card, /Search name, NID, phone, bKash\/Nagad, Draft\/Family ID/);
 });
 
 test('NID/Application/Family/Draft click to copy, caches fast re-expand', () => {
@@ -319,4 +319,31 @@ test('v470 submitted data source/warning glass line in list and profile', () => 
   assert.match(card, /f\.submitted_data_source\?\.data_source/);
   assert.match(card, /f\.submitted_data_source\?\.warning/);
   assert.match(card, /f\.submitted_data_source\?\.fallback_fields/);
+});
+
+test('head phone + mobile banking provider in list preview and profile', () => {
+  assert.match(card, /head_mobile\?: string/);
+  assert.match(card, /mfs_provider_name\?: string/);
+  assert.match(card, /<CopyIdValue label="Phone"/);
+  assert.match(card, /family\.head_mobile \|\| family\.helping\?\.head_mobile/);
+  assert.match(card, /মোবাইল ব্যাংকিং হিসাব/);
+  assert.match(card, /family\.mfs_provider_name/);
+  assert.match(card, /head_mobile_pending/);
+  assert.match(card, /mfs_provider_pending/);
+  assert.match(card, /যাচাই বাকি — Refresh করুন/);
+  // Search covers phone and provider.
+  assert.match(card, /f\.head_mobile, f\.helping\?\.head_mobile/);
+  assert.match(card, /f\.mfs_provider_name/);
+  assert.match(card, /f\.helping\?\.mfs_provider_name/);
+  // Masked duplicate in submitted-by definitions is gone.
+  assert.doesNotMatch(card, /\['Head mobile', h\?\.head_mobile_masked/);
+
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /head_mobile\?: string/);
+  assert.match(view, /mfs_provider_name\?: string/);
+  assert.match(view, /\['মোবাইল নম্বর', headMobile/);
+  assert.match(view, /renderId\('মোবাইল নম্বর', headMobile\)/);
+  assert.match(view, /\['মোবাইল ব্যাংকিং হিসাব', mfsProviderName/);
+  assert.doesNotMatch(view, /head_mobile_masked \|\| ''/);
 });
