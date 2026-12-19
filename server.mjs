@@ -159,6 +159,7 @@ import {
   familyCardRegistryAdminGet,
   familyCardRegistryAdminJson,
   familyCardRegistryAdminList,
+  familyCardRegistryAdminPhoto,
   familyCardRegistryAdminThumb,
   familyCardRegistryCheck,
   familyCardRegistrySave,
@@ -858,7 +859,7 @@ async function route(req, res) {
   // issued Admin session only (same strict gate as Income Tax
   // profiles) — API key, device token and passwords alone get 401.
   const fcAdminMatch = method === 'GET'
-    && pathname.match(/^\/api\/admin\/family-card\/(fcfam_[a-f0-9]{64})(?:\/(json|thumb))?$/);
+    && pathname.match(/^\/api\/admin\/family-card\/(fcfam_[a-f0-9]{64})(?:\/(json|thumb|photo\/(?:image|signature|house_image)))?$/);
   if (fcAdminMatch) {
     if (!hasAdminSession(req)) {
       sendJson(res, 401, {
@@ -870,7 +871,7 @@ async function route(req, res) {
       return;
     }
     const [, fcId, fcKind] = fcAdminMatch;
-    const verdict = (fcKind === 'thumb'
+    const verdict = (fcKind === 'thumb' || (fcKind || '').startsWith('photo/')
       ? FAMILY_CARD_THUMB_LIMIT : FAMILY_CARD_ADMIN_LIMIT)
       .hit(`admin:${clientIp(req)}`);
     if (!verdict.allowed) {
@@ -880,8 +881,11 @@ async function route(req, res) {
       }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
       return;
     }
-    if (fcKind === 'thumb') {
-      const { status, payload } = await familyCardRegistryAdminThumb(fcId);
+    if (fcKind === 'thumb' || (fcKind || '').startsWith('photo/')) {
+      const { status, payload } = fcKind === 'thumb'
+        ? await familyCardRegistryAdminThumb(fcId)
+        : await familyCardRegistryAdminPhoto(
+          fcId, fcKind.slice('photo/'.length));
       if (status !== 200 || !payload.data) {
         sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
         return;
@@ -898,7 +902,9 @@ async function route(req, res) {
       return;
     }
     if (!fcKind) {
-      const { status, payload } = await familyCardRegistryAdminGet(fcId);
+      const { status, payload } = await familyCardRegistryAdminGet(fcId, {
+        photos: query.photos === 'meta' ? 'meta' : 'full',
+      });
       sendJson(res, status, payload, { ...cors, 'Cache-Control': 'no-store' });
       return;
     }
@@ -2689,7 +2695,7 @@ async function route(req, res) {
       || /^\/api\/(?:admin|device)\/dm\/[^/]+\/messages(?:\/.+)?$/.test(pathname)
       || /^\/api\/admin\/family-card\/submissions\/[^/]+$/.test(pathname)
       || pathname === '/api/admin/family-card'
-      || /^\/api\/admin\/family-card\/fcfam_[a-f0-9]{64}(?:\/json)?$/.test(pathname)
+      || /^\/api\/admin\/family-card\/fcfam_[a-f0-9]{64}(?:\/(?:json|thumb|photo\/(?:image|signature|house_image)))?$/.test(pathname)
       || /^\/(?:gemini\/)?v1beta\/models\//.test(pathname)) {
       sendError(res, 405, 'Method Not Allowed', {}, cors);
     } else {

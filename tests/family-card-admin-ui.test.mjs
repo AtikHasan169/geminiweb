@@ -8,12 +8,26 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const card = fs.readFileSync(
   path.join(ROOT, 'ui/src/components/FamilyCardAdminCard.tsx'), 'utf8');
 
-test('saved families fetch times out with exact Refresh status', () => {
+test('saved families fetch timeout/retry exact, profile photos lazy binary', () => {
   assert.match(card, /const FETCH_TIMEOUT_MS = 15_000/);
+  assert.match(card, /const PROFILE_FETCH_TIMEOUT_MS = 45_000/);
   assert.match(card, /new AbortController\(\)/);
   assert.match(card, /Saved families list/);
-  assert.match(card, /timed out after/);
-  assert.match(card, /Tap Refresh to try again/);
+  assert.match(card, /did not finish within/);
+  assert.match(card, /download\/connection too slow or server did not answer/);
+  assert.doesNotMatch(card, /server\/MongoDB did not answer/);
+  assert.match(card, /retryOnce: true/);
+  assert.match(card, /store_timeout/);
+  assert.match(card, /store_unavailable/);
+  assert.match(card, /\?photos=meta/);
+  assert.match(card, /\/photo\/\$\{slot\}/);
+  assert.match(card, /loadProfilePhotos/);
+  assert.match(card, /URL\.createObjectURL\(blob\)/);
+  assert.match(card, /photo_error: failed/);
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /ছবি লোড হচ্ছে/);
+  assert.match(view, /ছবি লোড হয়নি/);
 });
 
 test('saved families auth, empty and count states are exact', () => {

@@ -255,6 +255,60 @@ test('admin list uses encrypted label, full blob only for profile', async () => 
   assert.equal(profile.payload.profile.status, 'submitted');
 });
 
+test('admin profile photo-meta small, photo binary slots, JSON full', async () => {
+  const { service } = makeService();
+  await service.save(saveBody(HEAD_A, {
+    photos: {
+      head: [], other: [],
+      pulled: [
+        { slot: 'image', name: 'a.jpg', dataUrl: PHOTO },
+        { slot: 'signature', name: 's.jpg', dataUrl: PHOTO },
+        { slot: 'house_image', name: 'h.jpg', dataUrl: PHOTO },
+      ],
+    },
+  }), DEVICE);
+  const list = await service.adminList({});
+  const id = list.payload.families[0].id;
+  const meta = await service.adminGet(id, { photos: 'meta' });
+  assert.equal(meta.status, 200);
+  assert.equal(meta.payload.profile.photos.pulled.length, 3);
+  assert.equal(meta.payload.profile.photos.pulled[0].has_photo, true);
+  assert.ok(!JSON.stringify(meta.payload).includes('/9j/4AAQ'),
+    'profile meta carries no photo bytes');
+  for (const slot of ['image', 'signature', 'house_image']) {
+    const photo = await service.adminPhoto(id, slot);
+    assert.equal(photo.status, 200, slot);
+    assert.equal(photo.payload.mimeType, 'image/jpeg');
+    assert.ok(photo.payload.data.length > 0);
+  }
+  assert.equal((await service.adminPhoto(id, 'passport')).status, 400);
+  const full = await service.adminGet(id);
+  assert.equal(full.payload.profile.photos.pulled[0].dataUrl, PHOTO,
+    'default profile remains full for compatibility');
+  const json = await service.adminJson(id);
+  const imported = JSON.parse(json.payload.data.toString('utf8'));
+  assert.equal(imported.images.pulled.length, 3);
+  assert.equal(imported.images.pulled[0].dataUrl, PHOTO,
+    'Download JSON remains full');
+});
+
+test('admin profile timeout names profile, not list/Auto-Fill', async () => {
+  const hanging = {
+    async createIndex() { return 'idx'; },
+    async findOne() { return new Promise(() => {}); },
+  };
+  const service = createFamilyCardRegistryService({
+    collection: hanging, secret: 'test-registry-secret', adminTimeoutMs: 25,
+  });
+  const id = `fcfam_${'a'.repeat(64)}`;
+  const profile = await service.adminGet(id, { photos: 'meta' });
+  assert.equal(profile.status, 503);
+  assert.equal(profile.payload.code, 'store_timeout');
+  assert.match(profile.payload.error, /Saved family profile timed out on server/);
+  assert.match(profile.payload.error, /MongoDB did not answer/);
+  assert.doesNotMatch(profile.payload.error, /Auto-Fill/);
+});
+
 test('admin list timeout is exact 503, never stuck loading', async () => {
   const hanging = {
     async createIndex() { return 'idx'; },

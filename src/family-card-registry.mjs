@@ -316,15 +316,22 @@ export function createFamilyCardRegistryService(options = {}) {
       } catch (err) {
         logStoreError('connect', err);
         return errorResult(503, 'store_unavailable',
-          `Family checker ${action} failed on server — MongoDB `
-          + 'connection failed (unreachable). Press Auto-Fill again '
-          + 'to retry.');
+          action.startsWith('admin-') || action === 'list'
+            ? `Saved family ${action.replace('admin-', '')} failed on server `
+              + '— MongoDB connection failed (unreachable). Tap Refresh '
+              + 'to try again.'
+            : `Family checker ${action} failed on server — MongoDB `
+              + 'connection failed (unreachable). Press Auto-Fill again '
+              + 'to retry.');
       }
       if (!col) {
         logStoreError('connect', new Error('MongoDB not configured'));
         return errorResult(503, 'store_unavailable',
-          `Family checker ${action} failed on server — MongoDB is `
-          + 'not configured on the backend.');
+          action.startsWith('admin-') || action === 'list'
+            ? `Saved family ${action.replace('admin-', '')} failed on server `
+              + '— MongoDB is not configured on the backend.'
+            : `Family checker ${action} failed on server — MongoDB is `
+              + 'not configured on the backend.');
       }
       try {
         if (typeof col.createIndex === 'function' && !indexedCollections.has(col)) {
@@ -347,9 +354,13 @@ export function createFamilyCardRegistryService(options = {}) {
         }
         logStoreError('operation', err);
         return errorResult(503, 'store_unavailable',
-          `Family checker ${action} failed on server — MongoDB `
-          + 'operation failed (unreachable or rejected). Press '
-          + 'Auto-Fill again to retry.');
+          action.startsWith('admin-') || action === 'list'
+            ? `Saved family ${action.replace('admin-', '')} failed on server `
+              + '— MongoDB operation failed (unreachable or rejected). '
+              + 'Tap Refresh to try again.'
+            : `Family checker ${action} failed on server — MongoDB `
+              + 'operation failed (unreachable or rejected). Press '
+              + 'Auto-Fill again to retry.');
       }
     };
     const runTimed = async () => {
@@ -366,9 +377,13 @@ export function createFamilyCardRegistryService(options = {}) {
                 action === 'list'
                   ? `Saved families timed out after ${Math.ceil(timeoutMs / 1000)} seconds `
                     + '— MongoDB did not answer. Tap Refresh to try again.'
-                  : `Family checker ${action} timed out on server after `
-                    + `${Math.ceil(timeoutMs / 1000)} seconds — MongoDB did not `
-                    + 'answer. Press Auto-Fill again to retry.'));
+                  : action.startsWith('admin-')
+                    ? `Saved family ${action.replace('admin-', '')} timed out `
+                      + `on server after ${Math.ceil(timeoutMs / 1000)} seconds `
+                      + '— MongoDB did not answer. Tap Refresh to try again.'
+                    : `Family checker ${action} timed out on server after `
+                      + `${Math.ceil(timeoutMs / 1000)} seconds — MongoDB did not `
+                      + 'answer. Press Auto-Fill again to retry.'));
             }, timeoutMs);
           }),
         ]);
@@ -462,7 +477,27 @@ export function createFamilyCardRegistryService(options = {}) {
       photo_count: doc.photoCount || 0,
     };
   }
-  function profileView(doc, payload) {
+  // Profile JSON without photo bytes: full dataUrls made the
+  // profile response megabytes on mobile data and the browser
+  // aborted before it finished. Metadata keeps slot/name and
+  // whether bytes exist; Admin UI then loads each photo as a
+  // separate binary response. Download JSON stays full.
+  function photoMetaView(photos) {
+    const out = {};
+    for (const [cat, rows] of Object.entries(
+      isPlainObject(photos) ? photos : {})) {
+      out[cat] = (Array.isArray(rows) ? rows : []).map((ph) => ({
+        name: ph && typeof ph.name === 'string' ? ph.name : '',
+        slot: ph && typeof ph.slot === 'string' ? ph.slot : '',
+        has_photo: !!(ph && (ph.dataUrl || ph.base64)),
+      }));
+    }
+    for (const cat of ['head', 'other', 'pulled']) {
+      if (!Array.isArray(out[cat])) out[cat] = [];
+    }
+    return out;
+  }
+  function profileView(doc, payload, options = {}) {
     return {
       id: doc._id,
       ...metaView(doc, payload),
@@ -471,7 +506,9 @@ export function createFamilyCardRegistryService(options = {}) {
       family: payload.family,
       pmt_score: derivePmtScore(payload),
       pmt_rows: familyPmtDisplayRows(payload.family),
-      photos: payload.photos || { head: [], other: [], pulled: [] },
+      photos: options.photoMeta
+        ? photoMetaView(payload.photos)
+        : (payload.photos || { head: [], other: [], pulled: [] }),
       result: payload.result || null,
       bhata_user: payload.bhata_user ? { ...payload.bhata_user,
         mobile: maskMobile466(payload.bhata_user.mobile) } : null,
@@ -534,7 +571,7 @@ export function createFamilyCardRegistryService(options = {}) {
       data: Buffer.from(b64.replace(/\s+/g, ''), 'base64'),
     });
   }
-  async function loadAdminDoc(id) {
+  async function loadAdminDoc(id, actionLabel = 'profile') {
     if (!/^fcfam_[a-f0-9]{64}$/.test(String(id || ''))) {
       return { error: validationError('Saved family id is invalid.') };
     }
@@ -546,7 +583,7 @@ export function createFamilyCardRegistryService(options = {}) {
           'Saved family not found.') };
       }
       return { doc, payload: decryptPayload(doc, secrets) };
-    }, { timeoutMs: adminTimeoutMs, action: 'list' });
+    }, { timeoutMs: adminTimeoutMs, action: `admin-${actionLabel}` });
   }
 
   async function check(body) {
@@ -853,13 +890,47 @@ export function createFamilyCardRegistryService(options = {}) {
     }, { timeoutMs: adminTimeoutMs, action: 'list' });
   }
 
-  async function adminGet(id) {
-    const loaded = await loadAdminDoc(id);
+  async function adminGet(id, options = {}) {
+    const loaded = await loadAdminDoc(id, 'profile');
     if (loaded.error) return loaded.error;
     if (loaded.status) return loaded;
     return result(200, {
-      ok: true, profile: profileView(loaded.doc, loaded.payload),
+      ok: true,
+      profile: profileView(loaded.doc, loaded.payload, {
+        photoMeta: options.photos === 'meta',
+      }),
     });
+  }
+  // One profile photo as binary bytes (Admin-session gated in
+  // server.mjs). Keeps the profile JSON small; a slow photo no
+  // longer blocks the whole profile. Slot names are canonical
+  // bhata slots; aliases match BhataProfileView bySlot lists.
+  async function adminPhoto(id, slot) {
+    const aliases = {
+      image: ['image', 'applicant', 'applicant_photo', 'photo'],
+      signature: ['signature'],
+      house_image: ['house_image', 'house', 'home', 'house_photo'],
+    }[String(slot || '')];
+    if (!aliases) return validationError('Saved family photo slot is invalid.');
+    const loaded = await loadAdminDoc(id, 'photo');
+    if (loaded.error) return loaded.error;
+    if (loaded.status) return loaded;
+    const photos = (loaded.payload && loaded.payload.photos) || {};
+    const pulled = Array.isArray(photos.pulled) ? photos.pulled : [];
+    const all = ['pulled', 'head', 'other']
+      .flatMap((cat) => (Array.isArray(photos[cat]) ? photos[cat] : []));
+    const hit = pulled.find((ph) => aliases.includes(
+      String((ph && ph.slot) || '').toLowerCase()))
+      || all.find((ph) => aliases.includes(
+        String((ph && ph.slot) || '').toLowerCase()));
+    const raw = hit
+      ? String(hit.dataUrl || hit.base64 || '')
+      : (slot === 'image' ? applicantPhotoRaw(loaded.payload) : '');
+    if (!raw) {
+      return errorResult(404, 'no_photo',
+        'No photo saved for this slot.');
+    }
+    return thumbResult(raw);
   }
   // Applicant photo thumbnail for the Admin list (visible before
   // Profile expand). Admin-session gated in server.mjs; bytes
@@ -899,10 +970,10 @@ export function createFamilyCardRegistryService(options = {}) {
         });
       } catch { /* next save writes thumbBlob */ }
       return thumbResult(raw);
-    }, { timeoutMs: adminTimeoutMs, action: 'list' });
+    }, { timeoutMs: adminTimeoutMs, action: 'admin-photo' });
   }
   async function adminJson(id) {
-    const loaded = await loadAdminDoc(id);
+    const loaded = await loadAdminDoc(id, 'JSON');
     if (loaded.error) return loaded.error;
     if (loaded.status) return loaded;
     const body = Buffer.from(
@@ -914,7 +985,7 @@ export function createFamilyCardRegistryService(options = {}) {
     });
   }
 
-  return { check, save, adminList, adminGet, adminJson, adminThumb };
+  return { check, save, adminList, adminGet, adminJson, adminThumb, adminPhoto };
 }
 
 
@@ -961,6 +1032,9 @@ const defaultService = createFamilyCardRegistryService();
 export const familyCardRegistryCheck = (body) => defaultService.check(body);
 export const familyCardRegistrySave = (body, actor) => defaultService.save(body, actor);
 export const familyCardRegistryAdminList = (query) => defaultService.adminList(query);
-export const familyCardRegistryAdminGet = (id) => defaultService.adminGet(id);
+export const familyCardRegistryAdminGet = (id, options) =>
+  defaultService.adminGet(id, options);
 export const familyCardRegistryAdminJson = (id) => defaultService.adminJson(id);
 export const familyCardRegistryAdminThumb = (id) => defaultService.adminThumb(id);
+export const familyCardRegistryAdminPhoto = (id, slot) =>
+  defaultService.adminPhoto(id, slot);

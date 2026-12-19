@@ -51,6 +51,8 @@ interface SavedPhoto {
   slot?: string;
   base64?: string;
   dataUrl?: string;
+  has_photo?: boolean;
+  photo_error?: boolean;
 }
 
 interface SavedFamilyProfile extends SavedFamilyMeta {
@@ -78,25 +80,104 @@ function headOf(profile: SavedFamilyProfile | null): Record<string, unknown> {
     ? head as Record<string, unknown> : {};
 }
 const FETCH_TIMEOUT_MS = 15_000;
+// Profile/JSON/photo bodies can be large on mobile data. The
+// old 15s abort covered only response headers, then claimed
+// MongoDB did not answer even when the download was simply
+// slow. Profile payloads now exclude photo bytes, photos load
+// as separate binary responses, and these GETs get a bounded
+// 45s body-covering timeout plus one automatic retry.
+const PROFILE_FETCH_TIMEOUT_MS = 45_000;
 
-async function fetchWithTimeout(
-  input: string, init: RequestInit, label: string,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(
-        `${label} timed out after ${FETCH_TIMEOUT_MS / 1000} seconds `
-        + '— server/MongoDB did not answer. Tap Refresh to try again.');
+interface FetchBodyOptions {
+  timeoutMs?: number;
+  retryOnce?: boolean;
+}
+
+async function fetchBodyWithTimeout<T>(
+  input: string,
+  init: RequestInit,
+  label: string,
+  read: (res: Response) => Promise<T>,
+  shouldRetry: (res: Response, data: T) => boolean,
+  options: FetchBodyOptions = {},
+): Promise<{ res: Response; data: T }> {
+  const timeoutMs = options.timeoutMs || FETCH_TIMEOUT_MS;
+  const attempts = options.retryOnce ? 2 : 1;
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      const res = await fetch(input, { ...init, signal: controller.signal });
+      // Timer stays active while the body downloads/parses.
+      const data = await read(res);
+      if (attempt < attempts && shouldRetry(res, data)) {
+        await new Promise((r) => window.setTimeout(r, 800));
+        continue;
+      }
+      return { res, data };
+    } catch (err) {
+      lastError = timedOut
+        ? new Error(
+          `${label} did not finish within ${timeoutMs / 1000} seconds `
+          + '— download/connection too slow or server did not answer. '
+          + 'Tap Refresh/Profile again.')
+        : new Error(
+          `${label} could not reach the server. Check connection, `
+          + 'then tap Refresh/Profile again.');
+      if (attempt < attempts) {
+        await new Promise((r) => window.setTimeout(r, 800));
+        continue;
+      }
+      throw lastError;
+    } finally {
+      window.clearTimeout(timer);
     }
-    throw new Error(
-      `${label} could not reach the server. Check connection, then tap Refresh.`);
-  } finally {
-    window.clearTimeout(timer);
   }
+  throw lastError || new Error(`${label} could not load.`);
+}
+
+async function fetchJsonWithTimeout<T>(
+  input: string, init: RequestInit, label: string,
+  options: FetchBodyOptions = {},
+): Promise<{ res: Response; data: T }> {
+  return fetchBodyWithTimeout<T>(
+    input, init, label,
+    async (res) => res.json().catch(() => ({})) as Promise<T>,
+    (res, data) => res.status === 503
+      && ['store_timeout', 'store_unavailable'].includes(
+        String((data as { code?: string })?.code || '')),
+    options,
+  );
+}
+
+async function fetchBlobWithTimeout(
+  input: string, init: RequestInit, label: string,
+  options: FetchBodyOptions = {},
+): Promise<{
+  res: Response; blob: Blob;
+  data: { error?: string; detail?: string; code?: string };
+}> {
+  const out = await fetchBodyWithTimeout(
+    input, init, label,
+    async (res) => (res.ok
+      ? { blob: await res.blob(), data: {} }
+      : {
+        blob: new Blob([]),
+        data: await res.json().catch(() => ({})) as {
+          error?: string; detail?: string; code?: string;
+        },
+      }),
+    (res, data) => res.status === 503
+      && ['store_timeout', 'store_unavailable'].includes(
+        String(data.data?.code || '')),
+    options,
+  );
+  return { res: out.res, blob: out.data.blob, data: out.data.data };
 }
 
 function fmtDate(v?: string | null): string {
@@ -227,12 +308,11 @@ function FamilyThumb({ id, photoCount, cacheKey, headers }: {
     if (!photoCount || thumbCache.has(key)) return undefined;
     let alive = true;
     let url = '';
-    fetchWithTimeout(`/api/admin/family-card/${id}/thumb`, {
+    fetchBlobWithTimeout(`/api/admin/family-card/${id}/thumb`, {
       headers: headers(), cache: 'no-store',
     }, 'Applicant photo thumbnail')
-      .then(async (res) => {
+      .then(async ({ res, blob }) => {
         if (!res.ok) return;
-        const blob = await res.blob();
         if (!alive || !blob.size) return;
         url = URL.createObjectURL(blob);
         thumbCache.set(key, url);
@@ -276,6 +356,14 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
   const [loadedAt, setLoadedAt] = useState(() => listCache?.loadedAt || '');
   const [total, setTotal] = useState(() => listCache?.total || 0);
   const profileRef = useRef<HTMLDivElement | null>(null);
+  const profilePhotoUrlsRef = useRef<string[]>([]);
+  const revokeProfilePhotoUrls = useCallback(() => {
+    for (const url of profilePhotoUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    profilePhotoUrlsRef.current = [];
+  }, []);
+  useEffect(() => revokeProfilePhotoUrls, [revokeProfilePhotoUrls]);
   // Stable load: parent Admin re-renders (usage poll, device
   // updates) and sliding-token rotation must not retrigger the
   // list fetch or remount/flicker this card. Token is read from
@@ -293,13 +381,12 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
     const run = (async () => {
       setBusy('list'); setError('');
       try {
-        const res = await fetchWithTimeout('/api/admin/family-card?limit=100', {
-          headers: headers(), cache: 'no-store',
-        }, 'Saved families list');
-        const data = await res.json().catch(() => ({})) as {
+        const { res, data } = await fetchJsonWithTimeout<{
           families?: SavedFamilyMeta[]; count?: number; returned?: number;
           error?: string; detail?: string;
-        };
+        }>('/api/admin/family-card?limit=100', {
+          headers: headers(), cache: 'no-store',
+        }, 'Saved families list', { timeoutMs: 30_000, retryOnce: true });
         if (res.status === 401) {
           // Exact status only. Calling onUnauthorized here locked
           // the whole Admin view, remounted every card on unlock,
@@ -385,15 +472,67 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
     });
   }, [families, query, deviceFilter, dateFilter, exactDate, rangeFrom, rangeTo]);
 
+  async function loadProfilePhotos(
+    id: string, profileData: SavedFamilyProfile,
+  ) {
+    const slots: [string, string[]][] = [
+      ['image', ['image', 'applicant', 'applicant_photo', 'photo']],
+      ['signature', ['signature']],
+      ['house_image', ['house_image', 'house', 'home', 'house_photo']],
+    ];
+    const all = Object.values(profileData.photos || {}).flat();
+    await Promise.all(slots.map(async ([slot, aliases]) => {
+      const present = all.some((ph) => aliases.includes(
+        String(ph.slot || '').toLowerCase())
+        && (ph.has_photo || ph.dataUrl || ph.base64));
+      if (!present) return;
+      let objectUrl = '';
+      let failed = false;
+      try {
+        const { res, blob } = await fetchBlobWithTimeout(
+          `/api/admin/family-card/${id}/photo/${slot}`, {
+            headers: headers(), cache: 'no-store',
+          }, 'Saved family photo',
+          { timeoutMs: PROFILE_FETCH_TIMEOUT_MS, retryOnce: true });
+        if (!res.ok || !blob.size) failed = true;
+        else {
+          objectUrl = URL.createObjectURL(blob);
+          profilePhotoUrlsRef.current.push(objectUrl);
+        }
+      } catch {
+        failed = true;
+      }
+      setProfile((prev) => {
+        if (!prev || prev.id !== id) return prev;
+        const photos = { ...(prev.photos || {}) };
+        const pulled = [...(photos.pulled || [])];
+        const idx = pulled.findIndex((ph) => aliases.includes(
+          String(ph.slot || '').toLowerCase()));
+        const entry: SavedPhoto = {
+          ...(idx >= 0 ? pulled[idx] : {}),
+          slot,
+          has_photo: true,
+          photo_error: failed,
+          ...(objectUrl ? { dataUrl: objectUrl } : {}),
+        };
+        if (idx >= 0) pulled[idx] = entry;
+        else pulled.push(entry);
+        photos.pulled = pulled;
+        return { ...prev, photos };
+      });
+    }));
+  }
+
   async function viewProfile(id: string) {
     setBusy(`profile:${id}`); setError('');
+    revokeProfilePhotoUrls();
     try {
-      const res = await fetchWithTimeout(`/api/admin/family-card/${id}`, {
-        headers: headers(), cache: 'no-store',
-      }, 'Saved family profile');
-      const data = await res.json().catch(() => ({})) as {
+      const { res, data } = await fetchJsonWithTimeout<{
         profile?: SavedFamilyProfile; error?: string; detail?: string;
-      };
+      }>(`/api/admin/family-card/${id}?photos=meta`, {
+        headers: headers(), cache: 'no-store',
+      }, 'Saved family profile',
+      { timeoutMs: PROFILE_FETCH_TIMEOUT_MS, retryOnce: true });
       if (res.status === 401) {
         setError(data.error || data.detail
           || 'Saved Family Card profile requires an Admin login session. Sign in again.');
@@ -408,6 +547,9 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
       window.setTimeout(() => {
         profileRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 50);
+      // Photos load separately as binary; a slow/failed photo
+      // shows its exact slot state and never blocks profile.
+      void loadProfilePhotos(id, data.profile);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Profile could not load.');
     } finally { setBusy(''); }
@@ -416,21 +558,20 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
   async function downloadJson(id: string) {
     setBusy(`json:${id}`); setError('');
     try {
-      const res = await fetchWithTimeout(`/api/admin/family-card/${id}/json`, {
-        headers: headers(), cache: 'no-store',
-      }, 'Saved family JSON');
+      const { res, blob, data } = await fetchBlobWithTimeout(
+        `/api/admin/family-card/${id}/json`, {
+          headers: headers(), cache: 'no-store',
+        }, 'Saved family JSON',
+        { timeoutMs: PROFILE_FETCH_TIMEOUT_MS, retryOnce: true });
       if (res.status === 401) {
-        const data = await res.json().catch(() => ({})) as { error?: string; detail?: string };
         setError(data.error || data.detail
           || 'Saved Family Card JSON requires an Admin login session. Sign in again.');
         return;
       }
       if (!res.ok) {
-        const data = await res.json().catch(() => ({})) as { error?: string; detail?: string };
         throw new Error(data.error || data.detail
           || `JSON download failed (HTTP ${res.status}).`);
       }
-      const blob = await res.blob();
       const disposition = res.headers.get('Content-Disposition') || '';
       // Prefer RFC 5987 filename* so Bangla panel-Export names
       // stay exact; filename= is only the ASCII fallback.

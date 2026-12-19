@@ -9,7 +9,10 @@ import type { ReactNode } from 'react';
  * Bangla option labels come from the bhata offline reference lookups.
  */
 
-export interface BhataPhoto { name?: string; slot?: string; base64?: string; dataUrl?: string }
+export interface BhataPhoto {
+  name?: string; slot?: string; base64?: string; dataUrl?: string;
+  has_photo?: boolean; photo_error?: boolean;
+}
 export interface BhataProfileData {
   status?: string;
   draft_id?: string;
@@ -104,7 +107,7 @@ function PhotoBox({ title, photo, tall }: { title: string; photo?: BhataPhoto; t
     <figure className="border border-slate-400 bg-white p-1.5 text-center">
       {src
         ? <img src={src} alt={title} className={`w-full object-cover ${tall ? 'h-36' : 'h-24'}`} />
-        : <div className={`flex w-full items-center justify-center bg-slate-50 text-xs text-slate-400 ${tall ? 'h-36' : 'h-24'}`}>ছবি নেই</div>}
+        : <div className={`flex w-full items-center justify-center bg-slate-50 px-2 text-center text-xs text-slate-400 ${tall ? 'h-36' : 'h-24'}`}>{photo?.photo_error ? 'ছবি লোড হয়নি' : photo?.has_photo ? 'ছবি লোড হচ্ছে…' : 'ছবি নেই'}</div>}
       <figcaption className="pt-1 text-xs font-semibold text-slate-700">{title}</figcaption>
     </figure>
   );
