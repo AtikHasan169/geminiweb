@@ -66,7 +66,8 @@ function saveBody(head, extra = {}) {
   return {
     ...head, status: 'submitted', draft_id: 'draft-1', family_id: 'fam-1',
     source: 'normal', panel_version: 'v4.9.455-live',
-    family: { head: { nid: head.head_nid, dob: head.head_dob, name_en: 'TEST' },
+    family: { head: { nid: head.head_nid, dob: head.head_dob,
+        name_bn: 'টেস্ট নাম', name_en: 'TEST' },
       family_members: [], token: 'must-strip' },
     photos: { head: [{ name: 'Card.jpg', base64: '/9j/4AAQ' }],
       other: [], pulled: [{ slot: 'image', name: 'a.jpg', dataUrl: PHOTO }] },
@@ -101,14 +102,34 @@ test('same draft/family ID different head conflicts on check and save', async ()
   const check = await service.check({ ...HEAD_B, draft_id: 'draft-1' });
   assert.equal(check.payload.conflict, true);
   assert.equal(check.payload.code, 'id_conflict');
+  // v4.9.472: conflict alert names the showed person.
+  assert.equal(check.payload.conflict_head_name_bn, 'টেস্ট নাম');
+  assert.equal(check.payload.conflict_head_name_en, 'TEST');
+  assert.match(check.payload.error, /saved head: টেস্ট নাম \(TEST\)/);
   assert.ok(!JSON.stringify(check.payload).includes(HEAD_A.head_nid));
   const save = await service.save(saveBody(HEAD_B), DEVICE);
   assert.equal(save.status, 409);
   assert.equal(save.payload.code, 'id_conflict');
+  assert.equal(save.payload.conflict_head_name_bn, 'টেস্ট নাম');
+  assert.equal(save.payload.conflict_head_name_en, 'TEST');
+  assert.match(save.payload.error, /saved head: টেস্ট নাম \(TEST\)/);
   const stillA = await service.check({ ...HEAD_A });
   assert.equal(stillA.payload.found, true);
   const notB = await service.check({ ...HEAD_B });
   assert.equal(notB.payload.found, false);
+});
+
+test('conflict without saved head name stays blank, never invented', async () => {
+  const { service } = makeService();
+  const body = saveBody(HEAD_A);
+  delete body.family.head.name_bn;
+  delete body.family.head.name_en;
+  await service.save(body, DEVICE);
+  const check = await service.check({ ...HEAD_B, draft_id: 'draft-1' });
+  assert.equal(check.payload.conflict, true);
+  assert.equal(check.payload.conflict_head_name_bn, '');
+  assert.equal(check.payload.conflict_head_name_en, '');
+  assert.ok(!check.payload.error.includes('saved head:'));
 });
 
 test('same head update upserts one record, old IDs still conflict', async () => {

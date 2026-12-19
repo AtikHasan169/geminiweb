@@ -671,6 +671,43 @@ export function createFamilyCardRegistryService(options = {}) {
       helping: payload ? helping466(payload) : null,
     };
   }
+  // (v4.9.472) Conflict alert must name the person: the panel
+  // shows whose saved family owns the Draft/Family ID, so the
+  // operator sees the showed person's name, not only "different
+  // family". Check/save are authenticated panel-device/Admin
+  // only; name comes from the encrypted label, full payload as
+  // fallback. Missing name stays blank, never invented.
+  function savedHeadName(doc, secrets) {
+    const text = (v) => (typeof v === 'string' && v.length <= 200
+      ? v.trim() : '');
+    try {
+      if (doc && doc.labelBlob) {
+        const label = decryptBlob(doc.labelBlob, secrets);
+        const bn = text(label && label.head_name_bn);
+        const en = text(label && label.head_name_en);
+        if (bn || en) return { bn, en };
+      }
+    } catch { /* fall through to full payload */ }
+    try {
+      const payload = decryptPayload(doc, secrets);
+      const head = payload && isPlainObject(payload.family)
+        && isPlainObject(payload.family.head)
+        ? payload.family.head : {};
+      return {
+        bn: text(payload?.head_name_bn || head.name_bn || head.nameBn),
+        en: text(payload?.head_name_en || head.name_en || head.nameEn),
+      };
+    } catch {
+      return { bn: '', en: '' };
+    }
+  }
+  function savedHeadNameText(name) {
+    if (!name) return '';
+    if (name.bn && name.en && name.bn !== name.en) {
+      return `${name.bn} (${name.en})`;
+    }
+    return name.bn || name.en || '';
+  }
   async function findByHashes(col, field, variants) {
     if (!variants.length) return null;
     // Real Mongo: array field + $in. Fake collections in tests
@@ -883,11 +920,18 @@ export function createFamilyCardRegistryService(options = {}) {
         const doc = await findByHashes(
           col, field, hashVariants(secrets, kind, value));
         if (doc && !intersects(doc.headHashes, headVariants)) {
+          const conflictName = savedHeadName(doc, secrets);
+          const conflictNameText = savedHeadNameText(conflictName);
           return result(200, {
             ok: true, found: false, conflict: true,
             code: 'id_conflict', id_type: kind,
-            error: `This ${kind} ID is already saved for a different family `
-              + '(head NID + date of birth differ). Stop — do not save or upload.',
+            conflict_head_name_bn: conflictName.bn,
+            conflict_head_name_en: conflictName.en,
+            error: `This ${kind} ID is already saved for a different family`
+              + (conflictNameText
+                ? ` — saved head: ${conflictNameText}` : '')
+              + ' (head NID + date of birth differ). '
+              + 'Stop — do not save or upload.',
           });
         }
       }
@@ -991,9 +1035,17 @@ export function createFamilyCardRegistryService(options = {}) {
         if (!variants.length) continue;
         const other = await findByHashes(col, field, variants);
         if (other && !intersects(other.headHashes, headVariants)) {
-          return errorResult(409, 'id_conflict',
-            `This ${kind} ID is already saved for a different family `
-            + '(head NID + date of birth differ). Not saved.');
+          const conflictName = savedHeadName(other, secrets);
+          const conflictNameText = savedHeadNameText(conflictName);
+          return result(409, {
+            ok: false, code: 'id_conflict',
+            conflict_head_name_bn: conflictName.bn,
+            conflict_head_name_en: conflictName.en,
+            error: `This ${kind} ID is already saved for a different family`
+              + (conflictNameText
+                ? ` — saved head: ${conflictNameText}` : '')
+              + ' (head NID + date of birth differ). Not saved.',
+          });
         }
       }
       const existing = await findByHashes(col, 'headHashes', headVariants);
