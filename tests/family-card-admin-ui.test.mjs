@@ -289,3 +289,34 @@ test('profile shows every member income and household total once', () => {
   assert.match(view, /মোট বার্ষিক আয় \(টাকা\)/);
   assert.match(view, /formatIncome\(income\.total\)/);
 });
+
+test('v470 submitted data source/warning glass line in list and profile', () => {
+  assert.match(card, /interface SubmittedDataSource/);
+  assert.match(card, /submitted_data_source\?: SubmittedDataSource \| null/);
+  assert.match(card, /submitted_data_source_pending\?: boolean/);
+  assert.match(card, /function SubmittedDataSourceMeta/);
+  assert.match(card, /Submitted data source/);
+  assert.match(card, /Website read-back · ওয়েবসাইট থেকে যাচাই করা তথ্য/);
+  assert.match(card, /Website \+ panel fallback · ওয়েবসাইট \+ প্যানেল fallback/);
+  assert.match(card, /Panel fallback · প্যানেলের তথ্য \(website read-back হয়নি\)/);
+  assert.match(card, /Data source যাচাই বাকি — Refresh করুন/);
+  assert.match(card, /Data source not recorded · পুরোনো save-এ source নেই/);
+  assert.match(card, /<span className="font-semibold">Warning:<\/span> \{warning\}/);
+  assert.match(card, /Panel fallback fields:/);
+  assert.match(card, /fallbackFields\.join\(', '\)/);
+  assert.match(card, /Photo source:/);
+  assert.match(card, /Applicant photo/);
+  assert.match(card, /House photo/);
+  assert.match(card, /website-submitted-readback/);
+  assert.match(card, /AlertTriangle/);
+  assert.match(card, /ShieldCheck/);
+  assert.match(card, /backdrop-blur-xl/);
+  // Shared SubmittedByMeta is rendered in list row and profile
+  // footer, so the source line appears in both surfaces.
+  assert.equal((card.match(/<SubmittedByMeta family=/g) || []).length, 2);
+  assert.match(card, /<SubmittedDataSourceMeta family=\{family\} \/>/);
+  // Search covers source/warning/fallback/photo provenance.
+  assert.match(card, /f\.submitted_data_source\?\.data_source/);
+  assert.match(card, /f\.submitted_data_source\?\.warning/);
+  assert.match(card, /f\.submitted_data_source\?\.fallback_fields/);
+});

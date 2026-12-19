@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check, ChevronDown, ChevronUp, Copy, Download, FileJson,
-  RefreshCw, ShieldCheck, UserRound, Users,
+  AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Download,
+  FileJson, RefreshCw, ShieldCheck, UserRound, Users,
 } from 'lucide-react';
 import { BhataProfileView } from './BhataProfileView';
 
@@ -26,6 +26,16 @@ interface Helping {
   pmt_source?: 'server' | 'calculated' | 'incomplete' | string;
   pmt_missing?: { qid: number; question: string }[];
 }
+interface SubmittedDataSource {
+  data_source?: 'website-readback'
+    | 'website-readback+panel-fallback' | 'panel-fallback' | string;
+  warning?: string;
+  fallback_fields?: string[];
+  photo_sources?: Record<string, string>;
+  readback_source?: string;
+  readback_ok?: boolean | null;
+  mismatch?: boolean;
+}
 interface SavedFamilyMeta {
   id: string;
   status?: string;
@@ -43,6 +53,8 @@ interface SavedFamilyMeta {
   first_saved_at?: string | null;
   last_saved_at?: string | null;
   submitted_at?: string | null;
+  submitted_data_source?: SubmittedDataSource | null;
+  submitted_data_source_pending?: boolean;
   submitted_by?: SubmittedBy | null;
   helping?: Helping | null;
   label_error?: boolean;
@@ -239,6 +251,97 @@ function Definition({ label, value }: { label: string; value: string }) {
   );
 }
 
+// v470 submitted provenance: website read-back data/photos win,
+// panel is fallback only. Show the exact source and warning in
+// list + profile so panel fallback is never mistaken for exact
+// bhata submitted data.
+function SubmittedDataSourceMeta({ family }: { family: SavedFamilyMeta }) {
+  const info = family.submitted_data_source;
+  const pending = !!family.submitted_data_source_pending;
+  const isSubmitted = String(family.status || '').toLowerCase() === 'submitted';
+  if (!info && !pending && !isSubmitted) return null;
+
+  const source = info?.data_source || '';
+  const sourceText = pending
+    ? 'Data source যাচাই বাকি — Refresh করুন'
+    : source === 'website-readback'
+      ? 'Website read-back · ওয়েবসাইট থেকে যাচাই করা তথ্য'
+      : source === 'website-readback+panel-fallback'
+        ? 'Website + panel fallback · ওয়েবসাইট + প্যানেল fallback'
+        : source === 'panel-fallback'
+          ? 'Panel fallback · প্যানেলের তথ্য (website read-back হয়নি)'
+          : 'Data source not recorded · পুরোনো save-এ source নেই';
+  const warning = String(info?.warning || '').trim();
+  const fallbackFields = Array.isArray(info?.fallback_fields)
+    ? info.fallback_fields.filter(Boolean) : [];
+  const photoLabels: Record<string, string> = {
+    image: 'Applicant photo',
+    signature: 'Signature',
+    house_image: 'House photo',
+  };
+  const photoRows = Object.entries(info?.photo_sources || {})
+    .filter(([slot]) => photoLabels[slot])
+    .map(([slot, value]) => {
+      const label = value === 'website-submitted-readback'
+        ? 'Website'
+        : value === 'panel-fallback' ? 'Panel fallback' : 'Missing';
+      return `${photoLabels[slot]}: ${label}`;
+    });
+  const hasWarning = pending || !!warning || fallbackFields.length > 0
+    || photoRows.some((row) => !row.endsWith(': Website'))
+    || source === 'panel-fallback'
+    || source === 'website-readback+panel-fallback';
+  const Icon = hasWarning ? AlertTriangle : ShieldCheck;
+
+  return (
+    <div className={`mt-3.5 rounded-xl border px-3 py-2.5 backdrop-blur-xl ${
+      hasWarning
+        ? 'border-amber-200/80 bg-amber-50/70 text-amber-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.75)] dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-100'
+        : 'border-emerald-200/80 bg-emerald-50/60 text-emerald-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.75)] dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100'
+    }`}>
+      <div className="flex min-w-0 items-start gap-2">
+        <Icon aria-hidden="true" className={`mt-0.5 h-4 w-4 shrink-0 ${
+          hasWarning
+            ? 'text-amber-600 dark:text-amber-300'
+            : 'text-emerald-600 dark:text-emerald-300'
+        }`} />
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold tracking-[0.08em] uppercase opacity-60">
+            Submitted data source
+          </p>
+          <p className="mt-0.5 text-[13px] leading-snug font-semibold break-words">
+            {sourceText}
+          </p>
+          {info?.readback_source && (
+            <p className="mt-1 text-xs leading-relaxed break-words opacity-75">
+              Read-back: {info.readback_source}
+            </p>
+          )}
+          {warning && (
+            <p role="alert" className="mt-1.5 text-xs leading-relaxed break-words">
+              <span className="font-semibold">Warning:</span> {warning}
+            </p>
+          )}
+          {fallbackFields.length > 0 && (
+            <p className="mt-1.5 text-xs leading-relaxed break-words">
+              <span className="font-semibold">Panel fallback fields:</span>{' '}
+              <span className="font-mono text-[11px]">
+                {fallbackFields.join(', ')}
+              </span>
+            </p>
+          )}
+          {photoRows.length > 0 && (
+            <p className="mt-1.5 text-xs leading-relaxed break-words">
+              <span className="font-semibold">Photo source:</span>{' '}
+              {photoRows.join(' · ')}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
   const b = family.submitted_by;
   const h = family.helping;
@@ -286,6 +389,7 @@ function SubmittedByMeta({ family }: { family: SavedFamilyMeta }) {
           ))}
         </dl>
       )}
+      <SubmittedDataSourceMeta family={family} />
     </div>
   );
 }
@@ -550,6 +654,12 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
         f.submitted_by?.bhata_user_id, f.submitted_by?.bhata_mobile_masked,
         f.submitted_by?.bhata_role, f.submitted_by?.bhata_area,
         f.helping?.ward_no, f.helping?.village, f.helping?.post_code, f.helping?.pmt_score,
+        f.submitted_data_source?.data_source,
+        f.submitted_data_source?.warning,
+        f.submitted_data_source?.readback_source,
+        ...(f.submitted_data_source?.fallback_fields || []),
+        ...Object.entries(f.submitted_data_source?.photo_sources || {})
+          .flatMap(([slot, value]) => [slot, value]),
         f.first_saved_at, f.last_saved_at, f.submitted_at,
         fmtDate(f.first_saved_at), fmtDate(f.last_saved_at), fmtDate(f.submitted_at),
       ].some((v) => text(v).toLowerCase().includes(q));

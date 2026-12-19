@@ -149,6 +149,101 @@ function submittedBy466(actor, bhataUser, previous) {
   };
   return Object.values(out).some(Boolean) ? out : null;
 }
+// (v4.9.470) Submitted data provenance. The panel saves the
+// exact source/warning in result metadata and family metadata;
+// Admin must show it instead of silently presenting panel
+// fallback as exact website data. Only allowlisted source/photo
+// values and bounded field names leave the encrypted payload.
+// Warning text is exact panel wording, with long digit runs
+// masked so an ID can never ride along in a warning string.
+const SUBMITTED_DATA_SOURCES = new Map([
+  ['website-readback', 'website-readback'],
+  ['website', 'website-readback'],
+  ['website-readback+panel-fallback', 'website-readback+panel-fallback'],
+  ['website+panel-fallback', 'website-readback+panel-fallback'],
+  ['website+panel', 'website-readback+panel-fallback'],
+  ['panel-fallback', 'panel-fallback'],
+  ['panel', 'panel-fallback'],
+]);
+const SUBMITTED_PHOTO_SOURCES = new Map([
+  ['website-submitted-readback', 'website-submitted-readback'],
+  ['website-readback', 'website-submitted-readback'],
+  ['website', 'website-submitted-readback'],
+  ['panel-fallback', 'panel-fallback'],
+  ['panel', 'panel-fallback'],
+  ['missing', 'missing'],
+]);
+function cleanSubmittedWarning(v) {
+  if (typeof v !== 'string') return '';
+  return v.replace(/\s+/g, ' ').trim()
+    .replace(/\d{10,}/g, (m) => `••••${m.slice(-4)}`)
+    .slice(0, 500);
+}
+function cleanFallbackFields(v) {
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v
+    .filter((x) => typeof x === 'string'
+      && /^[A-Za-z][A-Za-z0-9_.-]{0,119}$/.test(x.trim()))
+    .map((x) => x.trim()))].slice(0, 40);
+}
+function cleanPhotoSources(v) {
+  if (!isPlainObject(v)) return {};
+  const out = {};
+  for (const slot of ['image', 'signature', 'house_image']) {
+    const source = SUBMITTED_PHOTO_SOURCES.get(
+      String(v[slot] || '').trim().toLowerCase());
+    if (source) out[slot] = source;
+  }
+  return out;
+}
+function sanitizeSubmittedDataSource(raw) {
+  if (!isPlainObject(raw)) return null;
+  const dataSource = SUBMITTED_DATA_SOURCES.get(
+    String(raw.data_source || raw.dataSource || raw.source || '')
+      .trim().toLowerCase()) || '';
+  const warning = cleanSubmittedWarning(raw.warning);
+  const fallbackFields = cleanFallbackFields(
+    raw.fallback_fields ?? raw.fallbackFields);
+  const photoSources = cleanPhotoSources(
+    raw.photo_sources ?? raw.photoSources);
+  const readbackSource = typeof raw.readback_source === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9 _./-]{0,119}$/.test(raw.readback_source.trim())
+    ? raw.readback_source.trim() : '';
+  if (!dataSource && !warning && !fallbackFields.length
+    && !Object.keys(photoSources).length) return null;
+  return {
+    data_source: dataSource,
+    warning,
+    fallback_fields: fallbackFields,
+    photo_sources: photoSources,
+    readback_source: readbackSource,
+    readback_ok: typeof raw.readback_ok === 'boolean'
+      ? raw.readback_ok : null,
+    mismatch: raw.mismatch === true,
+  };
+}
+function submittedDataSourceInfo(payload) {
+  if (!isPlainObject(payload)) return null;
+  // Label payloads carry the already-sanitized summary.
+  const fromLabel = sanitizeSubmittedDataSource(
+    payload.submitted_data_source);
+  if (fromLabel) return fromLabel;
+  const res = isPlainObject(payload.result) ? payload.result : {};
+  const fam = isPlainObject(payload.family) ? payload.family : {};
+  const meta = isPlainObject(fam._submitted_source470)
+    ? fam._submitted_source470 : {};
+  const readback = isPlainObject(res.submitted_readback470)
+    ? res.submitted_readback470 : {};
+  return sanitizeSubmittedDataSource({
+    data_source: res.submitted_data_source470 || meta.data_source,
+    warning: readback.warning || meta.warning,
+    fallback_fields: readback.fallback_fields || meta.fallback_fields,
+    photo_sources: res.submitted_photo_sources470 || meta.photo_sources,
+    readback_source: readback.source || meta.readback_source,
+    readback_ok: typeof readback.ok === 'boolean' ? readback.ok : null,
+    mismatch: readback.mismatch === true,
+  });
+}
 // Application ID + PMT score exact visible in Admin like bhata.
 // Panel saves applicationId/score inside result; older/autofill
 // saves may carry them on family/head or as numeric strings.
@@ -479,6 +574,13 @@ export function createFamilyCardRegistryService(options = {}) {
       // (v4.9.466) Encrypted label carries submitted-by + helping
       // info so Admin list/search never decrypts the full blob.
       submitted_by: payload ? (payload.submitted_by || null) : null,
+      // v470 provenance in the encrypted label so list rows show
+      // website-readback/panel-fallback without decrypting the
+      // full family/photos blob. Checked flag lets older labels
+      // self-heal once, bounded in adminList.
+      submitted_data_source: payload
+        ? submittedDataSourceInfo(payload) : null,
+      submitted_source_checked: 1,
       submitted_at: payload ? (payload.submitted_at || null) : null,
       first_saved_at: payload ? (payload.first_saved_at || null) : null,
       helping: payload ? helping466(payload) : null,
@@ -508,6 +610,9 @@ export function createFamilyCardRegistryService(options = {}) {
       first_saved_at: (payload && payload.first_saved_at) || doc.createdAt || null,
       last_saved_at: doc.updatedAt || null,
       submitted_at: (payload && payload.submitted_at) || null,
+      submitted_data_source: submittedDataSourceInfo(payload),
+      submitted_data_source_pending:
+        !!(payload && payload.submitted_data_source_pending),
       submitted_by: (payload && payload.submitted_by)
         || submittedBy466(
           doc.deviceId ? { type: 'device', id: doc.deviceId } : null,
@@ -590,6 +695,7 @@ export function createFamilyCardRegistryService(options = {}) {
         bhata_user: payload.bhata_user ? { ...payload.bhata_user,
           mobile: maskMobile466(payload.bhata_user.mobile) } : null,
         submitted_by: payload.submitted_by || null,
+        submitted_data_source: submittedDataSourceInfo(payload),
         submitted_at: payload.submitted_at || null,
         first_saved_at: payload.first_saved_at || doc.createdAt || null,
       },
@@ -765,7 +871,8 @@ export function createFamilyCardRegistryService(options = {}) {
       application_id: applicationId, status,
       family, photos, result: resultPayload,
       bhata_user: sanitizeBhataUser(body.bhata_user ?? body.bhataUser),
-      submitted_by: null, submitted_at: null, first_saved_at: null,
+      submitted_by: null, submitted_data_source: null,
+      submitted_at: null, first_saved_at: null,
     };
     const payloadJson = JSON.stringify(payload);
     const payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
@@ -815,6 +922,12 @@ export function createFamilyCardRegistryService(options = {}) {
           payload.first_saved_at = old.first_saved_at
             || existing.createdAt || null;
           payload.submitted_at = old.submitted_at || null;
+          // A later snapshot never downgrades submitted status;
+          // it must not erase the v470 source/warning either.
+          if (!submittedDataSourceInfo(payload)) {
+            payload.submitted_data_source =
+              submittedDataSourceInfo(old);
+          }
           if (!payload.bhata_user && old.bhata_user) {
             payload.bhata_user = old.bhata_user;
           }
@@ -935,16 +1048,23 @@ export function createFamilyCardRegistryService(options = {}) {
             && (labelScore === null || labelScore === undefined)
             && Number(payload.pmt_score_checked || 0)
               < PMT_CALCULATION_VERSION;
+          const staleSourceLabel = !!payload
+            && Number(payload.submitted_source_checked || 0) < 1;
           const needsFull = !payload || !payload.head_nid
-            || !payload.ids_checked || stalePmtLabel;
+            || !payload.ids_checked || stalePmtLabel
+            || staleSourceLabel;
           if (needsFull) {
             if (fullBlobBudget <= 0) {
               if (!payload) throw new Error('missing blob');
               payload = { ...payload,
-                helping: { ...(payload.helping || {}),
-                  pmt_score: null, pmt_source: 'incomplete',
-                  pmt_missing: [{ qid: 0,
-                    question: 'PMT হিসাব যাচাই বাকি — Refresh করুন' }] } };
+                ...(staleSourceLabel && doc.status === 'submitted'
+                  ? { submitted_data_source_pending: true } : {}),
+                ...(stalePmtLabel ? {
+                  helping: { ...(payload.helping || {}),
+                    pmt_score: null, pmt_source: 'incomplete',
+                    pmt_missing: [{ qid: 0,
+                      question: 'PMT হিসাব যাচাই বাকি — Refresh করুন' }] },
+                } : {}) };
             } else {
               fullBlobBudget -= 1;
               const legacy = doc.blob ? doc : await col.findOne(
@@ -958,6 +1078,7 @@ export function createFamilyCardRegistryService(options = {}) {
                   // Preserve label metadata a full-payload label
                   // rebuild could blank (submitted-by/dates).
                   for (const key of ['submitted_by', 'submitted_at',
+                    'submitted_data_source',
                     'first_saved_at', 'head_nid', 'head_name_bn',
                     'head_name_en']) {
                     if (!healed[key] && payload[key]) {

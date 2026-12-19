@@ -606,3 +606,110 @@ test('registry indexes are ensured once across fresh collection objects', async 
   assert.equal(createIndexCalls, 4);
   resetMongoIndexCacheForTests();
 });
+
+test('v470 submitted source/warning exposed in list/profile and preserved', async () => {
+  const { service } = makeService();
+  const warning = 'submitted website read-back failed — HTTP 404 '
+    + 'for 1234567890123';
+  await service.save(saveBody(HEAD_A, {
+    family: {
+      head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob, name_en: 'TEST' },
+      family_members: [],
+      _submitted_source470: {
+        data_source: 'panel-fallback',
+        readback_source: '',
+        photo_sources: {
+          image: 'panel-fallback', signature: 'missing',
+          house_image: 'website-submitted-readback', evil: 'panel-fallback',
+        },
+        fallback_fields: ['head.village', 'bad field', 'head.village'],
+        warning,
+      },
+    },
+    result: {
+      status: 'submitted', score: 840,
+      submitted_data_source470: 'panel-fallback',
+      submitted_photo_sources470: {
+        image: 'panel-fallback', signature: 'missing',
+        house_image: 'website-submitted-readback',
+      },
+      submitted_readback470: {
+        ok: false, mismatch: false, source: '', warning,
+        fallback_fields: ['head.village'],
+      },
+    },
+  }), DEVICE);
+
+  let list = await service.adminList({});
+  let source = list.payload.families[0].submitted_data_source;
+  assert.equal(source.data_source, 'panel-fallback');
+  assert.match(source.warning, /read-back failed/);
+  assert.ok(!source.warning.includes('1234567890123'),
+    'long digit runs masked in warning');
+  assert.deepEqual(source.fallback_fields, ['head.village']);
+  assert.deepEqual(source.photo_sources, {
+    image: 'panel-fallback', signature: 'missing',
+    house_image: 'website-submitted-readback',
+  });
+  assert.equal(source.readback_ok, false);
+
+  const profile = await service.adminGet(list.payload.families[0].id);
+  assert.deepEqual(profile.payload.profile.submitted_data_source, source);
+
+  // Later Auto-Fill snapshot cannot downgrade submitted status or
+  // erase the exact source/warning.
+  await service.save(saveBody(HEAD_A, {
+    status: 'autofill', draft_id: '', family_id: '',
+    result: { status: 'autofill', score: null },
+  }), DEVICE);
+  list = await service.adminList({});
+  assert.equal(list.payload.families[0].status, 'submitted');
+  source = list.payload.families[0].submitted_data_source;
+  assert.equal(source.data_source, 'panel-fallback');
+  assert.match(source.warning, /read-back failed/);
+});
+
+test('v470 submitted source label backfills once, bounded pending exact', async () => {
+  const { encryptJsonBlob } = await import('../src/mongo.mjs');
+  const { collection, service } = makeService();
+  await service.save(saveBody(HEAD_A, {
+    result: {
+      status: 'submitted', score: 840,
+      submitted_data_source470: 'website-readback+panel-fallback',
+      submitted_photo_sources470: {
+        image: 'website-submitted-readback',
+        signature: 'panel-fallback',
+        house_image: 'website-submitted-readback',
+      },
+      submitted_readback470: {
+        ok: true, mismatch: false, source: 'applied read-back',
+        warning: 'website read-back lacked signature photo',
+        fallback_fields: ['head.village'],
+      },
+    },
+  }), DEVICE);
+  const doc = [...collection.docs.values()][0];
+  // Older label: no submitted-source fields/check flag.
+  doc.labelBlob = encryptJsonBlob({
+    head_nid: HEAD_A.head_nid, ids_checked: true,
+    pmt_score_checked: 999,
+    helping: { member_count: 1, pmt_score: 840 },
+    submitted_by: { device_assigned_name: 'KeepMe' },
+  }, 'test-registry-secret');
+  let labelWrites = 0;
+  const originalUpdateOne = collection.updateOne.bind(collection);
+  collection.updateOne = async (query, update, options) => {
+    if (update?.$set?.labelBlob) labelWrites += 1;
+    return originalUpdateOne(query, update, options);
+  };
+  let list = await service.adminList({});
+  assert.equal(
+    list.payload.families[0].submitted_data_source.data_source,
+    'website-readback+panel-fallback');
+  assert.equal(
+    list.payload.families[0].submitted_data_source.readback_source,
+    'applied read-back');
+  assert.equal(labelWrites, 1);
+  list = await service.adminList({});
+  assert.equal(labelWrites, 1, 'healed source label not backfilled again');
+});
