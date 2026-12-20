@@ -801,3 +801,346 @@ test('head phone + MFS provider variants, invalid missing, stale label backfill 
   assert.equal(invalidProfile.payload.profile.head_mobile, '');
   assert.equal(invalidProfile.payload.profile.mfs_provider_name, '');
 });
+
+// --- Timeout budgets: save 2x25s+0.4s, check 2x12s+0.4s ---------
+test('timeout defaults: save attempt 25s total 50.4s, check 12s total 24.4s', async () => {
+  const mod = await import('../src/family-card-registry.mjs');
+  assert.equal(mod.FAMILY_CARD_REGISTRY_SAVE_TIMEOUT_MS, 25_000);
+  assert.equal(mod.FAMILY_CARD_REGISTRY_CHECK_TIMEOUT_MS, 12_000);
+  assert.equal(mod.FAMILY_CARD_REGISTRY_RETRY_DELAY_MS, 400);
+  assert.equal(
+    mod.FAMILY_CARD_REGISTRY_SAVE_TIMEOUT_MS * 2
+      + mod.FAMILY_CARD_REGISTRY_RETRY_DELAY_MS, 50_400,
+    'save retryOnce total budget inside panel 60s fetch');
+  assert.equal(
+    mod.FAMILY_CARD_REGISTRY_CHECK_TIMEOUT_MS * 2
+      + mod.FAMILY_CARD_REGISTRY_RETRY_DELAY_MS, 24_400);
+});
+
+test('check/save hanging store retries once, label names total budget', async () => {
+  for (const [action, options] of [
+    ['check', { checkTimeoutMs: 400 }],
+    ['save', { saveTimeoutMs: 400 }],
+  ]) {
+    let calls = 0;
+    const hanging = {
+      async createIndex() { return 'idx'; },
+      findOne() { calls += 1; return new Promise(() => {}); },
+    };
+    const service = createFamilyCardRegistryService({
+      collection: hanging, secret: 'test-registry-secret',
+      retryDelayMs: 300, ...options,
+    });
+    const started = Date.now();
+    const out = action === 'check'
+      ? await service.check({ ...HEAD_A })
+      : await service.save(saveBody(HEAD_A), DEVICE);
+    const elapsed = Date.now() - started;
+    assert.equal(calls, 2, `${action} one retry`);
+    assert.ok(elapsed >= 1000, `${action} waited both attempts + delay`);
+    assert.equal(out.status, 503);
+    assert.equal(out.payload.code, 'store_timeout');
+    // Total budget 400*2+300=1100ms -> label 2 seconds (ceil),
+    // never the 1-second single-attempt label.
+    assert.match(out.payload.error,
+      new RegExp(`${action} timed out on server after 2 seconds`));
+  }
+});
+
+// --- Delta save protocol v1 ---------------------------------------
+const PHOTO2 = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==';
+function deltaBaselineBody(head, extra = {}) {
+  return saveBody(head, {
+    status: 'autofill', source: 'halnagad',
+    family: {
+      head: { nid: head.head_nid, dob: head.head_dob,
+        name_bn: 'টেস্ট নাম', name_en: 'TEST',
+        mobile: '01800000111', mfs_provider_id: 679 },
+      village: 'Test Village', ward_no: '8',
+      programme: { selected: ['p1'] },
+      pmt: { floor: 'tin', rooms: 2 },
+      cash: { food: 1500, clothing: 0 },
+      bank: { bank_name: 'Sonali Bank' },
+      address: { present: 'Chapra', permanent: 'Chapra' },
+      family_members: [{ name_en: 'MEMBER ONE', age: 40 }],
+    },
+    photos: {
+      head: [{ name: 'Card.jpg', base64: '/9j/4AAQ' }],
+      other: [],
+      pulled: [
+        { slot: 'image', name: 'a.jpg', dataUrl: PHOTO, hash: 'hash-image-1' },
+        { slot: 'signature', name: 's.jpg', dataUrl: PHOTO, hash: 'hash-sig-1' },
+        { slot: 'house_image', name: 'h.jpg', dataUrl: PHOTO, hash: 'hash-house-1' },
+      ],
+    },
+    result: { status: 'autofill', score: 840, note: 'keep-me' },
+    bhata_user: { id: 7, username: 'enum.one', fullName: 'Enum One' },
+    ...extra,
+  });
+}
+function deltaBody(head, delta, extra = {}) {
+  return {
+    ...head, status: 'consent',
+    delta: { version: 1, changed_paths: [], removed_paths: [],
+      photo_slots: [], ...delta },
+    ...extra,
+  };
+}
+
+test('delta one field merges, unchanged family/photos/IDs/source preserved', async () => {
+  const { service } = makeService();
+  const first = await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  assert.equal(first.status, 201, 'first save full payload accepted');
+  assert.equal(first.payload.delta.applied, false);
+  const saved = await service.save(deltaBody(HEAD_A,
+    { changed_paths: ['head.mobile'] },
+    { family: { head: { mobile: '01800000222' } } }), DEVICE);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.created, false);
+  assert.equal(saved.payload.delta.applied, true);
+  assert.deepEqual(saved.payload.delta.changed_paths, ['head.mobile']);
+  assert.equal(saved.payload.saved.status, 'consent');
+  assert.equal(saved.payload.saved.draft_id, 'draft-1', 'ID preserved');
+  assert.equal(saved.payload.saved.family_id, 'fam-1', 'ID preserved');
+  assert.equal(saved.payload.saved.source, 'halnagad', 'source preserved');
+  assert.equal(saved.payload.saved.photo_count, 4, 'photos preserved');
+  const check = await service.check({ ...HEAD_A });
+  const fam = check.payload.saved.family;
+  assert.equal(fam.head.mobile, '01800000222', 'changed field applied');
+  assert.equal(fam.head.name_en, 'TEST', 'unchanged head field kept');
+  assert.equal(fam.village, 'Test Village');
+  assert.deepEqual(fam.programme, { selected: ['p1'] });
+  assert.deepEqual(fam.pmt, { floor: 'tin', rooms: 2 });
+  assert.deepEqual(fam.cash, { food: 1500, clothing: 0 });
+  assert.deepEqual(fam.bank, { bank_name: 'Sonali Bank' });
+  assert.deepEqual(fam.address, { present: 'Chapra', permanent: 'Chapra' });
+  assert.equal(fam.family_members[0].name_en, 'MEMBER ONE');
+  assert.equal(check.payload.saved.photos.pulled.length, 3);
+  assert.equal(check.payload.saved.result.note, 'keep-me',
+    'result preserved');
+  assert.equal(check.payload.saved.result.score, undefined,
+    'stale score dropped when delta carries no score');
+});
+
+test('delta one photo replace + removal exact, other slots preserved', async () => {
+  const { service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  const saved = await service.save(deltaBody(HEAD_A, {
+    photo_slots: [
+      { category: 'pulled', slot: 'signature', action: 'replace',
+        hash: 'hash-sig-2' },
+      { category: 'pulled', slot: 'house_image', action: 'remove' },
+      { category: 'pulled', slot: 'missing_slot', action: 'remove' },
+    ],
+  }, {
+    photos: { pulled: [{ slot: 'signature', name: 's2.jpg',
+      dataUrl: PHOTO2, hash: 'hash-sig-2' }] },
+  }), DEVICE);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.saved.photo_count, 3,
+    'one removed, replace keeps count, missing remove is no-op');
+  const check = await service.check({ ...HEAD_A });
+  const pulled = check.payload.saved.photos.pulled;
+  assert.deepEqual(pulled.map((x) => x.slot), ['image', 'signature'],
+    'slot order preserved, house removed');
+  assert.equal(pulled[0].dataUrl, PHOTO, 'unchanged photo kept');
+  assert.equal(pulled[1].dataUrl, PHOTO2, 'changed photo replaced');
+  assert.equal(check.payload.saved.photos.head.length, 1,
+    'head category photo kept');
+  // New slot appends; name-only identity works for slotless photos.
+  const appended = await service.save(deltaBody(HEAD_A, {
+    photo_slots: [
+      { category: 'other', slot: 'member_photo', action: 'replace' },
+      { category: 'head', name: 'Card.jpg', action: 'remove' },
+    ],
+  }, {
+    photos: { other: [{ slot: 'member_photo', dataUrl: PHOTO2 }] },
+  }), DEVICE);
+  assert.equal(appended.status, 200);
+  const after = await service.check({ ...HEAD_A });
+  assert.equal(after.payload.saved.photos.other[0].slot, 'member_photo');
+  assert.equal(after.payload.saved.photos.head.length, 0);
+});
+
+test('delta member array replaces whole, removed path deletes exact', async () => {
+  const { service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  const saved = await service.save(deltaBody(HEAD_A, {
+    changed_paths: ['family_members'],
+    removed_paths: ['head.mobile', 'cash.clothing'],
+  }, {
+    family: { family_members: [
+      { name_en: 'MEMBER TWO', age: 41 },
+      { name_en: 'MEMBER THREE', age: 12 },
+    ] },
+  }), DEVICE);
+  assert.equal(saved.status, 200);
+  const check = await service.check({ ...HEAD_A });
+  const fam = check.payload.saved.family;
+  assert.deepEqual(fam.family_members.map((m) => m.name_en),
+    ['MEMBER TWO', 'MEMBER THREE'], 'whole member array replaced');
+  assert.equal(fam.head.mobile, undefined,
+    'removed mobile not re-added by preservation');
+  assert.equal(fam.head.name_en, 'TEST');
+  assert.deepEqual(fam.cash, { food: 1500 });
+});
+
+test('delta no-change succeeds and only status moves', async () => {
+  const { collection, service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  const before = await service.check({ ...HEAD_A });
+  const saved = await service.save(
+    deltaBody(HEAD_A, {}, { status: 'draft-ready' }), DEVICE);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.saved.status, 'draft-ready');
+  assert.equal(collection.docs.size, 1);
+  const after = await service.check({ ...HEAD_A });
+  assert.deepEqual(after.payload.saved.family, before.payload.saved.family);
+  assert.deepEqual(after.payload.saved.photos, before.payload.saved.photos);
+});
+
+test('delta without baseline is exact 409, creates nothing', async () => {
+  const { collection, service } = makeService();
+  const saved = await service.save(deltaBody(HEAD_A,
+    { changed_paths: ['head.mobile'] },
+    { family: { head: { mobile: '01800000222' } } }), DEVICE);
+  assert.equal(saved.status, 409);
+  assert.equal(saved.payload.code, 'delta_baseline_missing');
+  assert.match(saved.payload.error, /Resend the full family/);
+  assert.equal(collection.docs.size, 0, 'no partial record created');
+});
+
+test('submitted full overwrite exact; delta after submitted keeps status', async () => {
+  const { service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  await service.save(deltaBody(HEAD_A,
+    { changed_paths: ['head.mobile'] },
+    { family: { head: { mobile: '01800000222' } } }), DEVICE);
+  const submitted = await service.save(saveBody(HEAD_A, {
+    status: 'submitted',
+    family: { head: { nid: HEAD_A.head_nid, dob: HEAD_A.head_dob,
+      name_en: 'FINAL' }, family_members: [] },
+    photos: { head: [], other: [],
+      pulled: [{ slot: 'image', dataUrl: PHOTO2 }] },
+    result: { status: 'submitted', score: 900 },
+  }), DEVICE);
+  assert.equal(submitted.status, 200);
+  assert.equal(submitted.payload.saved.status, 'submitted');
+  let check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.head.name_en, 'FINAL');
+  assert.equal(check.payload.saved.family.village, undefined,
+    'full overwrite drops fields absent from submitted payload');
+  assert.equal(check.payload.saved.photos.pulled.length, 1,
+    'full overwrite drops absent photos');
+  // Delta snapshot after submitted merges data, never downgrades.
+  const after = await service.save(deltaBody(HEAD_A,
+    { changed_paths: ['village'] },
+    { status: 'autofill', family: { village: 'New Village' } }), DEVICE);
+  assert.equal(after.status, 200);
+  assert.equal(after.payload.saved.status, 'submitted',
+    'submitted status preserved');
+  check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.village, 'New Village');
+  assert.equal(check.payload.saved.result.score, 900,
+    'submitted score preserved by delta');
+  // Delta may never carry the submitted status itself.
+  const bad = await service.save(deltaBody(HEAD_A,
+    { changed_paths: ['village'] },
+    { status: 'submitted', family: { village: 'X' } }), DEVICE);
+  assert.equal(bad.status, 400);
+  assert.equal(bad.payload.code, 'delta_submitted_requires_full');
+});
+
+test('delta ID conflict exact, other family unchanged', async () => {
+  const { collection, service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  await service.save(deltaBaselineBody(HEAD_B,
+    { draft_id: 'draft-b', family_id: 'fam-b' }), DEVICE);
+  const conflict = await service.save(deltaBody(HEAD_B,
+    { changed_paths: ['head.mobile'] },
+    { draft_id: 'draft-1',
+      family: { head: { mobile: '01800000999' } } }), DEVICE);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.payload.code, 'id_conflict');
+  assert.equal(conflict.payload.conflict_head_name_en, 'TEST');
+  const checkB = await service.check({ ...HEAD_B });
+  assert.equal(checkB.payload.saved.family.head.mobile, '01800000111',
+    'conflicting delta not applied');
+  assert.equal(collection.docs.size, 2);
+  // Delta for a head with no baseline but another family's ID:
+  // conflict wins over baseline-missing.
+  const headC = { head_nid: '20001234567890789', head_dob: '2000-05-06' };
+  const conflictC = await service.save(deltaBody(headC,
+    { changed_paths: ['head.mobile'] },
+    { family_id: 'fam-1',
+      family: { head: { mobile: '01800000999' } } }), DEVICE);
+  assert.equal(conflictC.status, 409);
+  assert.equal(conflictC.payload.code, 'id_conflict');
+});
+
+test('delta validation: paths, pollution, undeclared data, photo slots', async () => {
+  const { service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  const bad = [
+    [{ changed_paths: ['__proto__.polluted'] },
+      { family: { head: {} } }],
+    [{ changed_paths: ['head.constructor'] },
+      { family: { head: { constructor: 'x' } } }],
+    [{ changed_paths: ['family_members.0.name_en'] },
+      { family: { family_members: [{ name_en: 'X' }] } }],
+    [{ changed_paths: ['head.mobile'] },
+      { family: { head: { mobile: '01800000222', name_en: 'SNEAK' } } }],
+    [{ changed_paths: ['head.mobile', 'village'] },
+      { family: { head: { mobile: '01800000222' } } }],
+    [{ changed_paths: ['head'], removed_paths: ['head.mobile'] },
+      { family: { head: { name_en: 'X' } } }],
+    [{ removed_paths: ['head.mobile'] },
+      { family: { head: { mobile: '01800000222' } } }],
+    [{ photo_slots: [{ category: 'pulled', slot: 'image',
+        action: 'replace' }] }, {}],
+    [{}, { photos: { pulled: [{ slot: 'image', dataUrl: PHOTO2 }] } }],
+    [{ photo_slots: [{ category: 'pulled', slot: 'image',
+        action: 'remove' }] },
+      { photos: { pulled: [{ slot: 'image', dataUrl: PHOTO2 }] } }],
+    [{ changed_paths: ['family_members'] },
+      { family: { family_members: { name_en: 'not-array' } } }],
+  ];
+  for (const [delta, extra] of bad) {
+    const out = await service.save(deltaBody(HEAD_A, delta, extra), DEVICE);
+    assert.equal(out.status, 400, JSON.stringify(delta));
+  }
+  assert.equal({}.polluted, undefined, 'no prototype pollution');
+  const version = await service.save(
+    { ...HEAD_A, status: 'consent', delta: { version: 2 } }, DEVICE);
+  assert.equal(version.status, 400);
+  const flagOnly = await service.save(
+    { ...HEAD_A, status: 'consent', delta: true }, DEVICE);
+  assert.equal(flagOnly.status, 400);
+  const check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.head.mobile, '01800000111',
+    'invalid deltas changed nothing');
+});
+
+test('delta result shallow merge + removed keys + explicit score', async () => {
+  const { service } = makeService();
+  await service.save(deltaBaselineBody(HEAD_A), DEVICE);
+  const saved = await service.save(deltaBody(HEAD_A, {
+    changed_paths: ['pmt.rooms'],
+    removed_result_keys: ['note'],
+  }, {
+    family: { pmt: { rooms: 3 } },
+    result: { score: 855, stage: 'consent' },
+  }), DEVICE);
+  assert.equal(saved.status, 200);
+  const check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.saved.family.pmt.rooms, 3);
+  assert.equal(check.payload.saved.family.pmt.floor, 'tin',
+    'unchanged PMT leaf kept');
+  assert.equal(check.payload.saved.result.score, 855,
+    'explicit delta score kept');
+  assert.equal(check.payload.saved.result.stage, 'consent');
+  assert.equal(check.payload.saved.result.note, undefined,
+    'removed result key deleted');
+  assert.equal(check.payload.saved.result.status, 'autofill',
+    'unchanged result key kept');
+});
