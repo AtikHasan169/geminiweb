@@ -80,7 +80,7 @@ test('save all info encrypted, check same head loads family+photos', async () =>
   const { collection, service } = makeService();
   const saved = await service.save(saveBody(HEAD_A), DEVICE);
   assert.equal(saved.status, 201);
-  assert.equal(saved.payload.saved.photo_count, 2);
+  assert.equal(saved.payload.saved.photo_count, 1, 'form slots only, NID card excluded');
   const raw = [...collection.docs.values()][0];
   const rawJson = JSON.stringify(raw);
   assert.ok(!rawJson.includes(HEAD_A.head_nid), 'no plaintext NID');
@@ -947,7 +947,7 @@ test('panel delta one field merges, unchanged preserved exact', async () => {
   assert.equal(saved.payload.saved.draft_id, 'draft-1', 'ID preserved');
   assert.equal(saved.payload.saved.family_id, 'fam-1');
   assert.equal(saved.payload.saved.source, 'halnagad', 'source preserved');
-  assert.equal(saved.payload.saved.photo_count, 4, 'photos preserved');
+  assert.equal(saved.payload.saved.photo_count, 3, '3 form slots, card excluded');
   const check = await service.check({ ...HEAD_A });
   const fam = check.payload.saved.family;
   assert.equal(fam.head.mobile, '01800000222');
@@ -1019,7 +1019,7 @@ test('panel delta photo changes pair in order, slots replace/delete', async () =
     photo_deleted_slots: ['pulled:house_image'],
   }), DEVICE);
   assert.equal(saved.status, 200);
-  assert.equal(saved.payload.saved.photo_count, 3);
+  assert.equal(saved.payload.saved.photo_count, 2, 'house deleted, card excluded');
   const photos = (await service.check({ ...HEAD_A })).payload.saved.photos;
   assert.equal(photos.head[0].name, 'Card2.jpg', 'index slot replaced');
   assert.equal(photos.head[0].hash, 'hash-card-2');
@@ -1168,4 +1168,33 @@ test('panel delta validation: protocol, paths, pollution, photo counts', async (
   const fam = (await service.check({ ...HEAD_A })).payload.saved.family;
   assert.equal(fam.head.mobile, '01800000111', 'invalid deltas changed nothing');
   assert.equal(fam.village, 'Test Village');
+});
+
+test('Admin photo count is 3 form slots despite NID uploads/duplicates, old label heals', async () => {
+  const { collection, service } = makeService();
+  const body = saveBody(HEAD_A, { photos: {
+    head: [{ name: 'nid-front.jpg', base64: '/9j/4AAQ' },
+      { name: 'nid-back.jpg', base64: '/9j/4AAQ' }],
+    other: [{ name: 'extra.jpg', base64: '/9j/4AAQ' }],
+    pulled: [
+      { slot: 'image', name: 'a.jpg', dataUrl: PHOTO },
+      { slot: 'applicant', name: 'a2.jpg', dataUrl: PHOTO },
+      { slot: 'signature', name: 's.jpg', dataUrl: PHOTO },
+      { slot: 'house_image', name: 'h.jpg', dataUrl: PHOTO },
+    ] } });
+  const saved = await service.save(body, DEVICE);
+  assert.equal(saved.payload.saved.photo_count, 3);
+  let list = await service.adminList({});
+  assert.equal(list.payload.families[0].photo_count, 3);
+  // Old doc/label: inflated count, no checked flag -> heal once.
+  const doc = [...collection.docs.values()][0];
+  doc.photoCount = 7;
+  const label = JSON.parse(JSON.stringify(
+    (await import('../src/mongo.mjs')).decryptJsonBlob(doc.labelBlob, 'test-registry-secret')));
+  delete label.photo_count; delete label.photo_count_checked;
+  doc.labelBlob = (await import('../src/mongo.mjs'))
+    .encryptJsonBlob(label, 'test-registry-secret');
+  list = await service.adminList({});
+  assert.equal(list.payload.families[0].photo_count, 3, 'healed from slots');
+  assert.equal(doc.photoCount, 3, 'doc count healed');
 });

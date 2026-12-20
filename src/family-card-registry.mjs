@@ -57,6 +57,35 @@ const STATUS_RANK = { stopped: 0, autofill: 1, consent: 2, 'draft-ready': 3, sub
 const PHOTO_CATEGORIES = ['head', 'other', 'pulled'];
 const MAX_PHOTOS_PER_CATEGORY = 30;
 const MAX_PHOTO_CHARS = 4 * 1024 * 1024;
+// Admin "Photos" is the three bhata form slots only
+// (applicant/signature/house). Stored categories also carry NID
+// card uploads and duplicate pulled copies, which made the list
+// show 6/7; count distinct canonical slots with bytes instead.
+const FORM_PHOTO_SLOT_ALIASES = {
+  image: ['image', 'applicant', 'applicant_photo', 'photo'],
+  signature: ['signature'],
+  house_image: ['house_image', 'house', 'home', 'house_photo'],
+};
+function formPhotoCount(photos) {
+  if (!isPlainObject(photos)) return 0;
+  const all = PHOTO_CATEGORIES.flatMap((cat) =>
+    (Array.isArray(photos[cat]) ? photos[cat] : [])
+      .map((ph) => ({ cat, ph })));
+  const hasBytes = (ph) => !!(ph && (ph.dataUrl || ph.base64));
+  let count = 0;
+  for (const [slot, aliases] of Object.entries(FORM_PHOTO_SLOT_ALIASES)) {
+    if (all.some(({ ph }) => hasBytes(ph)
+      && aliases.includes(String((ph && ph.slot) || '').toLowerCase()))) {
+      count += 1;
+    } else if (slot === 'image'
+      && all.some(({ cat, ph }) => cat === 'pulled' && hasBytes(ph)
+        && !String((ph && ph.slot) || '').trim())) {
+      // Legacy pulled applicant photo without a slot stamp.
+      count += 1;
+    }
+  }
+  return count;
+}
 
 function result(status, payload) { return { status, payload }; }
 function errorResult(status, code, error) {
@@ -373,7 +402,13 @@ function pmtLabelInfo(payload) {
   return {
     pmt_score: breakdown.score,
     pmt_source: breakdown.source,
-    pmt_missing: breakdown.complete ? []
+    // Server score present and only the derived spouse-education
+    // answer is unreconstructable: label the server score without
+    // an incomplete warning (the score itself is authoritative).
+    pmt_missing: breakdown.complete
+      || (breakdown.source === 'server'
+        && breakdown.missing.length === 1
+        && breakdown.missing[0].qid === 18) ? []
       : breakdown.missing.map((m) => ({ qid: m.qid, question: m.question })),
   };
 }
@@ -1031,6 +1066,8 @@ export function createFamilyCardRegistryService(options = {}) {
       submitted_data_source: payload
         ? submittedDataSourceInfo(payload) : null,
       submitted_source_checked: 1,
+      photo_count: payload ? formPhotoCount(payload.photos) : 0,
+      photo_count_checked: 1,
       submitted_at: payload ? (payload.submitted_at || null) : null,
       first_saved_at: payload ? (payload.first_saved_at || null) : null,
       helping: payload ? helping466(payload) : null,
@@ -1132,7 +1169,11 @@ export function createFamilyCardRegistryService(options = {}) {
           : (Array.isArray(payload.helping?.pmt_missing)
             ? payload.helping.pmt_missing : []),
       } : null,
-      photo_count: doc.photoCount || 0,
+      photo_count: payload && payload.photos
+        ? formPhotoCount(payload.photos)
+        : (typeof payload?.photo_count === 'number'
+          ? Math.min(3, Math.max(0, payload.photo_count))
+          : Math.min(3, doc.photoCount || 0)),
     };
   }
   // Profile JSON without photo bytes: full dataUrls made the
@@ -1411,8 +1452,7 @@ export function createFamilyCardRegistryService(options = {}) {
     const deltaResult = resultPayload;
     const resultExplicit = 'result' in effective;
     const bhataExplicit = 'bhata_user' in effective || 'bhataUser' in body;
-    let photoCount = PHOTO_CATEGORIES
-      .reduce((n, cat) => n + photos[cat].length, 0);
+    let photoCount = formPhotoCount(photos);
     const deltaApplicationChange = isDelta
       ? deltaSpec.changes.find((change) => change.path
         === 'family.application_id') : null;
@@ -1526,8 +1566,7 @@ export function createFamilyCardRegistryService(options = {}) {
             if (!panelVersion) {
               panelVersion = existing.panelVersion || null;
             }
-            photoCount = PHOTO_CATEGORIES.reduce(
-              (n, cat) => n + payload.photos[cat].length, 0);
+            photoCount = formPhotoCount(payload.photos);
           }
           if (!payload.draft_id && old.draft_id) payload.draft_id = old.draft_id;
           if (!payload.family_id && old.family_id) payload.family_id = old.family_id;
@@ -1708,18 +1747,23 @@ export function createFamilyCardRegistryService(options = {}) {
           const labelScore = payload && payload.helping
             ? payload.helping.pmt_score : null;
           const stalePmtLabel = !!payload
-            && (labelScore === null || labelScore === undefined)
             && Number(payload.pmt_score_checked || 0)
-              < PMT_CALCULATION_VERSION;
+              < PMT_CALCULATION_VERSION
+            && ((labelScore === null || labelScore === undefined)
+              || (Array.isArray(payload.helping?.pmt_missing)
+                && payload.helping.pmt_missing.length > 0));
           const staleSourceLabel = !!payload
             && Number(payload.submitted_source_checked || 0) < 1;
           const stalePhoneLabel = !!payload
             && Number(payload.helping?.head_mobile_checked || 0) < 1;
           const staleMfsLabel = !!payload
             && Number(payload.helping?.mfs_provider_checked || 0) < 1;
+          const stalePhotoCountLabel = !!payload
+            && Number(payload.photo_count_checked || 0) < 1;
           const needsFull = !payload || !payload.head_nid
             || !payload.ids_checked || stalePmtLabel
-            || staleSourceLabel || stalePhoneLabel || staleMfsLabel;
+            || staleSourceLabel || stalePhoneLabel || staleMfsLabel
+            || stalePhotoCountLabel;
           if (needsFull) {
             if (fullBlobBudget <= 0) {
               if (!payload) throw new Error('missing blob');
@@ -1784,6 +1828,7 @@ export function createFamilyCardRegistryService(options = {}) {
                   await col.updateOne({ _id: doc._id }, {
                     $set: {
                       labelBlob: encryptJsonBlob(healed, secrets[0]),
+                      photoCount: healed.photo_count || 0,
                     },
                   });
                 } catch { /* next save rewrites the label */ }

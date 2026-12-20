@@ -327,18 +327,34 @@ function SubmittedDataSourceMeta({ family }: { family: SavedFamilyMeta }) {
               Read-back: {info.readback_source}
             </p>
           )}
-          {warning && (
-            <p role="alert" className="mt-1.5 text-xs leading-relaxed break-words">
-              <span className="font-semibold">Warning:</span> {warning}
-            </p>
-          )}
-          {fallbackFields.length > 0 && (
-            <p className="mt-1.5 text-xs leading-relaxed break-words">
-              <span className="font-semibold">Panel fallback fields:</span>{' '}
-              <span className="font-mono text-[11px]">
-                {fallbackFields.join(', ')}
-              </span>
-            </p>
+          {(warning || fallbackFields.length > 0) && (
+            <div className="mt-1.5 text-xs leading-relaxed break-words">
+              <p role="alert">
+                <span className="font-semibold">Warning:</span>{' '}
+                {[
+                  photoRows.some((row) => row.endsWith(': Panel fallback'))
+                    ? 'Website photo bytes could not be downloaded — panel photo fallback used'
+                    : '',
+                  fallbackFields.length > 0
+                    ? `${fallbackFields.length} panel fallback field${fallbackFields.length === 1 ? '' : 's'}`
+                    : '',
+                  !photoRows.some((row) => row.endsWith(': Panel fallback'))
+                    && fallbackFields.length === 0
+                    ? 'Website read-back warning — see details' : '',
+                ].filter(Boolean).join(' · ')}
+              </p>
+              <details className="mt-1">
+                <summary className="cursor-pointer font-semibold opacity-80">
+                  Details ({fallbackFields.length} fallback field{fallbackFields.length === 1 ? '' : 's'})
+                </summary>
+                {warning && <p className="mt-1 break-words opacity-90">{warning}</p>}
+                {fallbackFields.length > 0 && (
+                  <p className="mt-1 font-mono text-[11px] break-all opacity-80">
+                    {fallbackFields.join(', ')}
+                  </p>
+                )}
+              </details>
+            </div>
           )}
           {photoRows.length > 0 && (
             <p className="mt-1.5 text-xs leading-relaxed break-words">
@@ -992,7 +1008,7 @@ export const FamilyCardAdminCard = memo(function FamilyCardAdminCard({ adminToke
                 value={family.helping?.member_count
                   ? String(family.helping.member_count) : '—'} />
               <SummaryStat label="Photos"
-                value={String(family.photo_count || 0)} />
+                value={String(Math.min(3, Math.max(0, family.photo_count || 0)))} />
               <SummaryStat label="Saved"
                 value={(fmtDate(family.last_saved_at || family.updated_at) || '—').split(',')[0]} />
             </dl>

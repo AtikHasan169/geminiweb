@@ -39,7 +39,7 @@ const HOME_COMBOS = [
   { floor: 537, wall: 341, roof: 396 },
   { floor: 537, wall: 341, roof: 398 },
 ];
-export const PMT_CALCULATION_VERSION = 2;
+export const PMT_CALCULATION_VERSION = 3;
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -271,13 +271,31 @@ export function familyPmtSelection(family) {
     ?? head.educationStatusId ?? corrections.education_status_id)];
   pickDerived(14, headBand === undefined ? []
     : [{ illit: 385, 0: 382, 1: 383, 2: 384 }[headBand]]);
-  const spouse = members.find((m) => /^(?:husband|wife)$/i
-      .test(String(m.relation || m.relationship || '').trim())
+  const spouse = members.find((m) => /^(?:husband|wife|স্বামী|স্ত্রী)$/i
+      .test(String(m.relation || m.relationship || m.relation_name
+        || m.relationship_name || m.relation_bn || '').trim())
     || [159, 186].includes(numericValue(m.relationship_id
-      ?? m.relation_id ?? m.relationshipId ?? m.relationId) || 0));
+      ?? m.relation_id ?? m.relationshipId ?? m.relationId
+      ?? m.relation_type_id) || 0));
   if (!spouse) pickDerived(18, [604]);
   else {
-    const spouseBand = eduBand[numericValue(spouse.education_status_id ?? spouse.educationStatusId)];
+    // Spouse education may live on the member row under alias
+    // keys, or in member corrections keyed by identity/index.
+    const memberCorrections = firstPlainObject(
+      isPlainObject(fam.corrections) ? fam.corrections.members : null);
+    const spouseIdentity = personIdentity(spouse);
+    const spouseCorr = (spouseIdentity && isPlainObject(
+      memberCorrections[spouseIdentity])
+      ? memberCorrections[spouseIdentity] : null)
+      || (Array.isArray(fam.corrections?.members)
+        ? fam.corrections.members.find((c) => isPlainObject(c)
+          && personIdentity(c) === spouseIdentity) : null)
+      || {};
+    const spouseBand = eduBand[numericValue(
+      spouse.education_status_id ?? spouse.educationStatusId
+      ?? spouse.education_id ?? spouse.educationId
+      ?? spouse.education ?? spouseCorr.education_status_id
+      ?? spouseCorr.education_id)];
     pickDerived(18, spouseBand === undefined ? []
       : [{ illit: 412, 0: 409, 1: 410, 2: 411 }[spouseBand]]);
   }

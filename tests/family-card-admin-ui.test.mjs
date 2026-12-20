@@ -301,8 +301,10 @@ test('v470 submitted data source/warning glass line in list and profile', () => 
   assert.match(card, /Panel fallback · প্যানেলের তথ্য \(website read-back হয়নি\)/);
   assert.match(card, /Data source যাচাই বাকি — Refresh করুন/);
   assert.match(card, /Data source not recorded · পুরোনো save-এ source নেই/);
-  assert.match(card, /<span className="font-semibold">Warning:<\/span> \{warning\}/);
-  assert.match(card, /Panel fallback fields:/);
+  assert.match(card, /Website photo bytes could not be downloaded — panel photo fallback used/);
+  assert.match(card, /panel fallback field/);
+  assert.match(card, /<details className="mt-1">/);
+  assert.match(card, /Details \(\{fallbackFields\.length\} fallback field/);
   assert.match(card, /fallbackFields\.join\(', '\)/);
   assert.match(card, /Photo source:/);
   assert.match(card, /Applicant photo/);
@@ -346,4 +348,15 @@ test('head phone + mobile banking provider in list preview and profile', () => {
   assert.match(view, /renderId\('মোবাইল নম্বর', headMobile\)/);
   assert.match(view, /\['মোবাইল ব্যাংকিং হিসাব', mfsProviderName/);
   assert.doesNotMatch(view, /head_mobile_masked \|\| ''/);
+});
+
+test('Admin compact source, photo cap, bank names, PMT server spouse-only', () => {
+  assert.match(card, /Math\.min\(3, Math\.max\(0, family\.photo_count/);
+  const view = fs.readFileSync(
+    path.join(ROOT, 'ui/src/components/BhataProfileView.tsx'), 'utf8');
+  assert.match(view, /'1': 'সোনালী ব্যাংক \(Sonali Bank\)'/);
+  assert.match(view, /'7815': 'নন্দলালপুর শাখা \(Nandalalpur Branch\)'/);
+  assert.match(view, /label\(BANK, pick\(fam, \['bank_name_id', 'bank_id'\]\)/);
+  assert.match(view, /label\(BRANCH, pick\(fam, \['branch_name_id', 'branch_id'\]\)/);
+  assert.match(view, /pmtBreakdown\.source === 'server'[\s\S]*?missing\[0\]\.qid === 18/);
 });

@@ -68,6 +68,8 @@ const CASH: Record<string, string> = { '266': 'খাদ্য ও পরিব�
 const RELIGION: Record<string, string> = { '96': 'ইসলাম', '97': 'হিন্দু', '98': 'বৌদ্ধ', '99': 'খ্রিষ্টান', '100': 'অন্যান্য' };
 const GENDER: Record<string, string> = { '23': 'পুরুষ', '24': 'নারী', '95': 'হিজড়া', '1': 'পুরুষ', '2': 'নারী', '3': 'হিজড়া' };
 const MARITAL: Record<string, string> = { '1': 'বিবাহিত', '2': 'অবিবাহিত', '3': 'বিধবা/বিপত্নীক', '4': 'তালাকপ্রাপ্ত', '5': 'পৃথক' };
+const BANK: Record<string, string> = { '1': 'সোনালী ব্যাংক (Sonali Bank)', '4': 'বাংলাদেশ কৃষি ব্যাংক', '5': 'রাজশাহী কৃষি উন্নয়ন ব্যাংক', '11': 'জনতা ব্যাংক লিমিটেড', '13': 'অগ্রণী ব্যাংক লিমিটেড', '14': 'রূপালী ব্যাংক', '15': 'ব্র্যাক ব্যাংক লিমিটেড', '16': 'ডাচ বাংলা ব্যাংক লিমিটেড', '17': 'ইস্টার্ন ব্যাংক লিমিটেড', '18': 'ইউনাইটেড কমার্শিয়াল ব্যাংক লিমিটেড', '20': 'ঢাকা ব্যাংক লিমিটেড', '21': 'ইসলামী ব্যাংক বাংলাদেশ লিমিটেড', '22': 'উত্তরা ব্যাংক লিমিটেড', '23': 'পূবালী ব্যাংক লিমিটেড', '26': 'দ্য সিটি ব্যাংক পিএলসি', '30': 'প্রাইম ব্যাংক লিমিটেড', '31': 'সোশ্যাল ইসলামী ব্যাংক লিমিটেড', '33': 'আল-আরাফাহ ইসলামী ব্যাংক লিমিটেড', '37': 'ব্যাংক এশিয়া লিমিটেড', '44': 'এবি ব্যাংক', '64': 'এনআরবি কমার্শিয়াল ব্যাংক লিমিটেড', '65': 'মধুমতি ব্যাংক লিমিটেড', '66': 'এনআরবিসি ব্যাংক' };
+const BRANCH: Record<string, string> = { '7815': 'নন্দলালপুর শাখা (Nandalalpur Branch)' };
 
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v && typeof v === 'object' && !Array.isArray(v) ? v as Rec : {});
@@ -315,8 +317,14 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
 
       <Section title="ব্যাংক তথ্য">
         <Rows rows={[
-          ['ব্যাংকের নাম', pick(fam, ['bank_name']) || pick(head, ['bank_name'])],
-          ['শাখার নাম', pick(fam, ['branch_name']) || pick(head, ['branch_name'])],
+          ['ব্যাংকের নাম', label(BANK, pick(fam, ['bank_name_id', 'bank_id'])
+            || pick(head, ['bank_name_id', 'bank_id'])
+            || pick(fam, ['bank_name']) || pick(head, ['bank_name']))
+            || pick(fam, ['bank_name']) || pick(head, ['bank_name'])],
+          ['শাখার নাম', label(BRANCH, pick(fam, ['branch_name_id', 'branch_id'])
+            || pick(head, ['branch_name_id', 'branch_id'])
+            || pick(fam, ['branch_name']) || pick(head, ['branch_name']))
+            || pick(fam, ['branch_name']) || pick(head, ['branch_name'])],
           ['হিসাবের ধরন', pick(fam, ['account_type_name'])],
           ['হিসাবধারী', headNameBn || headNameEn],
         ]} />
@@ -351,7 +359,10 @@ export function BhataProfileView({ profile, nidNode, renderId, statusText, saved
           </div>
         )}
         {pmtBreakdown && !pmtBreakdown.complete
-          && pmtBreakdown.missing.length > 0 && (
+          && pmtBreakdown.missing.length > 0
+          && !(pmtBreakdown.source === 'server'
+            && pmtBreakdown.missing.length === 1
+            && pmtBreakdown.missing[0].qid === 18) && (
           <div className="border-t border-slate-300 bg-amber-50/80 px-3 py-3">
             <p className="text-sm font-semibold text-amber-900">
               PMT হিসাব অসম্পূর্ণ — নিচের উত্তর সংরক্ষিত নেই, তাই স্কোর হিসাব করা হয়নি:

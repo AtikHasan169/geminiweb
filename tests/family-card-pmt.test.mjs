@@ -338,3 +338,35 @@ test('list PMT backfill is bounded per load, remainder exact pending', async () 
   assert.equal(list.payload.families.filter(
     (f) => f.helping.pmt_score === 826).length, 25);
 });
+
+test('spouse education Bangla relation + alias/corrections; server score spouse-only missing suppressed in label', async () => {
+  const bangla = sampleFamily();
+  bangla.family_members[0] = { relation: 'স্বামী', age: 55, education_id: 190 };
+  assert.equal(calculateFamilyPmtScore(bangla), 826);
+  const corr = sampleFamily();
+  delete corr.family_members[0].education_status_id;
+  corr.family_members[0].nid = '19711234567890123';
+  corr.family_members[0].dob = '1971-08-20';
+  corr.corrections = { members: {
+    '19711234567890123|1971-08-20': { education_status_id: 190 } } };
+  assert.equal(calculateFamilyPmtScore(corr), 826);
+  // Server score + spouse education truly absent: breakdown keeps
+  // exact missing, list label suppresses incomplete warning.
+  const collection = new FakeCollection();
+  const service = createFamilyCardRegistryService({
+    collection, secret: 'test-pmt-secret' });
+  const fam = sampleFamily();
+  delete fam.family_members[0].education_status_id;
+  await service.save({
+    head_nid: '19651234567890123', head_dob: '1965-01-01',
+    status: 'submitted', family: fam, result: { score: 832 },
+  }, { type: 'device', id: 'device-pmt-server' });
+  const list = await service.adminList({});
+  assert.equal(list.payload.families[0].helping.pmt_score, 832);
+  assert.equal(list.payload.families[0].helping.pmt_source, 'server');
+  assert.deepEqual(list.payload.families[0].helping.pmt_missing, []);
+  const profile = await service.adminGet(list.payload.families[0].id);
+  assert.equal(profile.payload.profile.pmt_breakdown.source, 'server');
+  assert.deepEqual(
+    profile.payload.profile.pmt_breakdown.missing.map((m) => m.qid), [18]);
+});
