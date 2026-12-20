@@ -477,310 +477,351 @@ function sanitizePhotos(raw) {
 }
 
 
-// Delta save protocol v1 (autofill/consent/draft-ready/stopped):
-// body.delta = { version: 1, changed_paths: [...],
-//   removed_paths: [...], photo_slots: [...],
-//   removed_result_keys: [...] }
-// family carries ONLY the declared changed paths (nested), photos
-// carries ONLY declared replace slots, result (if present) is a
-// shallow top-level merge. Server merges into the existing exact
-// head record; unchanged family/photos/result/IDs/source and a
-// submitted status are preserved. No existing record -> exact 409
-// delta_baseline_missing (panel resends full). Submitted saves
-// must be full authoritative payloads, never delta.
-const DELTA_FORBIDDEN_SEGMENTS = new Set([
+// Panel delta protocol v1 (finalized with panel, 2026-12-20).
+// Full:  { delta:false, delta_mode:'full', delta_version:1,
+//   base_snapshot_hash, snapshot_hash, changes:[], deleted_paths:[],
+//   photo_changes:[{slot,category,index,hash}],
+//   photo_deleted_slots:[], family, photos, meta }
+// Delta: { delta:true, delta_mode:'delta', delta_version:1,
+//   base_snapshot_hash, snapshot_hash,
+//   changes:[{path:'family.head.mobile'
+//     |'family.family_members[1].income'|'family["a.b"]', value}],
+//   deleted_paths:[path], photos:{head:[changed only],other:[],
+//   pulled:[]}, photo_changes:[{slot:'head:0'|'pulled:image',
+//   category,index,hash}] in the same order as photos[category],
+//   photo_deleted_slots:[slot], meta }  // NO family key
+// meta (whole): head_nid, head_dob, draft_id, family_id, status,
+// source, panel_version, result, bhata_user.
+// Server merges delta onto the stored exact-head record and
+// preserves unchanged family/photos/IDs/source and any submitted
+// status. Delta with no baseline, or a base_snapshot_hash that
+// does not match the stored snapshot_hash, is HTTP 400
+// delta_baseline_missing so the panel resends full (not a
+// transient queue retry). Submitted saves are full only.
+// Legacy full saves without delta/meta fields keep working.
+const DELTA_FORBIDDEN_KEYS = new Set([
   '__proto__', 'constructor', 'prototype',
 ]);
-const DELTA_MEMBER_KEYS = new Set(['family_members', 'familyMembers', 'members']);
 function deltaError(message, code = 'validation_error') {
   return Object.assign(new Error(message), { code });
 }
-function parseDeltaPath(raw, field) {
-  if (typeof raw !== 'string' || !raw.trim() || raw.length > 200) {
-    throw deltaError(`delta.${field} must contain short path strings.`);
+// Safe path parser, no eval: family (.identifier | [index] |
+// ["quoted key"] | ['quoted key'])*  -> segments relative to
+// family, each {key} or {index}. [] means the family root.
+function parseDeltaPath(raw) {
+  if (typeof raw !== 'string' || raw.length > 300
+      || !raw.startsWith('family')) {
+    throw deltaError(`delta path must start with family: ${raw}`);
   }
-  const segments = raw.trim().split('.');
-  if (segments.length > 8) {
-    throw deltaError(`delta.${field} path is nested too deeply: ${raw}`);
+  let rest = raw.slice('family'.length);
+  const segments = [];
+  while (rest.length) {
+    let match = rest.match(/^\.([A-Za-z_$][A-Za-z0-9_$]*)/);
+    if (match) {
+      segments.push({ key: match[1] });
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    match = rest.match(/^\[(\d{1,6})\]/);
+    if (match) {
+      const index = Number(match[1]);
+      if (index > 1000) {
+        throw deltaError(`delta path index too large: ${raw}`);
+      }
+      segments.push({ index });
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    match = rest.match(/^\["((?:[^"\\]|\\.)*)"\]/);
+    if (match) {
+      let key;
+      try { key = JSON.parse(`"${match[1]}"`); } catch {
+        throw deltaError(`delta path quoted key is invalid: ${raw}`);
+      }
+      segments.push({ key });
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    match = rest.match(/^\['([^'\\]*)'\]/);
+    if (match) {
+      segments.push({ key: match[1] });
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    throw deltaError(`delta path is invalid: ${raw}`);
+  }
+  if (segments.length > 12) {
+    throw deltaError(`delta path is nested too deeply: ${raw}`);
   }
   for (const segment of segments) {
-    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(segment)
-        || DELTA_FORBIDDEN_SEGMENTS.has(segment)) {
-      throw deltaError(`delta.${field} path is invalid: ${raw}`);
+    if (segment.key !== undefined
+        && (!segment.key || segment.key.length > 128
+          || DELTA_FORBIDDEN_KEYS.has(segment.key))) {
+      throw deltaError(`delta path key is invalid: ${raw}`);
     }
   }
-  // Member arrays (and every array) replace whole; index paths
-  // would shift when a member is added/removed.
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    if (DELTA_MEMBER_KEYS.has(segments[i])) {
-      throw deltaError(
-        'delta member array must be replaced whole '
-        + `(use ${segments.slice(0, i + 1).join('.')}, not ${raw}).`);
+  return segments;
+}
+function parsePhotoSlot(raw) {
+  if (typeof raw !== 'string' || raw.length > 160) {
+    throw deltaError(`photo slot is invalid: ${raw}`);
+  }
+  const colon = raw.indexOf(':');
+  const category = colon > 0 ? raw.slice(0, colon) : '';
+  const rest = colon > 0 ? raw.slice(colon + 1) : '';
+  if (!PHOTO_CATEGORIES.includes(category) || !rest || rest.length > 128) {
+    throw deltaError(`photo slot is invalid: ${raw}`);
+  }
+  return /^\d+$/.test(rest)
+    ? { slot: raw, category, type: 'index', index: Number(rest) }
+    : { slot: raw, category, type: 'slot', name: rest };
+}
+function parsePanelDelta(body, status) {
+  const present = ['delta', 'delta_mode', 'delta_version', 'changes',
+    'deleted_paths', 'photo_changes', 'photo_deleted_slots',
+    'base_snapshot_hash', 'snapshot_hash']
+    .some((key) => key in body);
+  const hash = (value, field) => {
+    if (value === undefined || value === null || value === '') return '';
+    if (typeof value !== 'string' || value.length > 128) {
+      throw deltaError(`${field} must be a short string.`);
     }
-  }
-  return { path: segments.join('.'), segments };
-}
-function deltaPathsOverlap(a, b) {
-  const n = Math.min(a.segments.length, b.segments.length);
-  return a.segments.slice(0, n).join('.') === b.segments.slice(0, n).join('.');
-}
-function parseDeltaSpec(body, status) {
-  if (body.delta === undefined || body.delta === null || body.delta === false) {
-    return null;
-  }
-  if (!isPlainObject(body.delta)) {
-    throw deltaError('delta must be an object with version: 1.');
-  }
-  if (body.delta.version !== FAMILY_CARD_REGISTRY_DELTA_VERSION) {
+    return value;
+  };
+  const spec = {
+    version: FAMILY_CARD_REGISTRY_DELTA_VERSION,
+    mode: 'full', legacy: !present,
+    baseSnapshotHash: hash(body.base_snapshot_hash, 'base_snapshot_hash'),
+    snapshotHash: hash(body.snapshot_hash, 'snapshot_hash'),
+    changes: [], deletedPaths: [], photoChanges: [], photoDeletedSlots: [],
+  };
+  if (!present) return spec;
+  if (body.delta_version !== FAMILY_CARD_REGISTRY_DELTA_VERSION) {
     throw deltaError(
-      `delta.version must be ${FAMILY_CARD_REGISTRY_DELTA_VERSION}.`);
+      `delta_version must be ${FAMILY_CARD_REGISTRY_DELTA_VERSION}.`);
+  }
+  if (body.delta !== undefined && typeof body.delta !== 'boolean') {
+    throw deltaError('delta must be true or false.');
+  }
+  if (body.delta_mode !== undefined
+      && !['full', 'delta'].includes(body.delta_mode)) {
+    throw deltaError("delta_mode must be 'full' or 'delta'.");
+  }
+  const mode = body.delta_mode
+    || (body.delta === true ? 'delta' : 'full');
+  if ((body.delta === true && mode !== 'delta')
+      || (body.delta === false && mode !== 'full')) {
+    throw deltaError('delta and delta_mode disagree.');
+  }
+  spec.mode = mode;
+  const list = (value, field, max) => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > max) {
+      throw deltaError(`${field} must be a short list.`);
+    }
+    return value;
+  };
+  spec.changes = list(body.changes, 'changes', 2000).map((raw) => {
+    if (!isPlainObject(raw) || !('value' in raw)) {
+      throw deltaError('changes entries need path and value.');
+    }
+    return { path: raw.path, segments: parseDeltaPath(raw.path),
+      value: raw.value };
+  });
+  spec.deletedPaths = list(body.deleted_paths, 'deleted_paths', 2000)
+    .map((raw) => {
+      const segments = parseDeltaPath(raw);
+      if (!segments.length) {
+        throw deltaError('deleted_paths must not delete family itself.');
+      }
+      return { path: raw, segments };
+    });
+  const seenSlots = new Set();
+  spec.photoChanges = list(body.photo_changes, 'photo_changes', 90)
+    .map((raw) => {
+      if (!isPlainObject(raw)) {
+        throw deltaError('photo_changes entries must be objects.');
+      }
+      const parsed = parsePhotoSlot(raw.slot);
+      if (raw.category !== parsed.category) {
+        throw deltaError(
+          `photo_changes category must match slot: ${raw.slot}`);
+      }
+      if (!Number.isInteger(raw.index) || raw.index < 0
+          || raw.index > 1000) {
+        throw deltaError(
+          `photo_changes index must be a small integer: ${raw.slot}`);
+      }
+      if (seenSlots.has(parsed.slot)) {
+        throw deltaError(`photo_changes duplicates slot ${parsed.slot}.`);
+      }
+      seenSlots.add(parsed.slot);
+      return { ...parsed, index: raw.index,
+        hash: hash(raw.hash, 'photo_changes.hash') };
+    });
+  spec.photoDeletedSlots = list(
+    body.photo_deleted_slots, 'photo_deleted_slots', 90)
+    .map((raw) => parsePhotoSlot(raw));
+  if (mode === 'full') {
+    if (spec.changes.length || spec.deletedPaths.length
+        || spec.photoDeletedSlots.length) {
+      throw deltaError(
+        'full save must carry empty changes/deleted_paths/'
+        + 'photo_deleted_slots.');
+    }
+    return spec;
   }
   if (status === 'submitted') {
     throw deltaError(
       'Submitted save must be a full authoritative payload, not delta.',
       'delta_submitted_requires_full');
   }
-  const list = (value, field, max) => {
-    if (value === undefined || value === null) return [];
-    if (!Array.isArray(value) || value.length > max) {
-      throw deltaError(`delta.${field} must be a short list.`);
-    }
-    return value;
-  };
-  const changedPaths = list(body.delta.changed_paths, 'changed_paths', 1000)
-    .map((raw) => parseDeltaPath(raw, 'changed_paths'));
-  const removedPaths = list(body.delta.removed_paths, 'removed_paths', 1000)
-    .map((raw) => parseDeltaPath(raw, 'removed_paths'));
-  const allPaths = [...changedPaths, ...removedPaths];
-  for (let i = 0; i < allPaths.length; i += 1) {
-    for (let j = i + 1; j < allPaths.length; j += 1) {
-      if (deltaPathsOverlap(allPaths[i], allPaths[j])) {
-        throw deltaError(
-          'delta changed/removed paths must not duplicate or overlap: '
-          + `${allPaths[i].path} / ${allPaths[j].path}`);
-      }
-    }
+  if ('family' in body) {
+    throw deltaError('delta save must not carry a family key.');
   }
-  const removedResultKeys = list(
-    body.delta.removed_result_keys, 'removed_result_keys', 100)
-    .map((raw) => {
-      const parsed = parseDeltaPath(raw, 'removed_result_keys');
-      if (parsed.segments.length !== 1) {
-        throw deltaError('delta.removed_result_keys must be top-level keys.');
-      }
-      return parsed.path;
-    });
-  const photoSlots = [];
-  const seenSlots = new Set();
-  for (const raw of list(body.delta.photo_slots, 'photo_slots', 90)) {
-    if (!isPlainObject(raw) || !PHOTO_CATEGORIES.includes(raw.category)
-        || !['replace', 'remove'].includes(raw.action)) {
-      throw deltaError(
-        'delta.photo_slots entries need category head/other/pulled '
-        + 'and action replace/remove.');
-    }
-    const slot = typeof raw.slot === 'string' ? raw.slot.trim() : '';
-    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
-    if ((!slot && !name) || slot.length > 128 || name.length > 128) {
-      throw deltaError(
-        'delta.photo_slots entries need a short slot (or name when '
-        + 'the saved photo has no slot).');
-    }
-    const hash = typeof raw.hash === 'string' && raw.hash.trim()
-      ? raw.hash.trim().slice(0, 128) : '';
-    const key = `${raw.category}|${slot ? `slot:${slot}` : `name:${name}`}`;
-    if (seenSlots.has(key)) {
-      throw deltaError(`delta.photo_slots duplicates ${key}.`);
-    }
-    seenSlots.add(key);
-    photoSlots.push({
-      category: raw.category, slot, name, action: raw.action,
-      ...(hash ? { hash } : {}), key,
-    });
-  }
-  return {
-    version: FAMILY_CARD_REGISTRY_DELTA_VERSION,
-    changedPaths, removedPaths, removedResultKeys, photoSlots,
-  };
+  return spec;
 }
-function deltaPathValue(obj, segments) {
-  let node = obj;
-  for (const segment of segments) {
-    if (!isPlainObject(node)
-        || !Object.prototype.hasOwnProperty.call(node, segment)) {
-      return { exists: false, value: undefined };
-    }
-    node = node[segment];
-  }
-  return { exists: true, value: node };
-}
-function validateDeltaFamily(deltaFamily, spec) {
-  for (const changed of spec.changedPaths) {
-    const { exists, value } = deltaPathValue(deltaFamily, changed.segments);
-    if (!exists) {
-      throw deltaError(
-        `delta changed path is missing from family: ${changed.path}`);
-    }
-    if (DELTA_MEMBER_KEYS.has(changed.segments.at(-1))
-        && !Array.isArray(value)) {
-      throw deltaError(
-        `delta member path must carry the whole array: ${changed.path}`);
-    }
-    if (changed.path === 'head' && !isPlainObject(value)) {
-      throw deltaError('delta changed path head must be an object.');
-    }
-  }
-  for (const removed of spec.removedPaths) {
-    if (deltaPathValue(deltaFamily, removed.segments).exists) {
-      throw deltaError(
-        `delta removed path must not be present in family: ${removed.path}`);
-    }
-  }
-  // No undeclared data rides along: every leaf in the delta
-  // family must sit at/under a declared changed path.
-  const leaves = [];
-  const walk = (node, prefix) => {
-    if (isPlainObject(node) && Object.keys(node).length) {
-      for (const [key, value] of Object.entries(node)) {
-        walk(value, [...prefix, key]);
-      }
-    } else if (prefix.length) {
-      leaves.push(prefix);
-    }
-  };
-  walk(deltaFamily, []);
-  for (const leaf of leaves) {
-    const declared = spec.changedPaths.some((changed) => (
-      changed.segments.length <= leaf.length
-      && changed.segments.every((seg, i) => seg === leaf[i])));
-    if (!declared) {
-      throw deltaError(
-        `delta family carries undeclared path: ${leaf.join('.')}`);
-    }
-  }
-}
-function photoMatchesDeltaSlot(entry, slotSpec) {
-  if (!entry) return false;
-  if (slotSpec.slot) return entry.slot === slotSpec.slot;
-  return !entry.slot && entry.name === slotSpec.name;
-}
-function validateDeltaPhotos(deltaPhotos, spec) {
-  const incoming = new Map();
+// Delta photos pair 1:1, in order, with photo_changes of the
+// same category. Count mismatch (including a no-bytes entry the
+// sanitizer dropped) is exact validation, never a silent skip.
+function pairDeltaPhotos(deltaPhotos, spec) {
+  const paired = [];
   for (const category of PHOTO_CATEGORIES) {
-    for (const entry of deltaPhotos[category] || []) {
-      const matches = spec.photoSlots.filter((slotSpec) => (
-        slotSpec.category === category && slotSpec.action === 'replace'
-        && photoMatchesDeltaSlot(entry, slotSpec)));
-      if (matches.length !== 1) {
-        throw deltaError(
-          'delta photos must carry only declared replace slots '
-          + `(${category}/${entry.slot || entry.name || 'unnamed'}).`);
-      }
-      const slotSpec = matches[0];
-      if (incoming.has(slotSpec.key)) {
-        throw deltaError(`delta photos duplicate slot ${slotSpec.key}.`);
-      }
-      if (slotSpec.hash && entry.hash && entry.hash !== slotSpec.hash) {
-        throw deltaError(`delta photo hash mismatch for ${slotSpec.key}.`);
-      }
-      incoming.set(slotSpec.key, entry);
-    }
-  }
-  for (const slotSpec of spec.photoSlots) {
-    if (slotSpec.action === 'replace' && !incoming.has(slotSpec.key)) {
+    const entries = deltaPhotos[category] || [];
+    const changes = spec.photoChanges.filter(
+      (change) => change.category === category);
+    if (entries.length !== changes.length) {
       throw deltaError(
-        `delta replace photo slot carries no bytes: ${slotSpec.key}`);
+        `delta photos.${category} count must match photo_changes `
+        + `for ${category} (${entries.length} != ${changes.length}).`);
     }
+    changes.forEach((change, i) => {
+      const entry = { ...entries[i] };
+      if (change.hash) entry.hash = change.hash;
+      paired.push({ change, entry });
+    });
   }
-  return incoming;
+  return paired;
 }
-function mergeDeltaFamily(oldFamily, deltaFamily, spec) {
-  const merged = structuredClone(isPlainObject(oldFamily) ? oldFamily : {});
-  for (const removed of spec.removedPaths) {
-    let node = merged;
-    let reachable = true;
-    for (const segment of removed.segments.slice(0, -1)) {
-      if (Array.isArray(node)) {
-        throw deltaError(
-          `delta removed path crosses an array: ${removed.path}`);
-      }
-      if (!isPlainObject(node) || !isPlainObject(node[segment])) {
-        reachable = false;
-        break;
-      }
-      node = node[segment];
+function deltaDeletePath(root, segments) {
+  let node = root;
+  for (const segment of segments.slice(0, -1)) {
+    if (node === null || typeof node !== 'object') return;
+    node = segment.index !== undefined ? node[segment.index] : node[segment.key];
+  }
+  if (node === null || typeof node !== 'object') return;
+  const last = segments.at(-1);
+  if (last.index !== undefined) {
+    if (Array.isArray(node) && last.index < node.length) {
+      node.splice(last.index, 1);
     }
-    if (reachable && isPlainObject(node)) {
-      delete node[removed.segments.at(-1)];
+  } else if (!Array.isArray(node)) {
+    delete node[last.key];
+  }
+}
+function deltaSetPath(root, segments, value) {
+  let node = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    const wantArray = segments[i + 1].index !== undefined;
+    const current = segment.index !== undefined
+      ? node[segment.index] : node[segment.key];
+    if (current === null || typeof current !== 'object'
+        || Array.isArray(current) !== wantArray) {
+      const fresh = wantArray ? [] : {};
+      if (segment.index !== undefined) {
+        while (node.length < segment.index) node.push(null);
+        node[segment.index] = fresh;
+      } else {
+        node[segment.key] = fresh;
+      }
+      node = fresh;
+    } else {
+      node = current;
     }
   }
-  for (const changed of spec.changedPaths) {
-    const { value } = deltaPathValue(deltaFamily, changed.segments);
-    let node = merged;
-    for (const segment of changed.segments.slice(0, -1)) {
-      if (Array.isArray(node[segment])) {
-        throw deltaError(
-          'delta changed path crosses an array; replace the array '
-          + `whole: ${changed.path}`);
+  const last = segments.at(-1);
+  if (last.index !== undefined) {
+    while (node.length < last.index) node.push(null);
+    node[last.index] = structuredClone(value);
+  } else {
+    node[last.key] = structuredClone(value);
+  }
+}
+function mergeDeltaFamily(oldFamily, spec) {
+  let merged = structuredClone(isPlainObject(oldFamily) ? oldFamily : {});
+  // Deletions first, deepest/highest array index first so splices
+  // do not shift later deletion targets; change indices then
+  // refer to the post-deletion (new snapshot) shape. Changes
+  // apply in panel order, last write wins.
+  const deletions = [...spec.deletedPaths].sort((a, b) => {
+    if (a.segments.length !== b.segments.length) {
+      return b.segments.length - a.segments.length;
+    }
+    const ai = a.segments.at(-1).index ?? -1;
+    const bi = b.segments.at(-1).index ?? -1;
+    return bi - ai;
+  });
+  for (const deleted of deletions) {
+    deltaDeletePath(merged, deleted.segments);
+  }
+  for (const change of spec.changes) {
+    if (change.value === undefined) {
+      if (change.segments.length) deltaDeletePath(merged, change.segments);
+      continue;
+    }
+    if (!change.segments.length) {
+      if (!isPlainObject(change.value)) {
+        throw deltaError('changes path family must carry an object.');
       }
-      if (!isPlainObject(node[segment])) node[segment] = {};
-      node = node[segment];
+      merged = structuredClone(change.value);
+      continue;
     }
-    const last = changed.segments.at(-1);
-    const oldValue = node[last];
-    if (oldValue !== undefined && oldValue !== null
-        && Array.isArray(oldValue) !== Array.isArray(value)) {
-      throw deltaError(
-        `delta changed path type mismatch (array vs non-array): ${changed.path}`);
-    }
-    node[last] = structuredClone(value);
+    deltaSetPath(merged, change.segments, change.value);
   }
   return merged;
 }
-function mergeDeltaPhotos(oldPhotos, spec, incoming) {
+function mergeDeltaPhotos(oldPhotos, spec, paired) {
   const merged = { head: [], other: [], pulled: [] };
   for (const category of PHOTO_CATEGORIES) {
     merged[category] = structuredClone(
       isPlainObject(oldPhotos) && Array.isArray(oldPhotos[category])
         ? oldPhotos[category] : []);
   }
-  for (const slotSpec of spec.photoSlots) {
-    const list = merged[slotSpec.category];
-    const firstIndex = list.findIndex(
-      (entry) => photoMatchesDeltaSlot(entry, slotSpec));
-    const kept = list.filter(
-      (entry) => !photoMatchesDeltaSlot(entry, slotSpec));
-    if (slotSpec.action === 'replace') {
-      const entry = structuredClone(incoming.get(slotSpec.key));
-      if (firstIndex >= 0) kept.splice(Math.min(firstIndex, kept.length), 0, entry);
-      else kept.push(entry);
+  // Deleted slots first: name slots filter, index slots splice
+  // descending. Replacement indices then refer to the new
+  // snapshot order.
+  for (const deleted of spec.photoDeletedSlots) {
+    if (deleted.type === 'slot') {
+      merged[deleted.category] = merged[deleted.category]
+        .filter((entry) => entry.slot !== deleted.name);
     }
-    merged[slotSpec.category] = kept;
+  }
+  const indexDeletions = spec.photoDeletedSlots
+    .filter((deleted) => deleted.type === 'index')
+    .sort((a, b) => b.index - a.index);
+  for (const deleted of indexDeletions) {
+    const list = merged[deleted.category];
+    if (deleted.index < list.length) list.splice(deleted.index, 1);
+  }
+  for (const { change, entry } of paired) {
+    const list = merged[change.category];
+    if (change.type === 'slot') {
+      const first = list.findIndex((item) => item.slot === change.name);
+      const kept = list.filter((item) => item.slot !== change.name);
+      if (first >= 0) {
+        kept.splice(Math.min(first, kept.length), 0, structuredClone(entry));
+      } else {
+        kept.push(structuredClone(entry));
+      }
+      merged[change.category] = kept;
+    } else if (change.index < list.length) {
+      list[change.index] = structuredClone(entry);
+    } else {
+      list.push(structuredClone(entry));
+    }
   }
   return merged;
-}
-function mergeDeltaResult(oldResult, deltaResult, spec, existingStatus) {
-  const hasDeltaResult = isPlainObject(deltaResult);
-  if (!hasDeltaResult && !spec.removedResultKeys.length
-      && existingStatus === 'submitted') {
-    return isPlainObject(oldResult) ? structuredClone(oldResult) : null;
-  }
-  const merged = {
-    ...(isPlainObject(oldResult) ? structuredClone(oldResult) : {}),
-    ...(hasDeltaResult ? structuredClone(deltaResult) : {}),
-  };
-  for (const key of spec.removedResultKeys) delete merged[key];
-  // A non-submitted delta that does not explicitly carry a score
-  // must not keep a stale one after PMT/member changes; Admin
-  // then calculates from the merged family (incomplete = null).
-  const explicitScore = hasDeltaResult && ['score', 'pmt_score', 'pmtScore']
-    .some((key) => Object.prototype.hasOwnProperty.call(deltaResult, key));
-  if (existingStatus !== 'submitted' && !explicitScore) {
-    delete merged.score;
-    delete merged.pmt_score;
-    delete merged.pmtScore;
-  }
-  return Object.keys(merged).length ? merged : null;
 }
 
 export function createFamilyCardRegistryService(options = {}) {
@@ -1044,6 +1085,7 @@ export function createFamilyCardRegistryService(options = {}) {
     const text = (v) => (typeof v === 'string' && v.length <= 200 ? v : '');
     return {
       status: doc.status,
+      snapshot_hash: payload ? (payload.snapshot_hash || null) : null,
       draft_id: payload ? (payload.draft_id || '') : '',
       family_id: payload ? (payload.family_id || '') : '',
       application_id: payload ? deriveApplicationId(payload) : '',
@@ -1283,76 +1325,103 @@ export function createFamilyCardRegistryService(options = {}) {
       return errorResult(401, 'unauthorized',
         'Family checker requires Admin login or an active panel device.');
     }
-    const head = parseHeadIdentity(body);
+    if (!isPlainObject(body)) {
+      return validationError('family must be a non-empty JSON object.');
+    }
+    if (body.meta !== undefined && body.meta !== null
+        && !isPlainObject(body.meta)) {
+      return validationError('meta must be an object.');
+    }
+    // Panel protocol carries identity/status/IDs/result whole in
+    // meta; legacy saves carry them top-level. Meta wins, but a
+    // top-level identity that disagrees with meta is exact
+    // validation, never a silent pick.
+    const meta = isPlainObject(body.meta) ? body.meta : {};
+    const effective = { ...body };
+    for (const key of ['head_nid', 'head_dob', 'draft_id', 'family_id',
+      'status', 'source', 'panel_version', 'result', 'bhata_user',
+      'application_id']) {
+      if (key in meta) effective[key] = meta[key];
+    }
+    const topHead = parseHeadIdentity(body);
+    const head = parseHeadIdentity(effective);
     if (!head) return validationError('head_nid and head_dob (exact) are required.');
-    const status = String(body.status || '').trim().toLowerCase();
+    if (topHead && (topHead.nid !== head.nid || topHead.dob !== head.dob)) {
+      return validationError('meta head identity disagrees with top-level.');
+    }
+    const status = String(effective.status || '').trim().toLowerCase();
     if (!STATUSES.has(status)) {
       return validationError("status must be 'autofill', 'consent', 'draft-ready', 'submitted' or 'stopped'.");
     }
-    let deltaSpec = null;
+    let deltaSpec;
     try {
-      deltaSpec = parseDeltaSpec(body, status);
+      deltaSpec = parsePanelDelta(body, status);
     } catch (err) {
       return errorResult(400, err.code || 'validation_error', err.message);
     }
-    // Full save needs the whole family. Delta save may carry an
-    // empty/omitted family for a photo-only or no-change update.
-    if (!isPlainObject(body)
-      || (body.family !== undefined && !isPlainObject(body.family))
-      || (!deltaSpec && (!isPlainObject(body.family)
-        || !Object.keys(body.family).length))) {
+    const isDelta = deltaSpec.mode === 'delta';
+    // Full save needs the whole family; delta carries no family.
+    if (!isDelta && (!isPlainObject(body.family)
+        || !Object.keys(body.family).length)) {
       return validationError('family must be a non-empty JSON object.');
     }
-    const draftId = parseRecordId(body.draft_id ?? body.draftId);
-    const familyId = parseRecordId(body.family_id ?? body.familyId);
+    const draftId = parseRecordId(effective.draft_id ?? body.draftId);
+    const familyId = parseRecordId(effective.family_id ?? body.familyId);
     if (draftId === null || familyId === null) {
       return validationError('draft_id/family_id is invalid.');
     }
     // (v4.9.459) No Draft/Family ID yet is fine: an AutoFill-click
     // snapshot saves by head NID+DOB exact alone; IDs attach on a
     // later overwrite when the website creates them.
-    let source = body.source === undefined || body.source === null || body.source === ''
-      ? null : String(body.source).trim().toLowerCase();
+    let source = effective.source === undefined
+      || effective.source === null || effective.source === ''
+      ? null : String(effective.source).trim().toLowerCase();
     if (source !== null && !['normal', 'halnagad'].includes(source)) {
       return validationError("source must be 'normal' or 'halnagad'.");
     }
-    let panelVersion = body.panel_version ?? body.panelVersion;
+    let panelVersion = effective.panel_version ?? body.panelVersion;
     if (panelVersion !== undefined && panelVersion !== null
       && (typeof panelVersion !== 'string' || panelVersion.length > 64)) {
       return validationError('panel_version must be a short string.');
     }
     let family; let photos; let resultPayload;
-    let deltaPhotoEntries = null;
+    let deltaPairedPhotos = null;
     const stats = { stripped: 0 };
     try {
-      family = sanitizeSubmissionValue(body.family ?? {}, stats);
+      family = isDelta ? {}
+        : sanitizeSubmissionValue(body.family, stats);
       photos = sanitizePhotos(body.photos ?? body.images);
-      resultPayload = isPlainObject(body.result)
-        ? sanitizeSubmissionValue(body.result, stats) : null;
-      if (deltaSpec) {
-        validateDeltaFamily(family, deltaSpec);
-        deltaPhotoEntries = validateDeltaPhotos(photos, deltaSpec);
+      resultPayload = isPlainObject(effective.result)
+        ? sanitizeSubmissionValue(effective.result, stats) : null;
+      if (isDelta) {
+        for (const change of deltaSpec.changes) {
+          change.value = sanitizeSubmissionValue(change.value, stats);
+        }
+        deltaPairedPhotos = pairDeltaPhotos(photos, deltaSpec);
       }
     } catch (err) {
       return validationError(err.message);
     }
     if (!isPlainObject(family)
-      || (!deltaSpec && !Object.keys(family).length)) {
+      || (!isDelta && !Object.keys(family).length)) {
       return validationError('family must contain data after sanitization.');
     }
-    // Incoming delta pieces stay untouched across the one store
-    // retry; payload.family/photos/result are replaced by the
-    // merged record inside withStore, and re-merging the same
-    // delta is idempotent if the first attempt actually wrote.
-    const deltaFamily = family;
+    // Re-merging the same delta on the one store retry is
+    // idempotent if the first attempt actually wrote.
     const deltaResult = resultPayload;
-    const bhataExplicit = 'bhata_user' in body || 'bhataUser' in body;
+    const resultExplicit = 'result' in effective;
+    const bhataExplicit = 'bhata_user' in effective || 'bhataUser' in body;
     let photoCount = PHOTO_CATEGORIES
       .reduce((n, cat) => n + photos[cat].length, 0);
+    const deltaApplicationChange = isDelta
+      ? deltaSpec.changes.find((change) => change.path
+        === 'family.application_id') : null;
     const applicationId = parseRecordId(
-      body.application_id ?? body.applicationId
-      ?? (isPlainObject(body.result)
-        ? (body.result.applicationId ?? body.result.application_id) : undefined)
+      effective.application_id ?? body.applicationId
+      ?? (isPlainObject(effective.result)
+        ? (effective.result.applicationId
+          ?? effective.result.application_id) : undefined)
+      ?? (deltaApplicationChange ? deltaApplicationChange.value : undefined)
       ?? (isPlainObject(family)
         ? (family.application_id ?? family.applicationId) : undefined));
     if (applicationId === null) {
@@ -1364,7 +1433,9 @@ export function createFamilyCardRegistryService(options = {}) {
       draft_id: draftId, family_id: familyId,
       application_id: applicationId, status,
       family, photos, result: resultPayload,
-      bhata_user: sanitizeBhataUser(body.bhata_user ?? body.bhataUser),
+      snapshot_hash: deltaSpec.snapshotHash || null,
+      bhata_user: sanitizeBhataUser(
+        effective.bhata_user ?? body.bhataUser),
       submitted_by: null, submitted_data_source: null,
       submitted_at: null, first_saved_at: null,
     };
@@ -1399,10 +1470,12 @@ export function createFamilyCardRegistryService(options = {}) {
         }
       }
       const existing = await findByHashes(col, 'headHashes', headVariants);
-      if (deltaSpec && !existing) {
+      if (isDelta && !existing) {
         // Never create a partial record from a delta: the panel
         // baseline is gone, so it must resend the full family.
-        return errorResult(409, 'delta_baseline_missing',
+        // HTTP 400 validation (not transient) with the exact code
+        // the panel full-retries on.
+        return errorResult(400, 'delta_baseline_missing',
           'Family checker delta save has no saved baseline for this '
           + 'head (NID + date of birth). Resend the full family save.');
       }
@@ -1418,16 +1491,37 @@ export function createFamilyCardRegistryService(options = {}) {
           // Full save keeps the old label/status guard. Delta
           // merge into an unreadable baseline would lose every
           // unchanged field, so it fails exact instead.
-          if (deltaSpec) throw err;
+          if (isDelta) throw err;
         }
         if (old) {
-          if (deltaSpec) {
-            payload.family = mergeDeltaFamily(
-              old.family, deltaFamily, deltaSpec);
-            payload.photos = mergeDeltaPhotos(
-              old.photos, deltaSpec, deltaPhotoEntries);
-            payload.result = mergeDeltaResult(
-              old.result, deltaResult, deltaSpec, existing.status);
+          if (isDelta) {
+            // Already-applied delta (store retry after the first
+            // attempt wrote, or panel resend): snapshot_hash is
+            // the stored one, so skip the merge exact instead of
+            // re-applying array/photo index deletions twice.
+            const alreadyApplied = !!deltaSpec.snapshotHash
+              && old.snapshot_hash === deltaSpec.snapshotHash;
+            if (!alreadyApplied && deltaSpec.baseSnapshotHash
+                && old.snapshot_hash
+                && deltaSpec.baseSnapshotHash !== old.snapshot_hash) {
+              return errorResult(400, 'delta_baseline_missing',
+                'Family checker delta baseline does not match the '
+                + 'saved snapshot for this head. Resend the full '
+                + 'family save.');
+            }
+            payload.family = alreadyApplied
+              ? structuredClone(old.family || {})
+              : mergeDeltaFamily(old.family, deltaSpec);
+            payload.photos = alreadyApplied
+              ? structuredClone(old.photos
+                || { head: [], other: [], pulled: [] })
+              : mergeDeltaPhotos(old.photos, deltaSpec, deltaPairedPhotos);
+            // meta.result is whole: present replaces exact,
+            // omitted preserves the saved result.
+            payload.result = resultExplicit
+              ? deltaResult
+              : (isPlainObject(old.result)
+                ? structuredClone(old.result) : null);
             if (!source) source = existing.source || null;
             if (!panelVersion) {
               panelVersion = existing.panelVersion || null;
@@ -1441,9 +1535,9 @@ export function createFamilyCardRegistryService(options = {}) {
             payload.application_id = deriveApplicationId(old);
           }
           // Snapshot without a score never erases a saved PMT score.
-          // Delta merge already preserves/drops score exact (see
-          // mergeDeltaResult), so no re-injection there.
-          if (!deltaSpec && derivePmtScore(payload) === null
+          // Delta result is whole from meta, so no score
+          // re-injection there.
+          if (!isDelta && derivePmtScore(payload) === null
               && derivePmtScore(old) !== null) {
             payload.result = { ...(isPlainObject(payload.result)
               ? payload.result : {}), score: derivePmtScore(old) };
@@ -1451,7 +1545,7 @@ export function createFamilyCardRegistryService(options = {}) {
           // A later snapshot with blank/invalid contact fields
           // never erases the saved valid phone/provider. A new
           // valid value always wins.
-          if (!deltaSpec) {
+          if (!isDelta) {
             if (!isPlainObject(payload.family.head)) {
               payload.family.head = {};
             }
@@ -1459,7 +1553,7 @@ export function createFamilyCardRegistryService(options = {}) {
               payload.family.head.mobile = headMobileInfo(old);
             }
           }
-          if (!deltaSpec && !mfsProviderInfo(payload).id
+          if (!isDelta && !mfsProviderInfo(payload).id
               && mfsProviderInfo(old).id) {
             payload.family.head.mfs_provider_id =
               mfsProviderInfo(old).id;
@@ -1473,20 +1567,14 @@ export function createFamilyCardRegistryService(options = {}) {
           payload.submitted_at = old.submitted_at || null;
           // A later snapshot never downgrades submitted status;
           // it must not erase the v470 source/warning either.
-          const deltaRemovedSubmittedSource = deltaSpec
-            && deltaSpec.removedResultKeys.some((key) => [
-              'submitted_data_source470', 'submitted_photo_sources470',
-              'submitted_readback470',
-            ].includes(key));
-          if (!submittedDataSourceInfo(payload)
-              && !deltaRemovedSubmittedSource) {
+          if (!submittedDataSourceInfo(payload)) {
             payload.submitted_data_source =
               submittedDataSourceInfo(old);
           }
           // Delta: bhata_user omitted preserves, object replaces,
           // explicit null removes. Full save keeps old behaviour.
           if (!payload.bhata_user && old.bhata_user
-              && !(deltaSpec && bhataExplicit)) {
+              && !(isDelta && bhataExplicit)) {
             payload.bhata_user = old.bhata_user;
           }
         }
@@ -1549,13 +1637,13 @@ export function createFamilyCardRegistryService(options = {}) {
       }, { upsert: true });
       return result(existing ? 200 : 201, {
         ok: true, created: !existing,
-        delta: deltaSpec ? {
-          version: deltaSpec.version, applied: true,
-          changed_paths: deltaSpec.changedPaths.map((x) => x.path),
-          removed_paths: deltaSpec.removedPaths.map((x) => x.path),
-          photo_slots: deltaSpec.photoSlots.map(
-            ({ key, ...slotSpec }) => slotSpec),
-        } : { version: FAMILY_CARD_REGISTRY_DELTA_VERSION, applied: false },
+        delta: {
+          version: deltaSpec.version,
+          mode: deltaSpec.mode,
+          applied: isDelta,
+          base_snapshot_hash: deltaSpec.baseSnapshotHash || null,
+          snapshot_hash: deltaSpec.snapshotHash || null,
+        },
         saved: metaView({ ...doc, createdAt: existing?.createdAt || nowIso }, payload),
       });
         }, {
