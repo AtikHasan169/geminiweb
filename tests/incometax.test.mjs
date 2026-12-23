@@ -59,7 +59,7 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
   const store = memStore();
   const calls = [];
   const fetchImpl = async (url, init) => {
-    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    calls.push({ url: String(url), body: JSON.parse(init.body), headers: init.headers });
     return jsonRes(200, bundle());
   };
   const before = Date.now();
@@ -73,6 +73,11 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
     mobile: true, tin: false, userId: false,
     value: '01712345678', password: 'synthetic-pass', countryCode: '+88',
   });
+  assert.equal(calls[0].headers.Origin, 'https://secure.incometax.gov.bd');
+  assert.equal(calls[0].headers.Referer, 'https://secure.incometax.gov.bd/');
+  assert.equal(calls[0].headers['Sec-Fetch-Site'], 'same-origin');
+  assert.equal(calls[0].headers['Sec-Fetch-Mode'], 'cors');
+  assert.equal(calls[0].headers['Sec-Fetch-Dest'], 'empty');
   const expires = Date.parse(out.payload.access_expires_at);
   assert.ok(expires - before >= 89 * 60_000 && expires - before <= 91 * 60_000);
   assert.equal(out.payload.token_lifetime_minutes, 90);
@@ -162,7 +167,64 @@ test('login follows trusted secure to apex Income Tax 308 redirect', async () =>
     'https://incometax.gov.bd/api/auth-service/open-api/public-login');
   assert.equal(calls[1].method, 'POST');
   assert.deepEqual(calls[1].body, calls[0].body);
-  assert.deepEqual(calls[1].headers, calls[0].headers);
+  assert.equal(calls[0].headers.Origin, 'https://secure.incometax.gov.bd');
+  assert.equal(calls[0].headers.Referer, 'https://secure.incometax.gov.bd/');
+  assert.equal(calls[1].headers.Origin, 'https://incometax.gov.bd');
+  assert.equal(calls[1].headers.Referer, 'https://incometax.gov.bd/');
+  assert.equal(calls[1].headers['Sec-Fetch-Site'], 'same-origin');
+  assert.equal(calls[1].headers['Sec-Fetch-Mode'], 'cors');
+  assert.equal(calls[1].headers['Sec-Fetch-Dest'], 'empty');
+  for (const name of ['Content-Type', 'Accept', 'User-Agent']) {
+    assert.equal(calls[1].headers[name], calls[0].headers[name]);
+  }
+});
+
+test('login bodyless 403 after trusted redirect names final host and safe headers', async () => {
+  const store = memStore();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(null, {
+        status: 308,
+        headers: {
+          Location: 'https://incometax.gov.bd/api/auth-service/open-api/public-login',
+        },
+      });
+    }
+    return new Response(null, {
+      status: 403,
+      headers: {
+        Server: 'cloudflare',
+        'Content-Type': 'text/html',
+        'CF-Ray': 'synthetic-ray',
+        'X-Request-Id': 'synthetic-request',
+        'Set-Cookie': 'session=synthetic-secret',
+      },
+    });
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(calls, 2);
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'login_failed');
+  assert.match(out.payload.error, /HTTP 403: no server message at incometax\.gov\.bd\/api\/auth-service\/open-api\/public-login/);
+  assert.match(out.payload.error, /server: cloudflare/);
+  assert.match(out.payload.error, /cf-ray: synthetic-ray/);
+  assert.equal(out.payload.upstream.payload, null);
+  assert.equal(out.payload.upstream.final_url,
+    'https://incometax.gov.bd/api/auth-service/open-api/public-login');
+  assert.equal(out.payload.upstream.host, 'incometax.gov.bd');
+  assert.equal(out.payload.upstream.path, '/api/auth-service/open-api/public-login');
+  assert.deepEqual(out.payload.upstream.headers, {
+    server: 'cloudflare',
+    'content-type': 'text/html',
+    'cf-ray': 'synthetic-ray',
+    'x-request-id': 'synthetic-request',
+  });
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-secret'), false);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
 });
 
 test('login HTTP downgrade redirect to trusted host is rejected', async () => {
