@@ -935,6 +935,12 @@ function networkCause(err) {
 }
 
 const MAX_UPSTREAM_REDIRECTS = 5;
+// Live login redirects secure.incometax.gov.bd -> incometax.gov.bd.
+// Only this exact trusted host pair may cross hosts; never arbitrary gov.bd.
+const TRUSTED_INCOMETAX_HOSTS = new Set([
+  'secure.incometax.gov.bd',
+  'incometax.gov.bd',
+]);
 
 // Safe redirect display: scheme/host/path only. Query strings are omitted
 // because a Location can carry session-shaped values.
@@ -989,7 +995,7 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
       let responseHeaders;
       if (proxy.configured) {
         ({ status, text, headers: responseHeaders } = await proxyPost(
-          proxy, target, `${currentUrl.pathname}${currentUrl.search}`,
+          proxy, currentUrl, `${currentUrl.pathname}${currentUrl.search}`,
           bodyText, headers, options));
       } else {
         const fetchImpl = options.fetchImpl || fetch;
@@ -1024,10 +1030,16 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
         throw redirectError(step, status, rawLocation, currentUrl,
           'invalid Location', proxyState, options);
       }
-      const samePort = (nextUrl.port || '443') === (target.port || '443');
-      if (nextUrl.protocol !== 'https:' || nextUrl.hostname !== target.hostname || !samePort) {
+      const sameHost = nextUrl.hostname === currentUrl.hostname
+        && (nextUrl.port || '443') === (currentUrl.port || '443');
+      const trustedIncomeTaxPair = TRUSTED_INCOMETAX_HOSTS.has(currentUrl.hostname)
+        && TRUSTED_INCOMETAX_HOSTS.has(nextUrl.hostname)
+        && (currentUrl.port || '443') === '443'
+        && (nextUrl.port || '443') === '443';
+      if (nextUrl.protocol !== 'https:' || (!sameHost && !trustedIncomeTaxPair)) {
         throw redirectError(step, status, rawLocation, currentUrl,
-          'only same-host HTTPS redirects are followed', proxyState, options);
+          'only same-host or trusted Income Tax HTTPS redirects are followed',
+          proxyState, options);
       }
       currentUrl = nextUrl;
     }
@@ -1037,8 +1049,8 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
     const route = proxy.configured
       ? ` via ${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''}` : ' via direct egress';
     throw Object.assign(codedError(502, 'upstream_error',
-      `Income Tax ${step} failed: site unreachable${route}, attempted ${target.hostname}:${target.port || 443}${cause ? ` (${cause})` : ''}.`),
-    { upstream: { step, status: 0, message: 'site unreachable', cause, transport: proxyStatus(options, proxyState), attempted: `${target.hostname}:${target.port || 443}` } });
+      `Income Tax ${step} failed: site unreachable${route}, attempted ${currentUrl.hostname}:${currentUrl.port || 443}${cause ? ` (${cause})` : ''}.`),
+    { upstream: { step, status: 0, message: 'site unreachable', cause, transport: proxyStatus(options, proxyState), attempted: `${currentUrl.hostname}:${currentUrl.port || 443}` } });
   }
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }

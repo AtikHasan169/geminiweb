@@ -132,6 +132,63 @@ test('login cross-host 308 redirect is rejected with safe Location', async () =>
   assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
 });
 
+test('login follows trusted secure to apex Income Tax 308 redirect', async () => {
+  const store = memStore();
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({
+      url: String(url), method: init.method, body: JSON.parse(init.body),
+      headers: init.headers,
+    });
+    if (calls.length === 1) {
+      return new Response(null, {
+        status: 308,
+        headers: {
+          Location: 'https://incometax.gov.bd/api/auth-service/open-api/public-login',
+        },
+      });
+    }
+    return jsonRes(200, bundle());
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.login_ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url,
+    'https://secure.incometax.gov.bd/api/auth-service/open-api/public-login');
+  assert.equal(calls[1].url,
+    'https://incometax.gov.bd/api/auth-service/open-api/public-login');
+  assert.equal(calls[1].method, 'POST');
+  assert.deepEqual(calls[1].body, calls[0].body);
+  assert.deepEqual(calls[1].headers, calls[0].headers);
+});
+
+test('login HTTP downgrade redirect to trusted host is rejected', async () => {
+  const store = memStore();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(null, {
+      status: 308,
+      headers: {
+        Location: 'http://incometax.gov.bd/api/auth-service/open-api/public-login',
+      },
+    });
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(calls, 1);
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'upstream_redirect');
+  assert.match(out.payload.error, /trusted Income Tax HTTPS redirects/);
+  assert.equal(out.payload.upstream.location,
+    'http://incometax.gov.bd/api/auth-service/open-api/public-login');
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
+});
+
 test('login OTP flow: otp_required then verify-otp saves session', async () => {
   const store = memStore();
   const calls = [];
