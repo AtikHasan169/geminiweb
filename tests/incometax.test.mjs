@@ -79,6 +79,59 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
   assert.equal(JSON.stringify(out.payload).includes('access-1'), false);
 });
 
+test('login follows same-host 308 redirect with same POST body', async () => {
+  const store = memStore();
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({
+      url: String(url), method: init.method, redirect: init.redirect,
+      body: JSON.parse(init.body),
+    });
+    if (calls.length === 1) {
+      return new Response(null, {
+        status: 308,
+        headers: { Location: '/api/auth-service/open-api/public-login/' },
+      });
+    }
+    return jsonRes(200, bundle());
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.login_ok, true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.endsWith('/api/auth-service/open-api/public-login'));
+  assert.ok(calls[1].url.endsWith('/api/auth-service/open-api/public-login/'));
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[0].redirect, 'manual');
+  assert.deepEqual(calls[1].body, calls[0].body);
+});
+
+test('login cross-host 308 redirect is rejected with safe Location', async () => {
+  const store = memStore();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(null, {
+      status: 308,
+      headers: { Location: 'https://example.com/login?token=synthetic-secret' },
+    });
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl });
+  assert.equal(calls, 1);
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'upstream_redirect');
+  assert.match(out.payload.error, /HTTP 308: redirect not followed/);
+  assert.match(out.payload.error, /Location: https:\/\/example\.com\/login/);
+  assert.equal(out.payload.upstream.location, 'https://example.com/login');
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-secret'), false);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-pass'), false);
+});
+
 test('login OTP flow: otp_required then verify-otp saves session', async () => {
   const store = memStore();
   const calls = [];

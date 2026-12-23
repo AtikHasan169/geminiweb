@@ -934,6 +934,33 @@ function networkCause(err) {
   return [code, message].filter(Boolean).join(': ').slice(0, 300);
 }
 
+const MAX_UPSTREAM_REDIRECTS = 5;
+
+// Safe redirect display: scheme/host/path only. Query strings are omitted
+// because a Location can carry session-shaped values.
+function safeRedirectLocation(rawLocation, currentUrl) {
+  if (!rawLocation) return null;
+  try {
+    const url = new URL(rawLocation, currentUrl);
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    return String(rawLocation).split(/[?#]/)[0].slice(0, 300);
+  }
+}
+
+function redirectError(step, status, rawLocation, currentUrl, reason, proxyState, options) {
+  const location = safeRedirectLocation(rawLocation, currentUrl);
+  const message = `redirect not followed (${reason})${location ? `, Location: ${location}` : ', no Location header'}`;
+  return Object.assign(codedError(502, 'upstream_redirect',
+    `Income Tax ${step} failed (HTTP ${status}: ${message}).`),
+  {
+    upstream: {
+      step, status, message, location,
+      transport: proxyStatus(options, proxyState),
+    },
+  });
+}
+
 async function upstreamPost(path, body, options = {}, accessToken = '', step = 'request') {
   const target = new URL(baseUrl(options));
   const headers = {
@@ -952,23 +979,60 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
   const proxy = options.fetchImpl
     ? { configured: false, mode: 'direct', source: 'direct', valid: true }
     : incometaxProxyConfig(options, proxyState);
+  let currentUrl = new URL(path, target);
   let status; let text;
   try {
     if (proxy.configured && !proxy.valid) {
       throw Object.assign(new Error(`Income Tax proxy is invalid: ${proxy.error || PROXY_FORMAT_HINT}`), { code: 'PROXY_CONFIG_INVALID' });
     }
-    if (proxy.configured) {
-      ({ status, text } = await proxyPost(proxy, target, path, bodyText, headers, options));
-    } else {
-      const fetchImpl = options.fetchImpl || fetch;
-      const res = await fetchImpl(`${baseUrl(options)}${path}`, {
-        method: 'POST', headers, body: bodyText,
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      });
-      status = res.status;
-      text = await res.text().catch(() => '');
+    for (let hop = 0; ; hop += 1) {
+      let responseHeaders;
+      if (proxy.configured) {
+        ({ status, text, headers: responseHeaders } = await proxyPost(
+          proxy, target, `${currentUrl.pathname}${currentUrl.search}`,
+          bodyText, headers, options));
+      } else {
+        const fetchImpl = options.fetchImpl || fetch;
+        const res = await fetchImpl(currentUrl, {
+          method: 'POST', headers, body: bodyText, redirect: 'manual',
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        });
+        status = res.status;
+        text = await res.text().catch(() => '');
+        responseHeaders = res.headers;
+      }
+      if (status < 300 || status >= 400) break;
+      const rawLocation = responseHeaders && typeof responseHeaders.get === 'function'
+        ? responseHeaders.get('location')
+        : responseHeaders?.location;
+      if (status !== 307 && status !== 308) {
+        throw redirectError(step, status, rawLocation, currentUrl,
+          'only 307/308 preserve the POST', proxyState, options);
+      }
+      if (!rawLocation) {
+        throw redirectError(step, status, rawLocation, currentUrl,
+          'missing Location', proxyState, options);
+      }
+      if (hop >= MAX_UPSTREAM_REDIRECTS) {
+        throw redirectError(step, status, rawLocation, currentUrl,
+          `more than ${MAX_UPSTREAM_REDIRECTS} redirects`, proxyState, options);
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(rawLocation, currentUrl);
+      } catch {
+        throw redirectError(step, status, rawLocation, currentUrl,
+          'invalid Location', proxyState, options);
+      }
+      const samePort = (nextUrl.port || '443') === (target.port || '443');
+      if (nextUrl.protocol !== 'https:' || nextUrl.hostname !== target.hostname || !samePort) {
+        throw redirectError(step, status, rawLocation, currentUrl,
+          'only same-host HTTPS redirects are followed', proxyState, options);
+      }
+      currentUrl = nextUrl;
     }
   } catch (err) {
+    if (err && err.code === 'upstream_redirect') throw err;
     const cause = networkCause(err);
     const route = proxy.configured
       ? ` via ${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''}` : ' via direct egress';
