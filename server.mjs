@@ -64,7 +64,10 @@ import {
   benefitCheck, brnGuess, brnStart, brnValidate, identityConfigured, mobileNidCheck,
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
-import { bdrisSearch, bdrisVerify } from './src/bdris.mjs';
+import {
+  bdrisSearch, bdrisSearchGuess, bdrisSearchStart, bdrisSearchSubmit,
+  bdrisVerify,
+} from './src/bdris.mjs';
 import {
   corsHeaders, errorDetail, errorStatus, isPanelOrigin, parseJsonBody, readBody,
   relaySse, sendError, sendJson, startSse,
@@ -587,6 +590,7 @@ function identityLimitBucket(pathname) {
   if (pathname.endsWith('/start')) return 'start';
   if (pathname.endsWith('/guess')) return 'guess';
   if (pathname.endsWith('/validate')) return 'validate';
+  if (pathname === '/api/brn/search/submit') return 'validate';
   return null;
 }
 
@@ -2729,7 +2733,12 @@ async function route(req, res) {
   // BDRIS BRN verification, selectable method: eVerify (default,
   // everify flow) or search (bdris.gov.bd search-by-ubrn-and-dob,
   // BRN+DOB only, direct JSON) via method:'search' here or
-  // POST /api/brn/search; legacy captcha trio stays separate.
+  // POST /api/brn/search (auto captcha OCR, panel path); legacy
+  // captcha trio stays separate. Visible-captcha session flow for
+  // the playground: POST /api/brn/search/start shows the captcha,
+  // /guess OCR-prefills it at the same time (editable by hand),
+  // /submit posts {session_id, brn, dob, captcha}; a wrong captcha
+  // answers captcha_wrong with a fresh session_id + captcha_image.
   // {brn, dob, name_en, mobile} (upstream aliases accountNo/date/
   // nameEn/mobileNo also accepted; recordType BIRTH|DEATH). Server
   // solves the ALTCHA proof of work, posts the verification, OCRs
@@ -2737,7 +2746,10 @@ async function route(req, res) {
   // the legacy BRN data shape. Same identity guard as above (Admin
   // session or panel device token only, /api/brn/ path); the legacy
   // captcha flow (/api/brn/start|guess|validate) is unchanged.
-  if ((pathname === '/api/brn/verify' || pathname === '/api/brn/search') && method === 'POST') {
+  if ((pathname === '/api/brn/verify' || pathname === '/api/brn/search'
+    || pathname === '/api/brn/search/start'
+    || pathname === '/api/brn/search/guess'
+    || pathname === '/api/brn/search/submit') && method === 'POST') {
     let body;
     try {
       body = await readJson();
@@ -2750,9 +2762,21 @@ async function route(req, res) {
       sendJson(res, 400, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
+    if (pathname.startsWith('/api/brn/search/') && !identityConfigured()) {
+      sendJson(res, 500, {
+        ok: false,
+        error: 'identity check not configured (IDENTITY_SESSION_SECRET or APP_PASSWORD)',
+        code: 'not_configured',
+      }, cors);
+      return;
+    }
     try {
       const { status, payload } = pathname === '/api/brn/search'
-        ? await bdrisSearch(body) : await bdrisVerify(body);
+        ? await bdrisSearch(body)
+        : pathname === '/api/brn/search/start' ? await bdrisSearchStart()
+        : pathname === '/api/brn/search/guess' ? await bdrisSearchGuess(body)
+        : pathname === '/api/brn/search/submit' ? await bdrisSearchSubmit(body)
+        : await bdrisVerify(body);
       sendJson(res, status, payload, cors);
     } catch (err) {
       sendJson(res, errorStatus(err), {
@@ -2761,6 +2785,9 @@ async function route(req, res) {
         code: err.code || 'upstream_error',
         ...(err.stage ? { stage: err.stage } : {}),
         ...(err.fieldErrors ? { fieldErrors: err.fieldErrors } : {}),
+        // Wrong visible captcha: fresh session + image to retype.
+        ...(err.session_id ? { session_id: err.session_id } : {}),
+        ...(err.captcha_image ? { captcha_image: err.captcha_image } : {}),
       }, cors);
     }
     return;
@@ -2794,6 +2821,7 @@ async function route(req, res) {
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
       '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
+      '/api/brn/search/start', '/api/brn/search/guess', '/api/brn/search/submit',
       '/api/nid/epassport',
       '/api/nid/epassport/session', '/api/nid/epassport/login',
       '/api/nid/mobile', '/api/nid/benefit',

@@ -27,7 +27,10 @@ import {
 import { normalizeBanglaDigits } from './digits.mjs';
 import { binaryChat } from './generate.mjs';
 import { extractValidJson } from './images.mjs';
-import { collectCookies, jarToHeader, newJar } from './identity.mjs';
+import {
+  claimGuessAttempt, collectCookies, issueSessionBlob, jarToHeader,
+  newJar, verifySessionBlob,
+} from './identity.mjs';
 import { binaryModelFor, selectModel } from './models.mjs';
 import { estimateTokens, usage } from './usage.mjs';
 
@@ -829,12 +832,11 @@ export function buildBdrisSearchRecord(input, row) {
   return { record, data };
 }
 
-export async function bdrisSearch(body, {
-  fetchImpl = fetch, captchaOcrImpl = null, ocrImpl = null,
-} = {}) {
-  const input = normalizeBdrisSearchInput(body);
-  const started = Date.now();
-  const jar = newJar();
+// Shared search-session plumbing. One client = one upstream cookie
+// jar; the auto flow (bdrisSearch) and the visible-captcha session
+// flow (start/guess/submit below) both run through it, so the exact
+// form/headers exist once.
+function makeSearchClient(fetchImpl, jar) {
   const base = BDRIS_MAIN_BASE_URL;
   const homeUrl = `${base}/`;
   const correctionUrl = `${base}/br/correction`;
@@ -866,34 +868,152 @@ export async function bdrisSearch(body, {
     'Upgrade-Insecure-Requests': '1',
     ...(referer ? { Referer: referer } : {}),
   });
+  return { base, homeUrl, correctionUrl, call, pageHeaders };
+}
 
-  // Homepage session first: /br/correction 403s without it.
+// Homepage session first: /br/correction 403s without it.
+async function openSearchSession(client) {
   try {
-    const home = await call('homepage', homeUrl, { headers: pageHeaders() });
+    const home = await client.call('homepage', client.homeUrl, {
+      headers: client.pageHeaders(),
+    });
     await home.arrayBuffer().catch(() => {});
   } catch { /* correction stage reports its own failure */ }
+}
+
+// Fresh correction page = fresh CSRF token + fresh inline captcha.
+async function openCorrectionPage(client) {
+  const pageRes = await client.call('correction_page', client.correctionUrl, {
+    headers: client.pageHeaders(client.homeUrl),
+  });
+  const html = await pageRes.text().catch(() => '');
+  if (!pageRes.ok || /<title>Login<\/title>/i.test(html)) {
+    throw httpError(502,
+      `BDRIS correction page did not open (HTTP ${pageRes.status}).`,
+      'brn_unreachable', { stage: 'correction_page' });
+  }
+  const { token, header } = extractBdrisCsrf(html);
+  const png = extractBdrisCaptchaPng(html);
+  if (!token || !png) {
+    throw httpError(502,
+      'BDRIS correction page had no CSRF token or captcha image.',
+      'brn_unreachable', { stage: 'correction_page' });
+  }
+  return { token, header, png };
+}
+
+// One search POST with a given captcha answer. Returns the rows
+// array, or { captchaError } when upstream rejected the captcha
+// (caller reloads a fresh page); every other failure throws with
+// its exact stage, same as before the session flow existed.
+async function postSearchForm(client, { token, header }, input, captchaAns) {
+  const form = new URLSearchParams({
+    draw: '1', start: '0', length: '10',
+    'order[0][column]': '0', 'order[0][dir]': 'asc',
+    'search[value]': '', 'search[regex]': 'false',
+    officeAddressType: input.officeAddressType,
+    ubrn: input.brn,
+    personBirthDate: dmy(input.date),
+    captchaAns,
+  });
+  const searchRes = await client.call(
+    'search', `${client.base}/api/br/search-by-ubrn-and-dob`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+        client: 'bris',
+        [header]: token,
+        Referer: client.correctionUrl,
+        Origin: client.base,
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: form.toString(),
+    },
+  );
+  const text = await searchRes.text().catch(() => '');
+  if (/^\s*<!DOCTYPE/i.test(text) || /<title>Login<\/title>/i.test(text)) {
+    throw httpError(502,
+      `BDRIS search returned a login page (HTTP ${searchRes.status}).`,
+      'brn_unreachable', { stage: 'search' });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw httpError(502,
+      `BDRIS search returned an unexpected response (HTTP ${searchRes.status}).`,
+      'brn_unreachable', { stage: 'search' });
+  }
+  if (Array.isArray(parsed)) return { rows: parsed };
+  const message = sanitizeUpstreamText(parsed?.message)
+    || 'BDRIS search was rejected.';
+  if (/ক্যাপচা|captcha/i.test(message)) return { captchaError: message };
+  if (searchRes.status >= 400 && searchRes.status < 500
+    && searchRes.status !== 403 && searchRes.status !== 429) {
+    throw httpError(searchRes.status, message, 'bdris_rejected',
+      { stage: 'search' });
+  }
+  throw httpError(502, `BDRIS search failed: ${message}`,
+    'brn_unreachable', { stage: 'search' });
+}
+
+function searchResultPayload(input, rows, attempts, started) {
+  if (!rows.length) {
+    return {
+      ok: true,
+      verified: false,
+      method: 'search',
+      source: 'bdris-search',
+      record: null,
+      records: [],
+      result: { status: 'FAILED', error: 'No Record Found' },
+      attempts,
+      duration_ms: Date.now() - started,
+    };
+  }
+  const { record, data } = buildBdrisSearchRecord(input, rows[0]);
+  const hasNames = Boolean(record.nameBn && record.motherNameBn
+    && record.fatherNameBn);
+  return {
+    ok: true,
+    verified: hasNames,
+    method: 'search',
+    source: 'bdris-search',
+    record,
+    records: rows,
+    result: hasNames
+      ? { status: 'SUCCESS', data }
+      : {
+        status: 'FAILED',
+        error: 'BDRIS search record had no Bangla names.',
+        data,
+      },
+    attempts,
+    duration_ms: Date.now() - started,
+  };
+}
+
+// Auto flow (POST /api/brn/search, method:'search'): server OCRs the
+// captcha itself, fresh page per wrong answer. Unchanged contract —
+// the bookmarklet/panel path keeps working exactly as before.
+export async function bdrisSearch(body, {
+  fetchImpl = fetch, captchaOcrImpl = null, ocrImpl = null,
+} = {}) {
+  const input = normalizeBdrisSearchInput(body);
+  const started = Date.now();
+  const client = makeSearchClient(fetchImpl, newJar());
+  await openSearchSession(client);
 
   let lastCaptchaError = '';
   for (let attempt = 1; attempt <= input.maxAttempts; attempt++) {
-    const pageRes = await call('correction_page', correctionUrl, {
-      headers: pageHeaders(homeUrl),
-    });
-    const html = await pageRes.text().catch(() => '');
-    if (!pageRes.ok || /<title>Login<\/title>/i.test(html)) {
-      throw httpError(502,
-        `BDRIS correction page did not open (HTTP ${pageRes.status}).`,
-        'brn_unreachable', { stage: 'correction_page' });
-    }
-    const { token, header } = extractBdrisCsrf(html);
-    const png = extractBdrisCaptchaPng(html);
-    if (!token || !png) {
-      throw httpError(502,
-        'BDRIS correction page had no CSRF token or captcha image.',
-        'brn_unreachable', { stage: 'correction_page' });
-    }
+    const page = await openCorrectionPage(client);
     let captchaAns = '';
     try {
-      captchaAns = await ocrCaptchaImage(png, captchaOcrImpl || ocrImpl);
+      captchaAns = await ocrCaptchaImage(page.png, captchaOcrImpl || ocrImpl);
     } catch (err) {
       if (err.code === 'rate_limited') throw err;
       lastCaptchaError = sanitizeUpstreamText(err.message) || 'captcha OCR failed';
@@ -903,104 +1023,123 @@ export async function bdrisSearch(body, {
       lastCaptchaError = 'captcha OCR returned no text';
       continue;
     }
-    const form = new URLSearchParams({
-      draw: '1', start: '0', length: '10',
-      'order[0][column]': '0', 'order[0][dir]': 'asc',
-      'search[value]': '', 'search[regex]': 'false',
-      officeAddressType: input.officeAddressType,
-      ubrn: input.brn,
-      personBirthDate: dmy(input.date),
-      captchaAns,
-    });
-    const searchRes = await call(
-      'search', `${base}/api/br/search-by-ubrn-and-dob`, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json, text/javascript, */*; q=0.01',
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          'X-Requested-With': 'XMLHttpRequest',
-          client: 'bris',
-          [header]: token,
-          Referer: correctionUrl,
-          Origin: base,
-          'Sec-Fetch-Dest': 'empty',
-          'Sec-Fetch-Mode': 'cors',
-          'Sec-Fetch-Site': 'same-origin',
-        },
-        body: form.toString(),
-      },
+    const { rows, captchaError } = await postSearchForm(
+      client, page, input, captchaAns,
     );
-    const text = await searchRes.text().catch(() => '');
-    if (/^\s*<!DOCTYPE/i.test(text) || /<title>Login<\/title>/i.test(text)) {
-      throw httpError(502,
-        `BDRIS search returned a login page (HTTP ${searchRes.status}).`,
-        'brn_unreachable', { stage: 'search' });
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw httpError(502,
-        `BDRIS search returned an unexpected response (HTTP ${searchRes.status}).`,
-        'brn_unreachable', { stage: 'search' });
-    }
-    if (Array.isArray(parsed)) {
-      if (!parsed.length) {
-        return {
-          status: 200,
-          payload: {
-            ok: true,
-            verified: false,
-            method: 'search',
-            source: 'bdris-search',
-            record: null,
-            records: [],
-            result: { status: 'FAILED', error: 'No Record Found' },
-            attempts: attempt,
-            duration_ms: Date.now() - started,
-          },
-        };
-      }
-      const { record, data } = buildBdrisSearchRecord(input, parsed[0]);
-      const hasNames = Boolean(record.nameBn && record.motherNameBn
-        && record.fatherNameBn);
-      return {
-        status: 200,
-        payload: {
-          ok: true,
-          verified: hasNames,
-          method: 'search',
-          source: 'bdris-search',
-          record,
-          records: parsed,
-          result: hasNames
-            ? { status: 'SUCCESS', data }
-            : {
-              status: 'FAILED',
-              error: 'BDRIS search record had no Bangla names.',
-              data,
-            },
-          attempts: attempt,
-          duration_ms: Date.now() - started,
-        },
-      };
-    }
-    const message = sanitizeUpstreamText(parsed?.message)
-      || 'BDRIS search was rejected.';
-    if (/ক্যাপচা|captcha/i.test(message)) {
-      lastCaptchaError = message;
+    if (captchaError) {
+      lastCaptchaError = captchaError;
       continue; // fresh correction page = fresh captcha
     }
-    if (searchRes.status >= 400 && searchRes.status < 500
-      && searchRes.status !== 403 && searchRes.status !== 429) {
-      throw httpError(searchRes.status, message, 'bdris_rejected',
-        { stage: 'search' });
-    }
-    throw httpError(502, `BDRIS search failed: ${message}`,
-      'brn_unreachable', { stage: 'search' });
+    return { status: 200, payload: searchResultPayload(input, rows, attempt, started) };
   }
   throw httpError(502,
     `BDRIS search captcha could not be solved in ${input.maxAttempts} attempts`
     + (lastCaptchaError ? `: ${lastCaptchaError}` : '.'),
     'brn_unreachable', { stage: 'captcha' });
+}
+
+// ---------------------------------------------------------------------------
+// Visible-captcha session flow (playground): captcha image shown to
+// the user AND OCR-prefilled at the same time, editable by hand —
+// not only after an OCR failure.
+//   POST /api/brn/search/start   -> {session_id, captcha_image}
+//   POST /api/brn/search/guess   -> {captcha_guess, ocr_ok} (one OCR
+//                                   attempt per session, like legacy)
+//   POST /api/brn/search/submit  -> {session_id, brn, dob, captcha}
+// The session is the same stateless AES-256-GCM blob as the legacy
+// captcha flow (kind 'brn-search'); it carries the upstream cookie
+// jar + CSRF token/header + captcha PNG, none of which is returned
+// in plain form. Wrong captcha on submit answers 400 captcha_wrong
+// WITH a fresh session_id + captcha_image, so the user corrects the
+// new captcha instead of starting over.
+// ---------------------------------------------------------------------------
+function issueSearchSession(jar, page) {
+  return {
+    session_id: issueSessionBlob({
+      kind: 'brn-search',
+      jar,
+      csrfToken: page.token,
+      csrfHeader: page.header,
+      captchaPng: page.png.toString('base64'),
+    }),
+    captcha_image: `data:image/png;base64,${page.png.toString('base64')}`,
+  };
+}
+
+export async function bdrisSearchStart({ fetchImpl = fetch } = {}) {
+  const jar = newJar();
+  const client = makeSearchClient(fetchImpl, jar);
+  await openSearchSession(client);
+  const page = await openCorrectionPage(client);
+  return { status: 200, payload: { ok: true, ...issueSearchSession(jar, page) } };
+}
+
+export async function bdrisSearchGuess(body, {
+  captchaOcrImpl = null, ocrImpl = null,
+} = {}) {
+  const payload = verifySessionBlob(body?.session_id, 'brn-search');
+  if (!claimGuessAttempt(payload)) {
+    return {
+      status: 200,
+      payload: {
+        ok: true, captcha_guess: '', ocr_ok: false, ocr_error: 'already_guessed',
+      },
+    };
+  }
+  try {
+    const guess = await ocrCaptchaImage(
+      Buffer.from(String(payload.captchaPng || ''), 'base64'),
+      captchaOcrImpl || ocrImpl,
+    );
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        captcha_guess: guess,
+        ocr_ok: guess !== '',
+        ocr_error: guess !== '' ? '' : 'failed',
+      },
+    };
+  } catch (err) {
+    // OCR is a prefill only — the captcha stays visible and typeable.
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        captcha_guess: '',
+        ocr_ok: false,
+        ocr_error: err.code === 'rate_limited' ? 'rate_limited' : 'failed',
+      },
+    };
+  }
+}
+
+export async function bdrisSearchSubmit(body, { fetchImpl = fetch } = {}) {
+  const session = verifySessionBlob(body?.session_id, 'brn-search');
+  const input = normalizeBdrisSearchInput(body);
+  const captchaAns = String(body?.captcha ?? body?.captchaAns ?? '')
+    .replace(/[^A-Za-z0-9]/g, '');
+  if (!captchaAns) throw badRequest('captcha answer is required.');
+  const started = Date.now();
+  const jar = Array.isArray(session.jar) ? session.jar : newJar();
+  const client = makeSearchClient(fetchImpl, jar);
+  const { rows, captchaError } = await postSearchForm(
+    client,
+    { token: session.csrfToken, header: session.csrfHeader || 'X-CSRF-TOKEN' },
+    input,
+    captchaAns,
+  );
+  if (captchaError) {
+    // Fresh page in the same upstream session: hand back a new
+    // visible captcha + session so the user just retypes.
+    let fresh = null;
+    try {
+      fresh = issueSearchSession(jar, await openCorrectionPage(client));
+    } catch { /* exact captcha error still returned below */ }
+    throw httpError(400, captchaError, 'captcha_wrong', {
+      stage: 'captcha',
+      ...(fresh || {}),
+    });
+  }
+  return { status: 200, payload: searchResultPayload(input, rows, 1, started) };
 }

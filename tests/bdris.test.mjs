@@ -15,7 +15,8 @@ process.env.GEMINIWEB_BINARY_PATH = path.join(tmpDir, 'stub.mjs');
 process.env.GEMINIWEB_BACKEND_PORT = '18086';
 
 const {
-  bdrisSearch, bdrisVerify, buildBdrisRecord, buildBdrisSearchRecord,
+  bdrisSearch, bdrisSearchGuess, bdrisSearchStart, bdrisSearchSubmit,
+  bdrisVerify, buildBdrisRecord, buildBdrisSearchRecord,
   extractBdrisCaptchaPng, extractBdrisCsrf, extractPdfImagePng,
   normalizeBdrisInput, normalizeBdrisSearchInput, normalizeBrnMethod,
   solveAltcha,
@@ -455,4 +456,94 @@ test('buildBdrisSearchRecord: trimmed exact spellings, blank null', () => {
   assert.equal(record.motherNameEn, 'MST SAMPLE KHATUN');
   assert.equal(record.email, null);
   assert.equal(data.mother_bangla, 'মোছাঃ নমুনা খাতুন');
+});
+
+test('bdrisSearch session: start shows captcha, guess prefills, submit records', async () => {
+  const { calls, fetchImpl } = mockSearchUpstream();
+  const start = await bdrisSearchStart({ fetchImpl });
+  assert.equal(start.status, 200);
+  assert.ok(start.payload.session_id);
+  assert.match(start.payload.captcha_image, /^data:image\/png;base64,/);
+  // Session blob is encrypted: no CSRF token or cookie in plain form.
+  assert.equal(start.payload.session_id.includes('test-csrf-token'), false);
+  assert.equal(start.payload.session_id.includes('JSESSIONID'), false);
+
+  const guess = await bdrisSearchGuess(
+    { session_id: start.payload.session_id },
+    { captchaOcrImpl: async () => 'p5 naf!' },
+  );
+  assert.equal(guess.payload.captcha_guess, 'p5naf');
+  assert.equal(guess.payload.ocr_ok, true);
+  // One OCR attempt per session, like the legacy captcha flow.
+  const again = await bdrisSearchGuess(
+    { session_id: start.payload.session_id },
+    { captchaOcrImpl: async () => 'zzzzz' },
+  );
+  assert.equal(again.payload.captcha_guess, '');
+  assert.equal(again.payload.ocr_error, 'already_guessed');
+
+  // Hand-corrected captcha (not the OCR text) is what gets submitted,
+  // with the session cookie + CSRF held server-side in the blob.
+  const submit = await bdrisSearchSubmit(
+    {
+      session_id: start.payload.session_id,
+      brn: BRN, dob: '01-11-2006', captcha: 'hand1',
+    },
+    { fetchImpl },
+  );
+  assert.equal(submit.payload.result.status, 'SUCCESS');
+  assert.equal(submit.payload.record.nameBn, 'মোঃ নমুনা হাসান');
+  const post = calls.find((c) => c.url.endsWith('/search-by-ubrn-and-dob'));
+  assert.equal(new URLSearchParams(post.init.body).get('captchaAns'), 'hand1');
+  assert.equal(post.init.headers['X-CSRF-TOKEN'], 'test-csrf-token');
+  assert.match(post.init.headers.Cookie, /JSESSIONID=mock/);
+});
+
+test('bdrisSearchSubmit: wrong captcha returns fresh visible session', async () => {
+  const { calls, fetchImpl } = mockSearchUpstream({ wrongCaptchaFirst: true });
+  const start = await bdrisSearchStart({ fetchImpl });
+  const err = await bdrisSearchSubmit(
+    {
+      session_id: start.payload.session_id,
+      brn: BRN, dob: '2006-11-01', captcha: 'wrong',
+    },
+    { fetchImpl },
+  ).then(() => null, (e) => e);
+  assert.equal(err.status, 400);
+  assert.equal(err.code, 'captcha_wrong');
+  assert.ok(err.session_id);
+  assert.notEqual(err.session_id, start.payload.session_id);
+  assert.match(err.captcha_image, /^data:image\/png;base64,/);
+  // Fresh session is guessable + submittable without starting over.
+  const guess = await bdrisSearchGuess(
+    { session_id: err.session_id },
+    { captchaOcrImpl: async () => 'abc12' },
+  );
+  assert.equal(guess.payload.captcha_guess, 'abc12');
+  const submit = await bdrisSearchSubmit(
+    { session_id: err.session_id, brn: BRN, dob: '2006-11-01', captcha: 'abc12' },
+    { fetchImpl },
+  );
+  assert.equal(submit.payload.result.status, 'SUCCESS');
+  assert.equal(
+    calls.filter((c) => c.url.endsWith('/br/correction')).length, 2);
+});
+
+test('bdrisSearchGuess/Submit: bad session and missing captcha rejected', async () => {
+  await assert.rejects(
+    () => bdrisSearchGuess({ session_id: 'nope' }), /session expired/);
+  await assert.rejects(
+    () => bdrisSearchSubmit(
+      { session_id: 'nope', brn: BRN, dob: '2006-11-01', captcha: 'abc12' }),
+    /session expired/,
+  );
+  const { fetchImpl } = mockSearchUpstream();
+  const start = await bdrisSearchStart({ fetchImpl });
+  await assert.rejects(
+    () => bdrisSearchSubmit(
+      { session_id: start.payload.session_id, brn: BRN, dob: '2006-11-01' },
+      { fetchImpl },
+    ),
+    /captcha answer is required/,
+  );
 });

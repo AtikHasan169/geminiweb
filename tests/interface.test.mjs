@@ -198,9 +198,15 @@ test('playground Identity Check: NID e-Passport/captcha, BRN Search/eVerify/capt
   assert.match(card, /BRN \(Search\)/);
   assert.match(card, /BRN \(eVerify\)/);
   assert.match(card, /BRN \(captcha\)/);
-  // BRN Search: BRN+DOB only to /api/brn/search.
-  assert.match(card, /\/api\/brn\/search/);
+  // BRN Search: BRN+DOB only; captcha VISIBLE from the start with OCR
+  // prefill at the same time (editable), start/guess/submit session.
+  assert.match(card, /\/api\/brn\/search\/start/);
+  assert.match(card, /\/api\/brn\/search\/guess/);
+  assert.match(card, /\/api\/brn\/search\/submit/);
   assert.match(card, /Best method: BRN \+ date of birth only/);
+  assert.match(card, /Captcha answer \(AI prefilled — edit if wrong\)/);
+  assert.match(card, /captcha_wrong/);
+  assert.match(card, /startedOnceRef/);
   // BRN eVerify: method everify + name/mobile, optional PDF download.
   assert.match(card, /\/api\/brn\/verify/);
   assert.match(card, /method: 'everify'/);

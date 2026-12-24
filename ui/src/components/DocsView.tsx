@@ -286,7 +286,11 @@ for block in msg.content:
             Identity (Admin session or active panel device token only, never the
             API key alone): <code className="font-mono">POST /api/nid/start|guess|validate</code>,{' '}
             BRN methods — Search <code className="font-mono">POST /api/brn/search</code>{' '}
-            with <code className="font-mono">{'{"brn","dob"}'}</code> (best, direct JSON),
+            with <code className="font-mono">{'{"brn","dob"}'}</code> (best, direct JSON,
+            server OCRs the captcha), or the visible-captcha session{' '}
+            <code className="font-mono">POST /api/brn/search/start|guess|submit</code>{' '}
+            (captcha image shown, OCR-prefilled and editable, then{' '}
+            <code className="font-mono">{'{"session_id","brn","dob","captcha"}'}</code>),
             eVerify <code className="font-mono">POST /api/brn/verify</code>{' '}
             with <code className="font-mono">{'{"method":"everify","brn","dob","name_en","mobile"}'}</code>{' '}
             (or <code className="font-mono">{'{"method":"search"}'}</code> for Search),

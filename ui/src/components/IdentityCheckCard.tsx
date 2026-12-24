@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, IdCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 
 type Method =
@@ -15,6 +15,9 @@ interface ApiError {
   code?: string;
   stage?: string;
   status?: number;
+  // Wrong visible captcha: server hands back a fresh session+image.
+  session_id?: string;
+  captcha_image?: string;
 }
 
 const inputClass =
@@ -54,6 +57,8 @@ async function postJson(
       code: typeof data.code === 'string' ? data.code : undefined,
       stage: typeof data.stage === 'string' ? data.stage : undefined,
       status: res.status,
+      session_id: typeof data.session_id === 'string' ? data.session_id : undefined,
+      captcha_image: typeof data.captcha_image === 'string' ? data.captcha_image : undefined,
     } as ApiError;
   }
   return data;
@@ -498,14 +503,65 @@ function brnResultTitle(data: Record<string, unknown>): string {
 }
 
 // BRN Search: bdris.gov.bd search-by-ubrn-and-dob. BRN + DOB only,
-// no English name, no mobile; the server OCRs the inline captcha
-// (fresh-page retry) and returns the direct JSON record.
+// no English name, no mobile. The captcha is VISIBLE from the start
+// and OCR-prefilled at the same time (editable by hand, never only
+// after an OCR failure): start shows the image immediately, guess
+// fills the answer when ready unless the user already typed, submit
+// posts the held session. Wrong captcha swaps in a fresh image.
 function BrnSearchCheck({ adminToken }: { adminToken?: string | null }) {
   const [brn, setBrn] = useState('');
   const [dob, setDob] = useState('');
+  const [sessionId, setSessionId] = useState('');
+  const [captchaImage, setCaptchaImage] = useState('');
+  const [captcha, setCaptcha] = useState('');
+  const [guessing, setGuessing] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const captchaRef = useRef('');
+  captchaRef.current = captcha;
+  const startedOnceRef = useRef(false);
+
+  function guessCaptcha(sid: string) {
+    setGuessing(true);
+    postJson('/api/brn/search/guess', { session_id: sid }, adminToken)
+      .then((guess) => {
+        const value = str(guess.captcha_guess);
+        if (value && captchaRef.current === '') setCaptcha(value);
+      })
+      .catch(() => {
+        // OCR prefill is best-effort; the captcha stays typeable.
+      })
+      .finally(() => setGuessing(false));
+  }
+
+  async function handleStart() {
+    if (starting) return;
+    setError(null);
+    setStarting(true);
+    try {
+      const started = await postJson('/api/brn/search/start', {}, adminToken);
+      const sid = str(started.session_id);
+      setSessionId(sid);
+      setCaptchaImage(str(started.captcha_image));
+      setCaptcha('');
+      captchaRef.current = '';
+      if (sid) guessCaptcha(sid);
+    } catch (err) {
+      setError(err as ApiError);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  // Captcha visible as soon as the tab opens, OCR reading beside it.
+  useEffect(() => {
+    if (startedOnceRef.current) return;
+    startedOnceRef.current = true;
+    void handleStart();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function handleCheck() {
     if (running) return;
@@ -520,11 +576,33 @@ function BrnSearchCheck({ adminToken }: { adminToken?: string | null }) {
       setError({ message: 'Date of birth must be DD/MM/YYYY.' });
       return;
     }
+    if (!sessionId) {
+      setError({ message: 'Load a captcha first (New captcha).' });
+      return;
+    }
+    if (!captcha.trim()) {
+      setError({ message: 'Enter the captcha answer.' });
+      return;
+    }
     setRunning(true);
     try {
-      setData(await postJson('/api/brn/search', { brn: cleanBrn, dob: dobIso(dob) }, adminToken));
+      setData(await postJson('/api/brn/search/submit', {
+        session_id: sessionId,
+        brn: cleanBrn,
+        dob: dobIso(dob),
+        captcha: captcha.trim(),
+      }, adminToken));
     } catch (err) {
-      setError(err as ApiError);
+      const apiErr = err as ApiError;
+      setError(apiErr);
+      if (apiErr.code === 'captcha_wrong' && apiErr.session_id) {
+        // Fresh visible captcha from the same session; OCR prefills it.
+        setSessionId(apiErr.session_id);
+        setCaptchaImage(apiErr.captcha_image || '');
+        setCaptcha('');
+        captchaRef.current = '';
+        guessCaptcha(apiErr.session_id);
+      }
     } finally {
       setRunning(false);
     }
@@ -533,8 +611,9 @@ function BrnSearchCheck({ adminToken }: { adminToken?: string | null }) {
   return (
     <div className="space-y-3">
       <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-        Best method: BRN + date of birth only. The server reads the BDRIS
-        captcha itself and returns the direct JSON record — no name or mobile needed.
+        Best method: BRN + date of birth only, direct JSON record — no name
+        or mobile needed. The captcha is shown below and AI-prefilled at the
+        same time; correct it by hand if the reading looks wrong.
       </p>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
@@ -548,15 +627,51 @@ function BrnSearchCheck({ adminToken }: { adminToken?: string | null }) {
             value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} />
         </div>
       </div>
-      <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
-        <ShieldCheck className="h-3.5 w-3.5" />
-        {running ? 'Searching BDRIS…' : 'Check BRN (Search)'}
-      </button>
-      {running && (
+      {captchaImage ? (
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div>
+            <span className={labelClass}>Captcha{guessing ? ' (AI reading…)' : ''}</span>
+            <img
+              src={captchaImage}
+              alt="BRN search captcha"
+              className="h-14 rounded-lg border border-slate-200 bg-white object-contain px-2 dark:border-slate-700"
+            />
+          </div>
+          <div className="flex-1">
+            <label htmlFor="identity-brn-search-captcha" className={labelClass}>
+              Captcha answer (AI prefilled — edit if wrong)
+            </label>
+            <input
+              id="identity-brn-search-captcha"
+              type="text"
+              autoComplete="off"
+              value={captcha}
+              onChange={(e) => setCaptcha(e.target.value)}
+              placeholder={guessing ? 'AI reading incoming…' : 'Type the captcha'}
+              className={inputClass}
+            />
+          </div>
+        </div>
+      ) : (
         <p aria-live="polite" className="text-xs font-medium text-slate-600 dark:text-slate-400">
-          Opening BDRIS session, reading captcha, searching…
+          {starting ? 'Loading captcha…' : 'No captcha loaded yet.'}
         </p>
       )}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={() => void handleStart()} disabled={starting} className={ghostBtnClass}>
+          <RefreshCw className={`h-3.5 w-3.5 ${starting ? 'animate-spin' : ''}`} />
+          {captchaImage ? 'New captcha' : 'Load captcha'}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleCheck()}
+          disabled={running || !sessionId}
+          className={primaryBtnClass}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          {running ? 'Searching BDRIS…' : 'Check BRN (Search)'}
+        </button>
+      </div>
       {error && <ErrorBox error={error} />}
       {data && (
         <ResultPanel ok={data.verified === true} title={brnResultTitle(data)}

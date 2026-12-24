@@ -31,6 +31,7 @@ const KNOWN_PATHS = [
   '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
   '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
   '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
+  '/api/brn/search/start', '/api/brn/search/guess', '/api/brn/search/submit',
   '/api/nid/epassport',
   '/api/nid/epassport/session', '/api/nid/epassport/login',
   '/api/nid/mobile', '/api/nid/benefit', '/api/device/activate', '/api/device/status',
@@ -87,8 +88,14 @@ const ROUTER_SNIPPETS = [
   // BDRIS e-Verify (ALTCHA + PDF OCR) sits beside the legacy flow.
   "pathname === '/api/brn/verify'",
   "pathname === '/api/brn/search'",
+  "pathname === '/api/brn/search/start'",
+  "pathname === '/api/brn/search/guess'",
+  "pathname === '/api/brn/search/submit'",
   'bdrisVerify(body)',
   'bdrisSearch(body)',
+  'bdrisSearchStart()',
+  'bdrisSearchGuess(body)',
+  'bdrisSearchSubmit(body)',
   "pathname === '/api/nid/epassport'",
   // Panel saved-credentials session/login stays, rate limited per actor.
   "pathname === '/api/nid/epassport/session'",
@@ -303,6 +310,22 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal(bdrisSearch.json.code, 'bad_request');
     assert.equal(
       (await call('GET', '/api/brn/search', { headers: adminHeaders })).status, 405);
+    // Visible-captcha session trio: anonymous 401, admin past the
+    // guard (bad_session on guess/submit, no upstream call), 405s.
+    for (const sub of ['start', 'guess', 'submit']) {
+      assert.equal(
+        (await call('POST', `/api/brn/search/${sub}`, { body: {} })).status, 401,
+        `search/${sub} anonymous is 401`);
+      assert.equal(
+        (await call('GET', `/api/brn/search/${sub}`,
+          { headers: adminHeaders })).status, 405);
+    }
+    for (const sub of ['guess', 'submit']) {
+      const past = await call('POST', `/api/brn/search/${sub}`,
+        { headers: adminHeaders, body: {} });
+      assert.equal(past.status, 400, `search/${sub} exists past the guard`);
+      assert.equal(past.json.code, 'bad_session');
+    }
 
     // Panel e-Passport session/login past the guard (no MongoDB in
     // this server): exact not_configured contract, username/password
