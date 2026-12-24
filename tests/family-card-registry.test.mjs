@@ -7,11 +7,19 @@ class FakeCollection {
   constructor() { this.docs = new Map(); }
   matches(doc, query) {
     return Object.entries(query).every(([key, value]) => {
-      if (value && typeof value === 'object' && Array.isArray(value.$in)) {
-        const field = doc[key];
-        return Array.isArray(field)
-          ? field.some((x) => value.$in.includes(x))
-          : value.$in.includes(field);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        if (Array.isArray(value.$in)) {
+          const field = doc[key];
+          return Array.isArray(field)
+            ? field.some((x) => value.$in.includes(x))
+            : value.$in.includes(field);
+        }
+        if ('$exists' in value) {
+          return (key in doc) === value.$exists;
+        }
+        if ('$lte' in value && !(doc[key] <= value.$lte)) return false;
+        if ('$gt' in value && !(doc[key] > value.$gt)) return false;
+        if ('$lte' in value || '$gt' in value) return true;
       }
       return doc[key] === value;
     });
@@ -38,6 +46,7 @@ class FakeCollection {
     for (const doc of this.docs.values()) {
       if (this.matches(doc, query)) {
         Object.assign(doc, structuredClone(update.$set || {}));
+        for (const key of Object.keys(update.$unset || {})) delete doc[key];
         return { matchedCount: 1, upsertedCount: 0 };
       }
     }
@@ -47,6 +56,15 @@ class FakeCollection {
       ...structuredClone(update.$set || {}) };
     this.docs.set(doc._id, doc);
     return { matchedCount: 0, upsertedCount: 1, upsertedId: doc._id };
+  }
+  async deleteOne(query) {
+    for (const doc of this.docs.values()) {
+      if (this.matches(doc, query)) {
+        this.docs.delete(doc._id);
+        return { deletedCount: 1 };
+      }
+    }
+    return { deletedCount: 0 };
   }
 }
 
@@ -1197,4 +1215,40 @@ test('Admin photo count is 3 form slots despite NID uploads/duplicates, old labe
   list = await service.adminList({});
   assert.equal(list.payload.families[0].photo_count, 3, 'healed from slots');
   assert.equal(doc.photoCount, 3, 'doc count healed');
+});
+
+test('retention: NID pictures after 1 day, full data after 3 days', async () => {
+  let nowMs = Date.UTC(2026, 11, 24, 12);
+  const { collection, service } = makeService({ now: () => nowMs });
+  await service.save(saveBody(HEAD_A), DEVICE);
+  await service.save(saveBody(HEAD_B, {
+    draft_id: 'draft-2', family_id: 'fam-2',
+    photos: {
+      head: [{ name: 'Card.jpg', base64: '/9j/4AAQ' }],
+      other: [{ name: 'Member.jpg', base64: '/9j/4AAQ' }],
+      pulled: [{ slot: 'image', name: 'a.jpg', dataUrl: PHOTO }],
+    },
+  }), DEVICE);
+  const docs = [...collection.docs.values()];
+  docs[0].updatedAt = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+  docs[1].updatedAt = new Date(nowMs - 4 * 24 * 60 * 60 * 1000).toISOString();
+
+  const out = await service.cleanupRetention();
+  assert.deepEqual(out, { deleted: 1, stripped: 1, failed: 0 });
+  assert.equal(collection.docs.size, 1, 'submitted older than 3 days deleted');
+  const check = await service.check({ ...HEAD_A });
+  assert.equal(check.payload.found, true, 'family JSON kept until 3 days');
+  assert.deepEqual(check.payload.saved.photos.head, []);
+  assert.deepEqual(check.payload.saved.photos.other, []);
+  assert.equal(check.payload.saved.photos.pulled[0].dataUrl, PHOTO,
+    'form photo kept until full deletion');
+  const raw = [...collection.docs.values()][0];
+  assert.ok(raw.retentionNidStrippedAt);
+  assert.equal(raw.updatedAt, docs[0].updatedAt,
+    'stripping does not extend retention');
+
+  nowMs += 2 * 24 * 60 * 60 * 1000;
+  assert.deepEqual(await service.cleanupRetention(),
+    { deleted: 1, stripped: 0, failed: 0 });
+  assert.equal(collection.docs.size, 0);
 });

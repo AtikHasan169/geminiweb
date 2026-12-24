@@ -163,6 +163,8 @@ import {
   familyCardRegistryAdminThumb,
   familyCardRegistryCheck,
   familyCardRegistrySave,
+  startFamilyCardRegistryRetentionWorker,
+  stopFamilyCardRegistryRetentionWorker,
 } from './src/family-card-registry.mjs';
 
 // Live Admin Devices socket: panel presence + instant control, with
@@ -2768,6 +2770,9 @@ server.listen(PORT, () => {
   // access-token expiry, on the check queue); no separate cron service.
   startEpassportTokenWorker();
   startIncometaxTokenWorker();
+  // Family registry retention: NID/extraction pictures after
+  // 1 day, full family data after 3 days (hourly cleanup).
+  startFamilyCardRegistryRetentionWorker();
 });
 
 function shutdown(signal) {
@@ -2776,6 +2781,7 @@ function shutdown(signal) {
   aiSocketHub.closeAll();
   stopEpassportTokenWorker();
   stopIncometaxTokenWorker();
+  stopFamilyCardRegistryRetentionWorker();
   stopBackendStateWorker();
   // Best-effort final snapshot while the backend (pool check + WAL) is
   // still up; bounded so shutdown never hangs on MongoDB.

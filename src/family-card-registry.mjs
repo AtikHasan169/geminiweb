@@ -48,6 +48,12 @@ export const FAMILY_CARD_REGISTRY_RETRY_DELAY_MS = 400;
 export const FAMILY_CARD_REGISTRY_DELTA_VERSION = 1;
 export const FAMILY_CARD_REGISTRY_MAX_BODY_BYTES = 14 * 1024 * 1024;
 export const FAMILY_CARD_REGISTRY_MAX_PAYLOAD_BYTES = 12 * 1024 * 1024;
+// Retention approved 2026-12-24: NID/extraction document pictures
+// (photos.head + photos.other) are removed after 1 day; the full
+// family record, including form photos, is deleted after 3 days.
+// Age is from last save (updatedAt), all statuses including submitted.
+export const FAMILY_CARD_NID_PHOTO_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const FAMILY_CARD_FAMILY_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
 
 const STATUSES = new Set(['autofill', 'consent', 'draft-ready', 'submitted', 'stopped']);
 // (v4.9.459) Stage rank: a later AutoFill snapshot overwrites the
@@ -1672,6 +1678,7 @@ export function createFamilyCardRegistryService(options = {}) {
       const { _id, ...fields } = doc;
       await col.updateOne({ _id }, {
         $set: fields,
+        $unset: { retentionNidStrippedAt: '' },
         $setOnInsert: { createdAt: existing?.createdAt || nowIso },
       }, { upsert: true });
       return result(existing ? 200 : 201, {
@@ -1956,7 +1963,73 @@ export function createFamilyCardRegistryService(options = {}) {
     });
   }
 
-  return { check, save, adminList, adminGet, adminJson, adminThumb, adminPhoto };
+  async function cleanupRetention() {
+    const col = await collection();
+    if (!col) return { deleted: 0, stripped: 0, failed: 0 };
+    const secrets = requireSecrets();
+    const nowMs = now();
+    const deleteBefore = new Date(
+      nowMs - FAMILY_CARD_FAMILY_RETENTION_MS).toISOString();
+    const stripBefore = new Date(
+      nowMs - FAMILY_CARD_NID_PHOTO_RETENTION_MS).toISOString();
+    let deleted = 0; let stripped = 0; let failed = 0;
+
+    // Full deletion first, all statuses. Conditional on updatedAt
+    // so a record saved again after selection is never deleted.
+    let cursor = col.find(
+      { updatedAt: { $lte: deleteBefore } },
+      { projection: { _id: 1, updatedAt: 1 } });
+    if (cursor && typeof cursor.limit === 'function') cursor = cursor.limit(500);
+    for (const doc of await cursor.toArray()) {
+      try {
+        const out = await col.deleteOne(
+          { _id: doc._id, updatedAt: { $lte: deleteBefore } });
+        deleted += Number(out?.deletedCount || 0);
+      } catch { failed += 1; }
+    }
+
+    // Strip only NID/extraction document pictures. Form photos in
+    // photos.pulled, family JSON, label and applicant thumb remain
+    // until the 3-day full deletion. updatedAt is not changed, so
+    // stripping never extends retention. Marker avoids decrypting
+    // the same large blob every cleanup run.
+    cursor = col.find({
+      updatedAt: { $gt: deleteBefore, $lte: stripBefore },
+      retentionNidStrippedAt: { $exists: false },
+    }, { projection: { _id: 1, updatedAt: 1, blob: 1 } });
+    if (cursor && typeof cursor.limit === 'function') cursor = cursor.limit(100);
+    for (const doc of await cursor.toArray()) {
+      try {
+        const payload = decryptPayload(doc, secrets);
+        const photos = isPlainObject(payload.photos) ? payload.photos : {};
+        const hadDocumentPhotos = ['head', 'other'].some(
+          (cat) => Array.isArray(photos[cat]) && photos[cat].length);
+        payload.photos = {
+          head: [], other: [],
+          pulled: Array.isArray(photos.pulled) ? photos.pulled : [],
+        };
+        const payloadBytes = Buffer.byteLength(
+          JSON.stringify(payload), 'utf8');
+        const out = await col.updateOne(
+          { _id: doc._id, updatedAt: doc.updatedAt },
+          { $set: {
+            blob: encryptJsonBlob(payload, secrets[0]),
+            payloadBytes,
+            photoCount: formPhotoCount(payload.photos),
+            retentionNidStrippedAt: new Date(nowMs).toISOString(),
+          } });
+        if (Number(out?.matchedCount || 0) > 0) {
+          stripped += hadDocumentPhotos ? 1 : 0;
+        }
+      } catch { failed += 1; }
+    }
+    return { deleted, stripped, failed };
+  }
+
+  return {
+    check, save, adminList, adminGet, adminJson, adminThumb,
+    adminPhoto, cleanupRetention,
+  };
 }
 
 
@@ -2009,3 +2082,34 @@ export const familyCardRegistryAdminJson = (id) => defaultService.adminJson(id);
 export const familyCardRegistryAdminThumb = (id) => defaultService.adminThumb(id);
 export const familyCardRegistryAdminPhoto = (id, slot) =>
   defaultService.adminPhoto(id, slot);
+export const familyCardRegistryCleanupRetention = () =>
+  defaultService.cleanupRetention();
+
+let retentionTimer = null;
+export function startFamilyCardRegistryRetentionWorker() {
+  if (retentionTimer) return retentionTimer;
+  const run = async () => {
+    try {
+      const out = await familyCardRegistryCleanupRetention();
+      if (out.deleted || out.stripped || out.failed) {
+        console.log('[family-card-registry] retention cleanup', out);
+      }
+    } catch (err) {
+      console.error('[family-card-registry] retention cleanup failed', {
+        name: err && err.name ? String(err.name).slice(0, 80) : 'Error',
+        code: err && err.code ? String(err.code).slice(0, 80) : '',
+      });
+    }
+  };
+  // First run shortly after startup, then hourly. unref so tests /
+  // shutdown are never held open by retention alone.
+  const first = setTimeout(run, 30_000);
+  if (typeof first.unref === 'function') first.unref();
+  retentionTimer = setInterval(run, 60 * 60 * 1000);
+  if (typeof retentionTimer.unref === 'function') retentionTimer.unref();
+  return retentionTimer;
+}
+export function stopFamilyCardRegistryRetentionWorker() {
+  if (retentionTimer) clearInterval(retentionTimer);
+  retentionTimer = null;
+}
