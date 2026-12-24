@@ -64,7 +64,7 @@ import {
   benefitCheck, brnGuess, brnStart, brnValidate, identityConfigured, mobileNidCheck,
   nidGuess, nidStart, nidValidate,
 } from './src/identity.mjs';
-import { bdrisVerify } from './src/bdris.mjs';
+import { bdrisSearch, bdrisVerify } from './src/bdris.mjs';
 import {
   corsHeaders, errorDetail, errorStatus, isPanelOrigin, parseJsonBody, readBody,
   relaySse, sendError, sendJson, startSse,
@@ -583,7 +583,7 @@ function identityLimitBucket(pathname) {
   if (pathname === '/api/nid/mobile') return 'mobile';
   if (pathname === '/api/nid/benefit') return 'benefit';
   if (pathname === '/api/nid/epassport') return 'epassport';
-  if (pathname === '/api/brn/verify') return 'brn_verify';
+  if (pathname === '/api/brn/verify' || pathname === '/api/brn/search') return 'brn_verify';
   if (pathname.endsWith('/start')) return 'start';
   if (pathname.endsWith('/guess')) return 'guess';
   if (pathname.endsWith('/validate')) return 'validate';
@@ -2726,7 +2726,10 @@ async function route(req, res) {
   }
 
 
-  // BDRIS e-Verify BRN/death verification (new everify flow):
+  // BDRIS BRN verification, selectable method: eVerify (default,
+  // everify flow) or search (bdris.gov.bd search-by-ubrn-and-dob,
+  // BRN+DOB only, direct JSON) via method:'search' here or
+  // POST /api/brn/search; legacy captcha trio stays separate.
   // {brn, dob, name_en, mobile} (upstream aliases accountNo/date/
   // nameEn/mobileNo also accepted; recordType BIRTH|DEATH). Server
   // solves the ALTCHA proof of work, posts the verification, OCRs
@@ -2734,7 +2737,7 @@ async function route(req, res) {
   // the legacy BRN data shape. Same identity guard as above (Admin
   // session or panel device token only, /api/brn/ path); the legacy
   // captcha flow (/api/brn/start|guess|validate) is unchanged.
-  if (pathname === '/api/brn/verify' && method === 'POST') {
+  if ((pathname === '/api/brn/verify' || pathname === '/api/brn/search') && method === 'POST') {
     let body;
     try {
       body = await readJson();
@@ -2748,7 +2751,8 @@ async function route(req, res) {
       return;
     }
     try {
-      const { status, payload } = await bdrisVerify(body);
+      const { status, payload } = pathname === '/api/brn/search'
+        ? await bdrisSearch(body) : await bdrisVerify(body);
       sendJson(res, status, payload, cors);
     } catch (err) {
       sendJson(res, errorStatus(err), {
@@ -2789,7 +2793,7 @@ async function route(req, res) {
       '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
       '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
-      '/api/nid/validate', '/api/brn/validate', '/api/brn/verify',
+      '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
       '/api/nid/epassport',
       '/api/nid/epassport/session', '/api/nid/epassport/login',
       '/api/nid/mobile', '/api/nid/benefit',

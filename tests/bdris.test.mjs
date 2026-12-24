@@ -15,8 +15,10 @@ process.env.GEMINIWEB_BINARY_PATH = path.join(tmpDir, 'stub.mjs');
 process.env.GEMINIWEB_BACKEND_PORT = '18086';
 
 const {
-  bdrisVerify, buildBdrisRecord, extractPdfImagePng,
-  normalizeBdrisInput, solveAltcha,
+  bdrisSearch, bdrisVerify, buildBdrisRecord, buildBdrisSearchRecord,
+  extractBdrisCaptchaPng, extractBdrisCsrf, extractPdfImagePng,
+  normalizeBdrisInput, normalizeBdrisSearchInput, normalizeBrnMethod,
+  solveAltcha,
 } = await import('../src/bdris.mjs');
 
 const BRN = '20061234567890123';
@@ -295,4 +297,162 @@ test('buildBdrisRecord: printed English name wins over input echo', () => {
   assert.equal(record.nameEn, 'MD SAMPLE HASAN');
   assert.equal(data.name_english, 'Md Sample Hasan');
   assert.equal(record.birthRegistrationNumber, BRN);
+});
+
+// --- Search method (search-by-ubrn-and-dob) -------------------------------
+const SEARCH_ROW = {
+  personNameBn: 'মোঃ নমুনা হাসান',
+  personNameEn: 'MD SAMPLE HASAN ',
+  motherNameBn: 'মোছাঃ নমুনা খাতুন ',
+  motherNameEn: 'MST SAMPLE KHATUN ',
+  fatherNameBn: 'মোঃ নমুনা হোসেন',
+  fatherNameEn: 'MD SAMPLE HOSSAIN ',
+  birthPlaceLocationId: 1,
+  permAddrLocationId: 1,
+  prsntAddrLocationId: 1,
+  officeAddressBn: 'চাপড়া, কুমারখালী, কুষ্টিয়া',
+  officeAddressEn: 'CHAPRA, KUMARKHALI, KUSHTIA',
+  phone: '',
+  email: '',
+  registrationOfficeNameBn: 'চাপড়া ইউনিয়ন পরিষদ',
+  registrationOfficeNameEn: 'CHAPRA UNION PARISHAD',
+};
+
+function mockSearchUpstream({ rows = [SEARCH_ROW], wrongCaptchaFirst = false } = {}) {
+  const calls = [];
+  let searches = 0;
+  const captchaPng = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const page = '<html><head>'
+    + '<meta name="_csrf" content="test-csrf-token">'
+    + '<meta name="_csrf_headerName" content="X-CSRF-TOKEN">'
+    + `</head><body><img id="captcha" src="data:image/png;base64,${captchaPng.toString('base64')}"></body></html>`;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, init });
+    if (u === 'https://bdris.gov.bd/') {
+      const headers = new Headers({ 'Content-Type': 'text/html' });
+      headers.append('set-cookie', 'JSESSIONID=mock; Path=/');
+      return new Response('<html>home</html>', { status: 200, headers });
+    }
+    if (u === 'https://bdris.gov.bd/br/correction') {
+      return new Response(page, {
+        status: 200, headers: new Headers({ 'Content-Type': 'text/html' }),
+      });
+    }
+    if (u === 'https://bdris.gov.bd/api/br/search-by-ubrn-and-dob') {
+      searches++;
+      if (wrongCaptchaFirst && searches === 1) {
+        return Response.json(
+          { code: 'EXCEPTION', message: 'ভুল ক্যাপচা দেওয়া হয়েছে', success: false },
+          { status: 400 },
+        );
+      }
+      return Response.json(rows);
+    }
+    throw new Error(`unexpected upstream URL in test: ${u}`);
+  };
+  return { calls, fetchImpl };
+}
+
+test('normalizeBrnMethod: everify default, search aliases, captcha, bad', () => {
+  assert.equal(normalizeBrnMethod({}), 'everify');
+  assert.equal(normalizeBrnMethod({ method: 'e-verify' }), 'everify');
+  assert.equal(normalizeBrnMethod({ method: 'search' }), 'search');
+  assert.equal(normalizeBrnMethod({ method: 'search-by-ubrn-and-dob' }), 'search');
+  assert.equal(normalizeBrnMethod({ method: 'captcha' }), 'captcha');
+  assert.throws(() => normalizeBrnMethod({ method: 'nope' }), /method must be/);
+});
+
+test('normalizeBdrisSearchInput: BRN+DOB only, office type derived', () => {
+  const input = normalizeBdrisSearchInput({ brn: BRN, dob: '01-11-2006' });
+  assert.equal(input.date, '2006-11-01');
+  assert.equal(input.officeAddressType, 'BANGLADESH');
+  assert.equal(
+    normalizeBdrisSearchInput({ ubrn: '20060001234567890', dob: '2006-11-01' })
+      .officeAddressType,
+    'MISSION',
+  );
+  assert.throws(
+    () => normalizeBdrisSearchInput({ brn: '123', dob: '2006-11-01' }),
+    /17 digits/,
+  );
+});
+
+test('extractBdrisCsrf/CaptchaPng: correction page shapes', () => {
+  const html = '<meta content="tok123" name="_csrf">'
+    + '<meta name="_csrf_headerName" content="X-CSRF-TOKEN">'
+    + '<img src="data:image/png;base64,iVBORw==" id="captcha">';
+  assert.deepEqual(extractBdrisCsrf(html),
+    { token: 'tok123', header: 'X-CSRF-TOKEN' });
+  assert.equal(extractBdrisCaptchaPng(html)[1], 0x50);
+});
+
+test('bdrisSearch: direct JSON record, legacy data shape, exact form', async () => {
+  const { calls, fetchImpl } = mockSearchUpstream();
+  const { status, payload } = await bdrisSearch(
+    { brn: BRN, dob: '01-11-2006' },
+    { fetchImpl, captchaOcrImpl: async () => 'p5naf' },
+  );
+  assert.equal(status, 200);
+  assert.equal(payload.method, 'search');
+  assert.equal(payload.verified, true);
+  assert.equal(payload.result.status, 'SUCCESS');
+  assert.equal(payload.record.nameBn, 'মোঃ নমুনা হাসান');
+  assert.equal(payload.record.nameEn, 'MD SAMPLE HASAN');
+  assert.equal(payload.record.phone, null);
+  assert.equal(payload.result.data.name_english, 'Md Sample Hasan');
+  assert.equal(payload.result.data.dob, '01/11/2006');
+  const post = calls.find((c) => c.url.endsWith('/search-by-ubrn-and-dob'));
+  const form = new URLSearchParams(post.init.body);
+  assert.equal(form.get('ubrn'), BRN);
+  assert.equal(form.get('personBirthDate'), '01/11/2006');
+  assert.equal(form.get('captchaAns'), 'p5naf');
+  assert.equal(form.get('officeAddressType'), 'BANGLADESH');
+  assert.equal(post.init.headers['X-CSRF-TOKEN'], 'test-csrf-token');
+  assert.equal(post.init.headers.client, 'bris');
+});
+
+test('bdrisSearch: wrong captcha reloads fresh page and retries', async () => {
+  const { calls, fetchImpl } = mockSearchUpstream({ wrongCaptchaFirst: true });
+  const { payload } = await bdrisSearch(
+    { brn: BRN, dob: '2006-11-01' },
+    { fetchImpl, captchaOcrImpl: async () => 'abc12' },
+  );
+  assert.equal(payload.result.status, 'SUCCESS');
+  assert.equal(payload.attempts, 2);
+  assert.equal(
+    calls.filter((c) => c.url.endsWith('/br/correction')).length, 2);
+});
+
+test('bdrisSearch: empty list is No Record Found, not an error', async () => {
+  const { fetchImpl } = mockSearchUpstream({ rows: [] });
+  const { payload } = await bdrisSearch(
+    { brn: BRN, dob: '2006-11-01' },
+    { fetchImpl, captchaOcrImpl: async () => 'abc12' },
+  );
+  assert.equal(payload.verified, false);
+  assert.equal(payload.record, null);
+  assert.equal(payload.result.error, 'No Record Found');
+});
+
+test('bdrisVerify method search: no name/mobile needed; captcha named', async () => {
+  const { fetchImpl } = mockSearchUpstream();
+  const { payload } = await bdrisVerify(
+    { method: 'search', brn: BRN, dob: '2006-11-01' },
+    { fetchImpl, captchaOcrImpl: async () => 'abc12' },
+  );
+  assert.equal(payload.method, 'search');
+  assert.equal(payload.result.status, 'SUCCESS');
+  await assert.rejects(
+    () => bdrisVerify({ method: 'captcha', brn: BRN, dob: '2006-11-01' }),
+    /\/api\/brn\/start/,
+  );
+});
+
+test('buildBdrisSearchRecord: trimmed exact spellings, blank null', () => {
+  const input = normalizeBdrisSearchInput({ brn: BRN, dob: '2006-11-01' });
+  const { record, data } = buildBdrisSearchRecord(input, SEARCH_ROW);
+  assert.equal(record.motherNameEn, 'MST SAMPLE KHATUN');
+  assert.equal(record.email, null);
+  assert.equal(data.mother_bangla, 'মোছাঃ নমুনা খাতুন');
 });

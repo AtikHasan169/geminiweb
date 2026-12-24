@@ -471,7 +471,20 @@ export function buildBdrisRecord(input, ocr) {
 // Main verification. Returns { status, payload } like epassportNidCheck.
 // `fetchImpl` / `ocrImpl` are injectable for tests.
 // ---------------------------------------------------------------------------
-export async function bdrisVerify(body, { fetchImpl = fetch, ocrImpl = null } = {}) {
+export async function bdrisVerify(body, opts = {}) {
+  const { fetchImpl = fetch, ocrImpl = null } = opts;
+  // Selectable method beside eVerify and the legacy captcha flow:
+  // method:'search' (aliases below) needs only BRN + DOB and returns
+  // direct JSON; default stays eVerify. method:'captcha' is the
+  // legacy /api/brn/start|guess|validate flow, not this endpoint.
+  const method = normalizeBrnMethod(body);
+  if (method === 'search') return bdrisSearch(body, opts);
+  if (method === 'captcha') {
+    throw badRequest(
+      'method captcha uses POST /api/brn/start, /api/brn/guess and '
+      + '/api/brn/validate; this endpoint accepts method everify or search.',
+    );
+  }
   const input = normalizeBdrisInput(body);
   const started = Date.now();
   const jar = newJar();
@@ -610,6 +623,7 @@ export async function bdrisVerify(body, { fetchImpl = fetch, ocrImpl = null } = 
   const payload = {
     ok: true,
     verified: true,
+    method: 'everify',
     source: 'bdris-everify',
     ocr: ocr && hasNames ? 'ok' : `failed: ${ocrError || 'names missing in OCR result'}`,
     record,
@@ -627,4 +641,366 @@ export async function bdrisVerify(body, { fetchImpl = fetch, ocrImpl = null } = 
       ? { image_base64: png.toString('base64') } : {}),
   };
   return { status: 200, payload };
+}
+
+// ---------------------------------------------------------------------------
+// Search method: POST bdris.gov.bd/api/br/search-by-ubrn-and-dob
+// (the public correction-page search, proven live 2026-12-24).
+// Needs only BRN + DOB — no English name, no mobile, direct JSON
+// record, no PDF OCR. The page carries an inline image captcha
+// (<img id="captcha" src="data:image/png;base64,...">, 5 chars) and
+// a Spring CSRF token; the captcha is read through this wrapper's
+// own OCR generate path, fresh page per attempt on a wrong answer.
+// Selectable beside eVerify (method:'search' on /api/brn/verify, or
+// POST /api/brn/search) and the legacy captcha flow, which is the
+// /api/brn/start|guess|validate trio and stays untouched.
+// ---------------------------------------------------------------------------
+export const BDRIS_MAIN_BASE_URL =
+  (process.env.BDRIS_MAIN_BASE_URL || 'https://bdris.gov.bd').replace(/\/+$/, '');
+const BDRIS_SEARCH_MAX_ATTEMPTS = 5;
+
+export function normalizeBrnMethod(body) {
+  const raw = String(body?.method ?? body?.source ?? 'everify')
+    .trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (['everify', 'e-verify', 'verify', 'bdris-everify', 'altcha'].includes(raw)) {
+    return 'everify';
+  }
+  if (['search', 'search-by-ubrn-and-dob', 'ubrn-dob', 'correction',
+    'bdris-search', 'main'].includes(raw)) {
+    return 'search';
+  }
+  if (['captcha', 'legacy', 'legacy-captcha'].includes(raw)) return 'captcha';
+  throw badRequest('method must be everify, search or captcha.');
+}
+
+export function normalizeBdrisSearchInput(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw badRequest('Invalid JSON body.');
+  }
+  const brn = normalizeBanglaDigits(
+    body.brn ?? body.ubrn ?? body.accountNo ?? body.account_no ?? '',
+  ).replace(/\D+/g, '');
+  if (!/^\d{17}$/.test(brn)) {
+    throw badRequest('brn must be exactly 17 digits.');
+  }
+  const date = normalizeDate(body);
+  // Correction page isMission(): BRN digits 5-7 == '000' -> MISSION.
+  const derived = brn.slice(4, 7) === '000' ? 'MISSION' : 'BANGLADESH';
+  const officeAddressType = String(
+    body.officeAddressType ?? body.office_address_type ?? derived,
+  ).trim().toUpperCase();
+  if (officeAddressType !== 'BANGLADESH' && officeAddressType !== 'MISSION') {
+    throw badRequest('officeAddressType must be BANGLADESH or MISSION.');
+  }
+  const attempts = Number(body.max_attempts ?? body.maxAttempts
+    ?? BDRIS_SEARCH_MAX_ATTEMPTS);
+  return {
+    brn,
+    date,
+    officeAddressType,
+    maxAttempts: Number.isInteger(attempts)
+      ? Math.min(Math.max(attempts, 1), BDRIS_SEARCH_MAX_ATTEMPTS)
+      : BDRIS_SEARCH_MAX_ATTEMPTS,
+  };
+}
+
+export function extractBdrisCsrf(html) {
+  let token = null;
+  let header = 'X-CSRF-TOKEN';
+  for (const m of String(html || '').matchAll(/<meta[^>]+>/gi)) {
+    const tag = m[0];
+    const name = (tag.match(/name=["']([^"']+)/i) || [])[1];
+    const content = (tag.match(/content=["']([^"']*)/i) || [])[1];
+    if (!name || content === undefined) continue;
+    if (name === '_csrf') token = content;
+    else if (name === '_csrf_headerName' && content) header = content;
+  }
+  if (!token) {
+    token = (String(html || '')
+      .match(/const\s+csrf\s*=\s*["']([^"']+)/) || [])[1] || null;
+  }
+  return { token, header };
+}
+
+export function extractBdrisCaptchaPng(html) {
+  const text = String(html || '');
+  const m = text.match(/id=["']captcha["'][^>]*src=["']data:image\/png;base64,([A-Za-z0-9+/=]+)["']/i)
+    || text.match(/src=["']data:image\/png;base64,([A-Za-z0-9+/=]+)["'][^>]*id=["']captcha["']/i);
+  return m ? Buffer.from(m[1], 'base64') : null;
+}
+
+const CAPTCHA_OCR_PROMPT =
+  'Read this captcha image. Reply with ONLY the exact characters '
+  + 'shown, no space, no explanation. It is 5 characters, lowercase '
+  + 'letters and digits.';
+
+async function ocrCaptchaImage(png, captchaOcrImpl = null) {
+  if (captchaOcrImpl) {
+    return String(await captchaOcrImpl(png) || '').replace(/[^A-Za-z0-9]/g, '');
+  }
+  const model = selectModel(IDENTITY_OCR_MODEL);
+  const limited = usage.checkAndReserve(
+    IDENTITY_OCR_MODEL, estimateTokens(CAPTCHA_OCR_PROMPT),
+  );
+  if (limited) {
+    throw httpError(429, 'OCR generation budget is rate limited.',
+      'rate_limited');
+  }
+  const openAi = await binaryChat({
+    modelId: binaryModelFor(model, 'off').id,
+    reasoningEffort: 'none',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: CAPTCHA_OCR_PROMPT },
+        {
+          type: 'image_url',
+          image_url: { url: `data:image/png;base64,${png.toString('base64')}` },
+        },
+      ],
+    }],
+    timeoutMs: BDRIS_OCR_TIMEOUT_MS,
+  });
+  const text = openAi?.choices?.[0]?.message?.content || '';
+  const thoughts = openAi?.choices?.[0]?.message?.reasoning_content || '';
+  usage.recordCompleted(
+    IDENTITY_OCR_MODEL,
+    estimateTokens(CAPTCHA_OCR_PROMPT),
+    estimateTokens(text),
+    estimateTokens(thoughts),
+  );
+  return text.replace(/[^A-Za-z0-9]/g, '');
+}
+
+function cleanSearchValue(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/\s+/g, ' ').trim();
+  return text || null;
+}
+
+// One search row -> structured record + legacy validate data shape,
+// so panel name checks work unchanged on any of the three methods.
+// Upstream spellings are kept exact (trimmed only); blank stays null.
+export function buildBdrisSearchRecord(input, row) {
+  const r = row && typeof row === 'object' ? row : {};
+  const record = {
+    recordType: 'BIRTH',
+    registrationNumber: input.brn,
+    birthRegistrationNumber: input.brn,
+    dateOfBirth: input.date,
+    nameBn: cleanSearchValue(r.personNameBn),
+    nameEn: cleanSearchValue(r.personNameEn)?.toUpperCase() || null,
+    motherNameBn: cleanSearchValue(r.motherNameBn),
+    motherNameEn: cleanSearchValue(r.motherNameEn)?.toUpperCase() || null,
+    fatherNameBn: cleanSearchValue(r.fatherNameBn),
+    fatherNameEn: cleanSearchValue(r.fatherNameEn)?.toUpperCase() || null,
+    registrationOffice: cleanSearchValue(r.registrationOfficeNameEn),
+    registrationOfficeBn: cleanSearchValue(r.registrationOfficeNameBn),
+    officeAddressBn: cleanSearchValue(r.officeAddressBn),
+    officeAddressEn: cleanSearchValue(r.officeAddressEn),
+    phone: cleanSearchValue(r.phone),
+    email: cleanSearchValue(r.email),
+    birthPlaceLocationId: r.birthPlaceLocationId ?? null,
+    permAddrLocationId: r.permAddrLocationId ?? null,
+    prsntAddrLocationId: r.prsntAddrLocationId ?? null,
+  };
+  const data = {
+    brn: record.birthRegistrationNumber,
+    dob: dmy(record.dateOfBirth),
+    dor: '',
+    doi: '',
+    sex: '',
+    address1: record.officeAddressEn
+      ? titleCase(record.officeAddressEn) : '',
+    address2: '',
+    name_bangla: record.nameBn || '',
+    name_english: record.nameEn ? titleCase(record.nameEn) : '',
+    pob_bangla: '',
+    pob_english: '',
+    mother_bangla: record.motherNameBn || '',
+    mother_english: record.motherNameEn ? titleCase(record.motherNameEn) : '',
+    mother_n_bangla: '',
+    mother_n_english: '',
+    father_bangla: record.fatherNameBn || '',
+    father_english: record.fatherNameEn ? titleCase(record.fatherNameEn) : '',
+    father_n_bangla: '',
+    father_n_english: '',
+  };
+  return { record, data };
+}
+
+export async function bdrisSearch(body, {
+  fetchImpl = fetch, captchaOcrImpl = null, ocrImpl = null,
+} = {}) {
+  const input = normalizeBdrisSearchInput(body);
+  const started = Date.now();
+  const jar = newJar();
+  const base = BDRIS_MAIN_BASE_URL;
+  const homeUrl = `${base}/`;
+  const correctionUrl = `${base}/br/correction`;
+  const call = async (stage, url, init = {}) => {
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        ...init,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'bn,en;q=0.8',
+          ...(init.headers || {}),
+          ...(jar.length ? { Cookie: jarToHeader(jar) } : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(IDENTITY_UPSTREAM_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw unreachable(stage, err);
+    }
+    collectCookies(jar, res);
+    return res;
+  };
+  const pageHeaders = (referer) => ({
+    Accept: 'text/html,application/xhtml+xml',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': referer ? 'same-origin' : 'none',
+    'Upgrade-Insecure-Requests': '1',
+    ...(referer ? { Referer: referer } : {}),
+  });
+
+  // Homepage session first: /br/correction 403s without it.
+  try {
+    const home = await call('homepage', homeUrl, { headers: pageHeaders() });
+    await home.arrayBuffer().catch(() => {});
+  } catch { /* correction stage reports its own failure */ }
+
+  let lastCaptchaError = '';
+  for (let attempt = 1; attempt <= input.maxAttempts; attempt++) {
+    const pageRes = await call('correction_page', correctionUrl, {
+      headers: pageHeaders(homeUrl),
+    });
+    const html = await pageRes.text().catch(() => '');
+    if (!pageRes.ok || /<title>Login<\/title>/i.test(html)) {
+      throw httpError(502,
+        `BDRIS correction page did not open (HTTP ${pageRes.status}).`,
+        'brn_unreachable', { stage: 'correction_page' });
+    }
+    const { token, header } = extractBdrisCsrf(html);
+    const png = extractBdrisCaptchaPng(html);
+    if (!token || !png) {
+      throw httpError(502,
+        'BDRIS correction page had no CSRF token or captcha image.',
+        'brn_unreachable', { stage: 'correction_page' });
+    }
+    let captchaAns = '';
+    try {
+      captchaAns = await ocrCaptchaImage(png, captchaOcrImpl || ocrImpl);
+    } catch (err) {
+      if (err.code === 'rate_limited') throw err;
+      lastCaptchaError = sanitizeUpstreamText(err.message) || 'captcha OCR failed';
+      continue;
+    }
+    if (!captchaAns) {
+      lastCaptchaError = 'captcha OCR returned no text';
+      continue;
+    }
+    const form = new URLSearchParams({
+      draw: '1', start: '0', length: '10',
+      'order[0][column]': '0', 'order[0][dir]': 'asc',
+      'search[value]': '', 'search[regex]': 'false',
+      officeAddressType: input.officeAddressType,
+      ubrn: input.brn,
+      personBirthDate: dmy(input.date),
+      captchaAns,
+    });
+    const searchRes = await call(
+      'search', `${base}/api/br/search-by-ubrn-and-dob`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          client: 'bris',
+          [header]: token,
+          Referer: correctionUrl,
+          Origin: base,
+          'Sec-Fetch-Dest': 'empty',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+        body: form.toString(),
+      },
+    );
+    const text = await searchRes.text().catch(() => '');
+    if (/^\s*<!DOCTYPE/i.test(text) || /<title>Login<\/title>/i.test(text)) {
+      throw httpError(502,
+        `BDRIS search returned a login page (HTTP ${searchRes.status}).`,
+        'brn_unreachable', { stage: 'search' });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw httpError(502,
+        `BDRIS search returned an unexpected response (HTTP ${searchRes.status}).`,
+        'brn_unreachable', { stage: 'search' });
+    }
+    if (Array.isArray(parsed)) {
+      if (!parsed.length) {
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            verified: false,
+            method: 'search',
+            source: 'bdris-search',
+            record: null,
+            records: [],
+            result: { status: 'FAILED', error: 'No Record Found' },
+            attempts: attempt,
+            duration_ms: Date.now() - started,
+          },
+        };
+      }
+      const { record, data } = buildBdrisSearchRecord(input, parsed[0]);
+      const hasNames = Boolean(record.nameBn && record.motherNameBn
+        && record.fatherNameBn);
+      return {
+        status: 200,
+        payload: {
+          ok: true,
+          verified: hasNames,
+          method: 'search',
+          source: 'bdris-search',
+          record,
+          records: parsed,
+          result: hasNames
+            ? { status: 'SUCCESS', data }
+            : {
+              status: 'FAILED',
+              error: 'BDRIS search record had no Bangla names.',
+              data,
+            },
+          attempts: attempt,
+          duration_ms: Date.now() - started,
+        },
+      };
+    }
+    const message = sanitizeUpstreamText(parsed?.message)
+      || 'BDRIS search was rejected.';
+    if (/ক্যাপচা|captcha/i.test(message)) {
+      lastCaptchaError = message;
+      continue; // fresh correction page = fresh captcha
+    }
+    if (searchRes.status >= 400 && searchRes.status < 500
+      && searchRes.status !== 403 && searchRes.status !== 429) {
+      throw httpError(searchRes.status, message, 'bdris_rejected',
+        { stage: 'search' });
+    }
+    throw httpError(502, `BDRIS search failed: ${message}`,
+      'brn_unreachable', { stage: 'search' });
+  }
+  throw httpError(502,
+    `BDRIS search captcha could not be solved in ${input.maxAttempts} attempts`
+    + (lastCaptchaError ? `: ${lastCaptchaError}` : '.'),
+    'brn_unreachable', { stage: 'captcha' });
 }
