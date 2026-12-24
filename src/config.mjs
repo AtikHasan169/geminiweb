@@ -36,6 +36,10 @@ export const APP_PASSWORD =
 
 export const ADMIN_PASSWORD = cleanEnv(process.env.ADMIN_PASSWORD);
 
+// Owner API key for POST /api/nid/epassport only. When unset, that
+// route keeps its existing Admin-session / panel-device-token auth.
+export const EPASSPORT_API_KEY = cleanEnv(process.env.EPASSPORT_API_KEY);
+
 export const SESSION_SECRET =
   cleanEnv(process.env.SESSION_SECRET) ||
   cleanEnv(process.env.COOKIE_ENCRYPTION_SECRET) ||
