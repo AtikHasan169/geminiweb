@@ -110,6 +110,21 @@ export function hashDeviceKey(normalizedKey) {
   return crypto.createHash('sha256').update(normalizedKey, 'utf8').digest('hex');
 }
 
+// Per-device e-Passport API key: attached to the existing device record
+// (same device id, no separate identity system). Only the SHA-256 hash
+// is stored; the plaintext is returned once at create/regenerate.
+export const EPASSPORT_API_KEY_PREFIX = 'gw_ep_';
+export function generateEpassportApiKey() {
+  return EPASSPORT_API_KEY_PREFIX + crypto.randomBytes(32).toString('base64url');
+}
+export function hashEpassportApiKey(key) {
+  return crypto.createHash('sha256').update(String(key).trim(), 'utf8').digest('hex');
+}
+export function isEpassportApiKeyCandidate(value) {
+  return typeof value === 'string'
+    && /^gw_ep_[A-Za-z0-9_-]{32,}$/.test(value.trim());
+}
+
 function result(status, payload) {
   return { status, payload };
 }
@@ -434,6 +449,8 @@ export function createDeviceService(options = {}) {
       // collection, without blocking use on a failed index build.
       void ensureMongoIndexesOnce(DEVICE_COLLECTION, col, [
         [{ keyHash: 1 }, { unique: true }],
+        // Sparse: most devices have no e-Passport API key yet.
+        [{ epassportApiKeyHash: 1 }, { unique: true, sparse: true }],
       ]);
       return await fn(col);
     } catch {
@@ -721,6 +738,14 @@ export function createDeviceService(options = {}) {
       installationId: doc.installationId ? String(doc.installationId).slice(0, 8) : null,
       boundAt: doc.boundAt || null,
       counts: countsOf(doc),
+      epassportApiKey: {
+        configured: Boolean(doc.epassportApiKeyHash),
+        prefix: doc.epassportApiKeyPrefix || null,
+        last4: doc.epassportApiKeyLast4 || null,
+        createdAt: doc.epassportApiKeyCreatedAt || null,
+        lastUsedAt: doc.epassportApiKeyLastUsedAt || null,
+        usageCount: Number(doc.epassportApiKeyUsageCount) || 0,
+      },
       lastWorkAt: doc.lastWorkAt || null,
       lastLocation: decryptLastLocation(doc),
       lastBhataUser: doc.lastBhataUser || null,
@@ -1308,6 +1333,12 @@ export function createDeviceService(options = {}) {
           panelVersion: null,
           sessionVersion: 0,
           counts: { work: 0, extract: 0, identityCheck: 0 },
+          epassportApiKeyHash: null,
+          epassportApiKeyPrefix: null,
+          epassportApiKeyLast4: null,
+          epassportApiKeyCreatedAt: null,
+          epassportApiKeyLastUsedAt: null,
+          epassportApiKeyUsageCount: 0,
           lastWorkAt: null,
           eventIds: [],
           lastBhataUser: null,
@@ -1504,6 +1535,105 @@ export function createDeviceService(options = {}) {
     }));
   }
 
+  // Create/regenerate the e-Passport API key on an existing device.
+  // Regenerating replaces the hash, so the old key dies immediately;
+  // usage counters reset for the new key.
+  async function adminCreateEpassportApiKey(id) {
+    return enqueue(() => withStore(async (col) => {
+      const doc = await col.findOne({ _id: id });
+      if (!doc) return errorResult(404, 'not_found', 'Device not found.');
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const apiKey = generateEpassportApiKey();
+        const hash = hashEpassportApiKey(apiKey);
+        const clash = await col.findOne({ epassportApiKeyHash: hash });
+        if (clash && clash._id !== id) continue;
+        const nowIso = new Date(now()).toISOString();
+        doc.epassportApiKeyHash = hash;
+        doc.epassportApiKeyPrefix = apiKey.slice(0, 12);
+        doc.epassportApiKeyLast4 = apiKey.slice(-4);
+        doc.epassportApiKeyCreatedAt = nowIso;
+        doc.epassportApiKeyLastUsedAt = null;
+        doc.epassportApiKeyUsageCount = 0;
+        doc.updatedAt = nowIso;
+        await save(col, doc);
+        notifyChange(doc, 'epassport_api_key_create');
+        return result(200, { ok: true, device: adminDevice(doc), apiKey });
+      }
+      return storeUnavailable();
+    }));
+  }
+
+  async function adminRevokeEpassportApiKey(id) {
+    return enqueue(() => withStore(async (col) => {
+      const doc = await col.findOne({ _id: id });
+      if (!doc) return errorResult(404, 'not_found', 'Device not found.');
+      doc.epassportApiKeyHash = null;
+      doc.epassportApiKeyPrefix = null;
+      doc.epassportApiKeyLast4 = null;
+      doc.epassportApiKeyCreatedAt = null;
+      doc.epassportApiKeyLastUsedAt = null;
+      doc.epassportApiKeyUsageCount = 0;
+      doc.updatedAt = new Date(now()).toISOString();
+      await save(col, doc);
+      notifyChange(doc, 'epassport_api_key_revoke');
+      return result(200, { ok: true, device: adminDevice(doc) });
+    }));
+  }
+
+  // List every existing device with its e-Passport API key status
+  // (never the hash or plaintext).
+  async function adminListEpassportApiKeys() {
+    return withStore(async (col) => {
+      const docs = await col.find({}).toArray();
+      const apiKeys = docs
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+        .map((doc) => {
+          const view = adminDevice(doc);
+          return {
+            deviceId: view.id,
+            deviceName: view.name,
+            deviceStatus: view.status,
+            ...view.epassportApiKey,
+          };
+        });
+      return result(200, { ok: true, apiKeys });
+    });
+  }
+
+  // Authenticate a per-device e-Passport API key (x-api-key / Bearer).
+  // A device that is off/expired cannot use its key. Successful auth
+  // records last-used + usage count on the same device record.
+  async function validateEpassportApiKey(candidate) {
+    if (!isEpassportApiKeyCandidate(candidate)) {
+      return { ok: false, code: 'api_key_invalid' };
+    }
+    const r = await enqueue(() => withStore(async (col) => {
+      const doc = await col.findOne({
+        epassportApiKeyHash: hashEpassportApiKey(candidate),
+      });
+      if (!doc) return { ok: false, code: 'api_key_invalid' };
+      const status = computedStatus(doc);
+      if (status !== 'active') {
+        return { ok: false, code: status === 'off' ? 'device_off' : 'device_expired' };
+      }
+      doc.epassportApiKeyLastUsedAt = new Date(now()).toISOString();
+      doc.epassportApiKeyUsageCount =
+        (Number(doc.epassportApiKeyUsageCount) || 0) + 1;
+      doc.updatedAt = doc.epassportApiKeyLastUsedAt;
+      await save(col, doc);
+      return {
+        ok: true,
+        device: { id: doc._id, name: doc.name },
+        usageCount: doc.epassportApiKeyUsageCount,
+        lastUsedAt: doc.epassportApiKeyLastUsedAt,
+      };
+    }));
+    if (r && r.payload && r.payload.code === 'store_unavailable') {
+      return { ok: false, code: 'store_unavailable', status: r.status, payload: r.payload };
+    }
+    return r;
+  }
+
   async function adminDelete(id) {
     return enqueue(() => withStore(async (col) => {
       const deleted = await col.deleteOne({ _id: id });
@@ -1530,6 +1660,10 @@ export function createDeviceService(options = {}) {
     adminRegenerate,
     adminUnbind,
     adminDelete,
+    adminCreateEpassportApiKey,
+    adminRevokeEpassportApiKey,
+    adminListEpassportApiKeys,
+    validateEpassportApiKey,
   };
 }
 
@@ -1549,3 +1683,11 @@ export const devicesAdminPatch = (id, body) => defaultService.adminPatch(id, bod
 export const devicesAdminRegenerate = (id) => defaultService.adminRegenerate(id);
 export const devicesAdminUnbind = (id) => defaultService.adminUnbind(id);
 export const devicesAdminDelete = (id) => defaultService.adminDelete(id);
+export const devicesAdminCreateEpassportApiKey =
+  (id) => defaultService.adminCreateEpassportApiKey(id);
+export const devicesAdminRevokeEpassportApiKey =
+  (id) => defaultService.adminRevokeEpassportApiKey(id);
+export const devicesAdminListEpassportApiKeys =
+  () => defaultService.adminListEpassportApiKeys();
+export const deviceValidateEpassportApiKey =
+  (candidate) => defaultService.validateEpassportApiKey(candidate);

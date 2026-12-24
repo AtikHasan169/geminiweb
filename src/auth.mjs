@@ -16,7 +16,9 @@
 // style ?key=<APP_PASSWORD> generate/models calls keep working while
 // ?key=<ADMIN_PASSWORD> opens nothing. Use headers instead.
 import crypto from 'node:crypto';
-import { ADMIN_PASSWORD, APP_PASSWORD, SESSION_SECRET, SESSION_TTL_MS } from './config.mjs';
+import {
+  ADMIN_PASSWORD, APP_PASSWORD, EPASSPORT_API_KEY, SESSION_SECRET, SESSION_TTL_MS,
+} from './config.mjs';
 
 // Effective Admin credential: ADMIN_PASSWORD when set, else the API key
 // (legacy single-password behaviour).
@@ -245,6 +247,31 @@ export function apiKeyMatches(candidate) {
 
 // Back-compat alias: the login password.
 export const passwordMatches = adminPasswordMatches;
+
+// Owner API key for POST /api/nid/epassport only. Accepted as
+// x-api-key or Authorization: Bearer, compared in constant time
+// (matches() hashes both sides first). An unset EPASSPORT_API_KEY
+// authorizes nobody; this never grants Admin or other identity routes.
+// Candidates presented as an e-Passport API key: x-api-key header or
+// Authorization: Bearer. Shared by the owner env key check and the
+// per-device key check (devices.mjs), which only acts on gw_ep_ keys.
+export function epassportApiKeyCandidates(req) {
+  const headers = req?.headers || {};
+  const candidates = [];
+  const apiKey = headers['x-api-key'] || headers['X-API-Key'] || '';
+  if (apiKey) candidates.push(String(apiKey).trim());
+  const authHeader = headers.authorization || headers.Authorization || '';
+  if (String(authHeader).toLowerCase().startsWith('bearer ')) {
+    candidates.push(String(authHeader).slice(7).trim());
+  }
+  return candidates.filter(Boolean);
+}
+
+export function hasEpassportApiKey(req, expected = EPASSPORT_API_KEY) {
+  if (!expected) return false;
+  return epassportApiKeyCandidates(req)
+    .some((candidate) => matches(candidate, expected));
+}
 
 function parseCookies(cookieHeader) {
   const out = {};

@@ -24,11 +24,12 @@ whole point — the Python reimplementation's image path hangs.
 | `GET /api/usage`, `GET/POST /api/admin/usage…` | Usage snapshot (auth required), limits config, reset |
 | `GET /api/python-bundle` | Admin only. `{files: [{path, content}]}` with this server's Node source (the geminiwebapi route returned its Python bundle in the same shape) |
 | `GET /api/nid/health`, `POST /api/nid/start\|guess\|validate`, `GET /api/brn/health`, `POST /api/brn/start\|guess\|validate` | NID/BRN identity check (Admin session or valid panel `x-device-token` only; stateless HMAC sessions, OCR via the wrapper itself) |
-| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session or valid panel `x-device-token` only; panel config + session state in MongoDB, optional `x-epassport-key` gate; failures a fresh login can fix carry `login_needed: true` + `sitekey`) |
+| `POST /api/nid/epassport` | e-Passport NID check (`{nid, dob}` or `{nid, day, month, year}`; Admin session, valid panel `x-device-token`, owner `EPASSPORT_API_KEY`, or a per-device e-Passport API key (`gw_ep_…`, attached to an existing device record) via `x-api-key` / `Authorization: Bearer`; panel config + session state in MongoDB, optional `x-epassport-key` gate for panel/Admin calls; failures a fresh login can fix carry `login_needed: true` + `sitekey`) |
 | `GET /api/nid/epassport/session`, `POST /api/nid/epassport/login` | Panel shared-session status/login (Admin session or valid panel `x-device-token` only, rate limited per actor). Session returns only `configured`/`login_needed`/`sitekey`/`credentials_saved`/`verification_required`. Login body is exactly `{captcha_token, verification_code?}` and refreshes the shared session with the saved credentials only — a `username`/`password` field is rejected, never accepted, returned or logged; exact codes include `credentials_not_saved`, `verification_required`/`verification_invalid`, `captcha_failed`, `account_locked`, `login_failed` |
 | `GET/POST /api/admin/epassport`, `POST /api/admin/epassport/reset`, `POST /api/admin/epassport/login`, `POST /api/admin/epassport/credentials[/remove]` | e-Passport admin panel config (refresh token / phone / check key in MongoDB; status never returns secret values). Login is Admin-session only + rate limited: username + password + hCaptcha token, fresh tokens saved to the session state. Saved login credentials are optional, always AES-256-GCM encrypted in MongoDB, and the password is never returned |
 | `POST /api/device/activate`, `GET /api/device/status`, `POST /api/device/event` | Bookmarklet activation-key devices: activate a key (binds one browser, replaces the previous), check status with `x-device-token`, count autofill/extract/identity-check work (fingerprint-deduped). Optional bhata user + sidebar counts are recorded for progress; only hashed fingerprints, never raw citizen IDs |
 | `GET/POST/PATCH/DELETE /api/admin/devices…` | Device admin (Admin → Devices): create/regenerate short `FCP-XXXXXX` keys (legacy long keys still work; shown once, hash-only storage in MongoDB `bookmarklet_devices`), off/on, expiry, unbind, progress/rates/daily stats, editable previous baseline + previous working days |
+| `POST/DELETE /api/admin/devices/:id/epassport-api-key`, `GET /api/admin/epassport/api-keys` | Per-device e-Passport API keys on existing device records (same device ids, no separate identity system): Admin → Devices → Controls → Create/Regenerate/Revoke e-Passport API key. `gw_ep_…` key shown once, SHA-256 hash only in `bookmarklet_devices`, prefix/last4 + usage count + last-used in list; off/expired device keys fail; opens `POST /api/nid/epassport` only |
 | `POST /api/family-card/submissions` | Successful Family Card Submit record from the bookmarklet (active `x-device-token` only; complete family JSON + Family ID + official score, photo binary/data URLs and credential fields stripped, payload AES-256-GCM encrypted in MongoDB `family_card_submissions`, deduped by Family ID + device + bhata user) |
 | `GET /api/admin/family-card/submissions`, `GET /api/admin/family-card/submissions/:id`, `GET /api/admin/family-card/submissions/export` | Family Card submission records (issued Admin session only; list is metadata-only, read/export decrypt complete records, export capped at 100) |
 | `POST /api/family-card/check\|save`, `GET /api/admin/family-card`, `GET /api/admin/family-card/:id[/json]` | Saved-family checker (Admin session or active panel device for check/save; full family + photos AES-256-GCM encrypted in MongoDB `family_card_families`, HMAC lookup keys). Admin → Family Card Saved Families lists name/Draft/status, Profile shows applicant photo + signature and full JSON, Download JSON only (existing panel-import shape); Profile/JSON require an issued Admin session |
@@ -48,7 +49,12 @@ header instead of the URL. `ADMIN_PASSWORD` is the Admin login
 accepted as `X-Admin-Token`); an admin session can also use the API
 and website Identity Check. Identity endpoints accept only that admin
 session or a valid active panel `x-device-token`, and are rate
-limited per device/admin. Panel-origin generation
+limited per device/admin — except `POST /api/nid/epassport`, which
+also accepts the owner-only `EPASSPORT_API_KEY` env value and
+per-device `gw_ep_…` e-Passport API keys (created per existing device
+in Admin → Devices) as `x-api-key` or `Authorization: Bearer`
+(rate limited per IP / per device; they open no other route and
+never Admin). Panel-origin generation
 (atikhasan169.github.io / *.bhata.gov.bd) requires an active device
 token; same-origin Playground and non-browser API-key clients are
 not device-gated. Credentialed CORS is limited to those panel
@@ -238,6 +244,9 @@ sign in with `ADMIN_PASSWORD`, then Admin → paste the Google cookie.
      (legacy) and the Admin UI warns.
    - `IDENTITY_SESSION_SECRET` — optional, secret for NID/BRN sessions
      (falls back to `APP_PASSWORD`).
+   - `EPASSPORT_API_KEY` — optional, owner API key for
+     `POST /api/nid/epassport` only (`x-api-key` or Bearer), so other
+     projects need no panel device token. Unset disables this auth.
    - `GEMINIWEB_DATA_DIR` — leave unset (the image uses ephemeral
      `/tmp/geminiweb-data`); set only when a volume is attached.
    - `MONGODB_URI` — **required** for persistent storage (cookie, usage,

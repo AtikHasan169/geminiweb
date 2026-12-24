@@ -91,6 +91,14 @@ interface DeviceAdmin {
   installationId: string | null;
   boundAt: string | null;
   counts: { work: number; extract: number; identityCheck: number };
+  epassportApiKey?: {
+    configured: boolean;
+    prefix: string | null;
+    last4: string | null;
+    createdAt: string | null;
+    lastUsedAt: string | null;
+    usageCount: number;
+  };
   lastWorkAt: string | null;
   lastLocation: DeviceLocation | null;
   lastBhataUser: BhataUser | null;
@@ -469,7 +477,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
   const [expiryDate, setExpiryDate] = useState('');
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [shownKey, setShownKey] = useState<{ key: string; deviceName: string } | null>(null);
+  const [shownKey, setShownKey] = useState<{ key: string; deviceName: string; label?: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [expiryInputs, setExpiryInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -777,6 +785,14 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
         setShownKey({ key: String(body.key || ''), deviceName: device.name });
         setCopied(false);
       }
+      if (action === 'epassport-api-key') {
+        setShownKey({
+          key: String(body.apiKey || ''),
+          deviceName: device.name,
+          label: 'e-Passport API key',
+        });
+        setCopied(false);
+      }
       setFeedback({ type: 'ok', text: okText });
       await loadDevices();
     } catch {
@@ -866,7 +882,7 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
       {shownKey && (
         <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 dark:border-emerald-900/70 dark:bg-emerald-950/60">
           <p className="text-xs font-medium text-emerald-800 dark:text-emerald-200">
-            Activation key for “{shownKey.deviceName}” — shown only once, copy it now:
+            {shownKey.label || 'Activation key'} for “{shownKey.deviceName}” — shown only once, copy it now:
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <code className="max-w-full rounded-lg bg-white px-3 py-2 font-mono text-sm font-bold tracking-wide break-all text-slate-900 ring-1 ring-emerald-100 dark:bg-[#090D16] dark:text-slate-100 dark:ring-emerald-900/60">
@@ -1666,6 +1682,46 @@ export function DevicesAdminCard({ adminToken, onUnauthorized }: DevicesAdminCar
                     >
                       Unbind
                     </button>
+                    <span className="w-full text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                      e-Passport API key:{' '}
+                      {device.epassportApiKey?.configured
+                        ? `${device.epassportApiKey.prefix || 'gw_ep_'}…${device.epassportApiKey.last4 || ''}`
+                          + ` · used ${device.epassportApiKey.usageCount} time(s)`
+                          + ` · last used ${formatDate(device.epassportApiKey.lastUsedAt)}`
+                        : 'not created'}
+                      {' '}— send as x-api-key to POST /api/nid/epassport.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      className={smallButtonClass}
+                      onClick={() => {
+                        if (device.epassportApiKey?.configured
+                          && !window.confirm(`Regenerate the e-Passport API key for “${device.name}”? The old API key stops working immediately.`)) return;
+                        void act(device, 'epassport-api-key',
+                          () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/epassport-api-key`, { method: 'POST' }),
+                          `e-Passport API key for “${device.name}” — copy it now, it is shown only once.`);
+                      }}
+                    >
+                      {device.epassportApiKey?.configured
+                        ? 'Regenerate e-Passport API key'
+                        : 'Create e-Passport API key'}
+                    </button>
+                    {device.epassportApiKey?.configured && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        className={`${smallButtonClass} border-red-200 text-red-600 hover:border-red-400 hover:text-red-700 dark:border-red-900/70 dark:text-red-400 dark:hover:border-red-400 dark:hover:text-red-300`}
+                        onClick={() => {
+                          if (!window.confirm(`Revoke the e-Passport API key for “${device.name}”? Projects using it stop working immediately.`)) return;
+                          void act(device, 'epassport-api-key-revoke',
+                            () => request(`/api/admin/devices/${encodeURIComponent(device.id)}/epassport-api-key`, { method: 'DELETE' }),
+                            `Revoked e-Passport API key for “${device.name}”.`);
+                        }}
+                      >
+                        Revoke e-Passport API key
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy !== null}

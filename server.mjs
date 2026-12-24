@@ -25,6 +25,8 @@ import {
   authRequired,
   clearSessionCookieHeader,
   hasAdminSession,
+  epassportApiKeyCandidates,
+  hasEpassportApiKey,
   issueSessionToken,
   loginThrottle,
   revokeSessionTokensFromRequest,
@@ -114,8 +116,12 @@ import {
   devicesAdminDelete,
   devicesAdminList,
   devicesAdminPatch,
+  devicesAdminCreateEpassportApiKey,
+  devicesAdminListEpassportApiKeys,
   devicesAdminRegenerate,
+  devicesAdminRevokeEpassportApiKey,
   devicesAdminUnbind,
+  deviceValidateEpassportApiKey,
   setDeviceLiveHooks,
 } from './src/devices.mjs';
 import { createDeviceSocketHub } from './src/device-socket.mjs';
@@ -612,6 +618,10 @@ async function route(req, res) {
   // Identity routes are stricter: only an Admin login session (website)
   // or a valid active panel device token may use them. The API key,
   // either password sent directly, and activation keys alone get 401.
+  // Sole exception: POST /api/nid/epassport also accepts the owner's
+  // EPASSPORT_API_KEY (x-api-key / Bearer) and per-device e-Passport
+  // API keys (gw_ep_…, attached to existing device records) for
+  // non-panel projects. Bookmarklet device-token flow is unchanged.
   const deviceToken = req.headers['x-device-token'];
   const identityPath = /^\/api\/(?:nid|brn)(?:\/|$)/.test(pathname);
   const familyCardPath = /^\/api\/family-card(?:\/|$)/.test(pathname);
@@ -624,7 +634,44 @@ async function route(req, res) {
     || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
   );
   if (identityPath) {
-    if (hasAdminSession(req)) {
+    if (method === 'POST' && pathname === '/api/nid/epassport'
+      && hasEpassportApiKey(req)) {
+      identityActor = `epassport-api-key:${clientIp(req)}`;
+    } else if (method === 'POST' && pathname === '/api/nid/epassport'
+      && epassportApiKeyCandidates(req)
+        .some((candidate) => candidate.startsWith('gw_ep_'))) {
+      // Per-device API key on an existing device record. Only gw_ep_
+      // candidates reach the device store, so Admin-session Bearer
+      // tokens and the panel device token are never treated as keys.
+      let keyCheck = null;
+      for (const candidate of epassportApiKeyCandidates(req)) {
+        if (!candidate.startsWith('gw_ep_')) continue;
+        keyCheck = await deviceValidateEpassportApiKey(candidate);
+        if (keyCheck.ok || keyCheck.code === 'store_unavailable') break;
+      }
+      if (keyCheck && keyCheck.ok) {
+        identityActor = `epassport-api-key:device:${keyCheck.device.id}`;
+      } else if (keyCheck && keyCheck.code === 'store_unavailable') {
+        sendJson(res, 503, keyCheck.payload, cors);
+        return;
+      } else if (keyCheck
+        && (keyCheck.code === 'device_off' || keyCheck.code === 'device_expired')) {
+        sendJson(res, 403, {
+          ok: false,
+          error: keyCheck.code === 'device_off'
+            ? 'This device is turned off.' : 'This device has expired.',
+          code: keyCheck.code,
+        }, cors);
+        return;
+      } else {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'Invalid e-Passport API key.',
+          code: 'api_key_invalid',
+        }, cors);
+        return;
+      }
+    } else if (hasAdminSession(req)) {
       identityActor = `admin:${clientIp(req)}`;
     } else {
       if (!deviceToken) {
@@ -1414,6 +1461,26 @@ async function route(req, res) {
       return;
     }
     const { status, payload } = await devicesAdminCreate(body);
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  // Per-device e-Passport API keys, attached to existing device
+  // records (same device ids). Create/regenerate returns the key once;
+  // list shows prefix/last4 + usage only; revoke clears the hash.
+  if (method === 'GET' && pathname === '/api/admin/epassport/api-keys') {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const { status, payload } = await devicesAdminListEpassportApiKeys();
+    sendJson(res, status, payload, cors);
+    return;
+  }
+  const adminDeviceApiKeyMatch = pathname.match(
+    /^\/api\/admin\/devices\/([^/]+)\/epassport-api-key$/);
+  if (adminDeviceApiKeyMatch && (method === 'POST' || method === 'DELETE')) {
+    if (!isAdminAuthenticated(req, url)) { adminUnauthorized(res, cors); return; }
+    const id = decodeURIComponent(adminDeviceApiKeyMatch[1]);
+    const { status, payload } = method === 'POST'
+      ? await devicesAdminCreateEpassportApiKey(id)
+      : await devicesAdminRevokeEpassportApiKey(id);
     sendJson(res, status, payload, cors);
     return;
   }
@@ -2575,8 +2642,9 @@ async function route(req, res) {
   }
   // e-Passport NID check: {nid, dob} or {nid, day, month, year}. Optional
   // x-epassport-key gate (panel check key, else EPASSPORT_CHECK_KEY);
-  // panel config + session state in MongoDB. Failures a fresh login
-  // can fix carry login_needed:true + sitekey for the panel login.
+  // panel config + session state in MongoDB. A valid EPASSPORT_API_KEY
+  // (identity guard above) is sufficient on its own. Failures a fresh
+  // login can fix carry login_needed:true + sitekey for the panel login.
   if (pathname === '/api/nid/epassport' && method === 'POST') {
     let body;
     try {
@@ -2588,6 +2656,7 @@ async function route(req, res) {
     }
     const { status, payload } = await epassportNidCheck(body, {
       checkKey: req.headers['x-epassport-key'],
+      apiKeyAuthorized: String(identityActor || '').startsWith('epassport-api-key:'),
     });
     sendJson(res, status, payload, cors);
     return;
@@ -2666,6 +2735,7 @@ async function route(req, res) {
       '/api/admin/epassport', '/api/admin/epassport/reset',
       '/api/admin/epassport/login', '/api/admin/epassport/credentials',
       '/api/admin/epassport/credentials/remove',
+      '/api/admin/epassport/api-keys',
       '/api/admin/incometax', '/api/admin/incometax/login',
       '/api/admin/incometax/otp', '/api/admin/incometax/otp/resend',
       '/api/admin/incometax/credentials', '/api/admin/incometax/seed',
@@ -2690,7 +2760,7 @@ async function route(req, res) {
       '/api/admin/dm', '/api/device/dm',
     ]);
     if (knownPaths.has(pathname)
-      || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind))?$/.test(pathname)
+      || /^\/api\/admin\/devices\/[^/]+(?:\/(?:regenerate|unbind|epassport-api-key))?$/.test(pathname)
       || /^\/api\/admin\/device-groups\/[^/]+(?:\/(?:members(?:\/[^/]+)?|(?:voice-)?messages(?:\/.+)?))?$/.test(pathname)
       || /^\/api\/device\/groups\/[^/]+(?:\/(?:voice-)?messages(?:\/.+)?)?$/.test(pathname)
       || /^\/api\/(?:admin|device)\/public\/messages(?:\/.+)?$/.test(pathname)
