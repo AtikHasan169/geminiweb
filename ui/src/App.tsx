@@ -17,6 +17,7 @@ import {
 import { LoginGate } from './components/LoginGate.tsx';
 import { MobileNavBar } from './components/MobileNavBar.tsx';
 import { PlaygroundView } from './components/PlaygroundView.tsx';
+import { IdentityCheckCard } from './components/IdentityCheckCard.tsx';
 import { TopBar } from './components/TopBar.tsx';
 
 // Non-default views load on demand so the first paint does not carry
@@ -254,7 +255,7 @@ const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
   admin: {
     title: 'Cookie Admin, Devices, e-Passport & Usage Limits',
     subtitle:
-      'Cookie store, activation-key devices, e-Passport NID config, and usage limits — all in MongoDB when configured',
+      'Cookie store, activation-key devices, e-Passport NID, BRN playground, and usage limits — all in MongoDB when configured',
   },
   deploy: {
     title: 'Railway Deployment',
@@ -273,6 +274,7 @@ type AdminSectionId =
   | 'cookies'
   | 'epassport'
   | 'incometax'
+  | 'brn-playground'
   | 'family-card'
   | 'devices'
   | 'device-groups'
@@ -283,6 +285,7 @@ const ADMIN_SECTION_IDS: AdminSectionId[] = [
   'cookies',
   'epassport',
   'incometax',
+  'brn-playground',
   'family-card',
   'devices',
   'device-groups',
@@ -1607,6 +1610,28 @@ for block in msg.content:
                   <IncometaxAdminCard
                     adminToken={adminToken}
                     onUnauthorized={handleUnauthorized}
+                  />
+                </Suspense>
+              </AdminSection>
+
+              <AdminSection
+                title="BRN Playground"
+                subtitle="BRN Search / eVerify / captcha methods"
+                badge="3 methods"
+                open={Boolean(openAdminSections['brn-playground'])}
+                onToggle={() => toggleAdminSection('brn-playground')}
+              >
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 shadow-sm dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
+                      Loading BRN Playground…
+                    </div>
+                  }
+                >
+                  <IdentityCheckCard
+                    adminToken={adminToken}
+                    locked={isIdentityLocked}
+                    initialMethod="brn-search"
                   />
                 </Suspense>
               </AdminSection>

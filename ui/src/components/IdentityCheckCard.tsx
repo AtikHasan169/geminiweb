@@ -1,11 +1,19 @@
 import { memo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, IdCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 
-type Method = 'nid-epassport' | 'nid-captcha' | 'brn' | 'mobile' | 'benefit';
+type Method =
+  | 'nid-epassport'
+  | 'nid-captcha'
+  | 'brn-search'
+  | 'brn-everify'
+  | 'brn-captcha'
+  | 'mobile'
+  | 'benefit';
 
 interface ApiError {
   message: string;
   code?: string;
+  stage?: string;
   status?: number;
 }
 
@@ -44,6 +52,7 @@ async function postJson(
     throw {
       message: typeof data.error === 'string' ? data.error : `Request failed (HTTP ${res.status}).`,
       code: typeof data.code === 'string' ? data.code : undefined,
+      stage: typeof data.stage === 'string' ? data.stage : undefined,
       status: res.status,
     } as ApiError;
   }
@@ -83,6 +92,7 @@ function ErrorBox({ error }: { error: ApiError }) {
       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
       <span className="whitespace-pre-wrap break-words">
         {error.message}
+        {error.stage && <> (stage: {error.stage})</>}
         {error.code === 'not_configured' && (
           <>
             {' '}
@@ -450,6 +460,236 @@ function CaptchaCheck({ kind, adminToken }: { kind: 'nid' | 'brn'; adminToken?: 
 
 
 
+// Shared rows for the two BDRIS BRN methods (Search direct JSON and
+// eVerify PDF OCR). Both return {record, result:{status,data}}; the
+// record keys differ slightly per method, blank rows are hidden.
+function brnRecordRows(data: Record<string, unknown>): Array<[string, string]> {
+  const record = (data.record && typeof data.record === 'object'
+    ? data.record : {}) as Record<string, unknown>;
+  return [
+    ['Method', str(data.method)],
+    ['Source', str(data.source)],
+    ['Name (Bangla)', str(record.nameBn)],
+    ['Name (English)', str(record.nameEn)],
+    ['Father (Bangla)', str(record.fatherNameBn)],
+    ['Father (English)', str(record.fatherNameEn)],
+    ['Mother (Bangla)', str(record.motherNameBn)],
+    ['Mother (English)', str(record.motherNameEn)],
+    ['Gender', str(record.gender)],
+    ['Date of birth', str(record.dateOfBirth)],
+    ['BRN', str(record.birthRegistrationNumber)],
+    ['Registration date', str(record.registrationDate)],
+    ['Issuance date', str(record.issuanceDate)],
+    ['Registration office', str(record.registrationOffice)],
+    ['Registration office (Bangla)', str(record.registrationOfficeBn)],
+    ['Office address', str(record.officeAddressEn)],
+    ['Office address (Bangla)', str(record.officeAddressBn)],
+    ['Phone', str(record.phone)],
+    ['Email', str(record.email)],
+    ['OCR', str(data.ocr)],
+    ['Attempts', data.attempts == null ? '' : str(data.attempts)],
+  ];
+}
+
+function brnResultTitle(data: Record<string, unknown>): string {
+  const result = (data.result ?? {}) as Record<string, unknown>;
+  const status = str(result.status) || (data.verified === true ? 'SUCCESS' : 'FAILED');
+  return `Status: ${status}${str(result.error) ? ` — ${str(result.error)}` : ''}`;
+}
+
+// BRN Search: bdris.gov.bd search-by-ubrn-and-dob. BRN + DOB only,
+// no English name, no mobile; the server OCRs the inline captcha
+// (fresh-page retry) and returns the direct JSON record.
+function BrnSearchCheck({ adminToken }: { adminToken?: string | null }) {
+  const [brn, setBrn] = useState('');
+  const [dob, setDob] = useState('');
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<Record<string, unknown> | null>(null);
+
+  async function handleCheck() {
+    if (running) return;
+    setError(null);
+    setData(null);
+    const cleanBrn = cleanIdentityNumber(brn);
+    if (!/^\d{17}$/.test(cleanBrn)) {
+      setError({ message: 'BRN number must be 17 digits.' });
+      return;
+    }
+    if (!parseDob(dob)) {
+      setError({ message: 'Date of birth must be DD/MM/YYYY.' });
+      return;
+    }
+    setRunning(true);
+    try {
+      setData(await postJson('/api/brn/search', { brn: cleanBrn, dob: dobIso(dob) }, adminToken));
+    } catch (err) {
+      setError(err as ApiError);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+        Best method: BRN + date of birth only. The server reads the BDRIS
+        captcha itself and returns the direct JSON record — no name or mobile needed.
+      </p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor="identity-brn-search-number" className={labelClass}>BRN number</label>
+          <input id="identity-brn-search-number" type="text" inputMode="numeric" autoComplete="off"
+            value={brn} onChange={(e) => setBrn(e.target.value)} placeholder="17 digits" className={inputClass} />
+        </div>
+        <div>
+          <label htmlFor="identity-brn-search-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
+          <input id="identity-brn-search-dob" type="text" inputMode="numeric" autoComplete="off"
+            value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} />
+        </div>
+      </div>
+      <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
+        <ShieldCheck className="h-3.5 w-3.5" />
+        {running ? 'Searching BDRIS…' : 'Check BRN (Search)'}
+      </button>
+      {running && (
+        <p aria-live="polite" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+          Opening BDRIS session, reading captcha, searching…
+        </p>
+      )}
+      {error && <ErrorBox error={error} />}
+      {data && (
+        <ResultPanel ok={data.verified === true} title={brnResultTitle(data)}
+          rows={brnRecordRows(data)} raw={data} />
+      )}
+    </div>
+  );
+}
+
+// BRN eVerify: everify.bdris.gov.bd verification. Needs BRN + DOB +
+// English name + mobile; the server solves the ALTCHA proof of work,
+// receives the PDF report and OCRs it into the same record shape.
+function BrnEverifyCheck({ adminToken }: { adminToken?: string | null }) {
+  const [recordType, setRecordType] = useState<'BIRTH' | 'DEATH'>('BIRTH');
+  const [brn, setBrn] = useState('');
+  const [dob, setDob] = useState('');
+  const [nameEn, setNameEn] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [includePdf, setIncludePdf] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<Record<string, unknown> | null>(null);
+
+  async function handleCheck() {
+    if (running) return;
+    setError(null);
+    setData(null);
+    const cleanBrn = cleanIdentityNumber(brn);
+    if (!/^\d{17}$/.test(cleanBrn)) {
+      setError({ message: 'BRN number must be 17 digits.' });
+      return;
+    }
+    if (!parseDob(dob)) {
+      setError({ message: 'Date of birth must be DD/MM/YYYY.' });
+      return;
+    }
+    if (!/^[A-Za-z][A-Za-z .'-]*$/.test(nameEn.trim())) {
+      setError({ message: 'English name is required (letters only, as in the BRN).' });
+      return;
+    }
+    const cleanMobile = cleanIdentityNumber(mobile);
+    if (!/^01[3-9]\d{8}$/.test(cleanMobile)) {
+      setError({ message: 'Mobile number must be 11 digits starting 01.' });
+      return;
+    }
+    setRunning(true);
+    try {
+      setData(await postJson('/api/brn/verify', {
+        method: 'everify',
+        recordType,
+        brn: cleanBrn,
+        dob: dobIso(dob),
+        name_en: nameEn.trim(),
+        mobile: cleanMobile,
+        include_pdf: includePdf,
+      }, adminToken));
+    } catch (err) {
+      setError(err as ApiError);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const pdfBase64 = str(data?.pdf_base64);
+  const raw = pdfBase64 && data
+    ? { ...data, pdf_base64: '<base64 PDF shown as download above>' }
+    : data;
+  return (
+    <div className="space-y-3">
+      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+        eVerify method: BRN + date of birth + English name + mobile. The
+        server solves the ALTCHA captcha, gets the PDF report and OCRs it.
+      </p>
+      <div className="flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-1 dark:border-slate-800 dark:bg-[#070B12] w-fit">
+        {(['BIRTH', 'DEATH'] as const).map((t) => (
+          <button key={t} type="button" aria-pressed={recordType === t} onClick={() => setRecordType(t)}
+            className={`min-h-[38px] rounded-md px-3 py-1.5 text-xs font-semibold ${recordType === t ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-[#1A2334] dark:text-white dark:ring-slate-700' : 'text-slate-600 dark:text-slate-400'}`}>
+            {t === 'BIRTH' ? 'Birth' : 'Death'}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor="identity-brn-everify-number" className={labelClass}>BRN number</label>
+          <input id="identity-brn-everify-number" type="text" inputMode="numeric" autoComplete="off"
+            value={brn} onChange={(e) => setBrn(e.target.value)} placeholder="17 digits" className={inputClass} />
+        </div>
+        <div>
+          <label htmlFor="identity-brn-everify-dob" className={labelClass}>Date of birth (DD/MM/YYYY)</label>
+          <input id="identity-brn-everify-dob" type="text" inputMode="numeric" autoComplete="off"
+            value={dob} onChange={(e) => setDob(e.target.value)} placeholder="DD/MM/YYYY" className={inputClass} />
+        </div>
+        <div>
+          <label htmlFor="identity-brn-everify-name" className={labelClass}>Name (English, as in BRN)</label>
+          <input id="identity-brn-everify-name" type="text" autoComplete="off"
+            value={nameEn} onChange={(e) => setNameEn(e.target.value)} placeholder="MD SAMPLE NAME"
+            className={`${inputClass} font-sans`} />
+        </div>
+        <div>
+          <label htmlFor="identity-brn-everify-mobile" className={labelClass}>Mobile number</label>
+          <input id="identity-brn-everify-mobile" type="text" inputMode="numeric" autoComplete="off"
+            value={mobile} onChange={(e) => setMobile(e.target.value)} placeholder="01XXXXXXXXX" className={inputClass} />
+        </div>
+      </div>
+      <label className="flex min-h-[44px] cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+        <input type="checkbox" checked={includePdf} onChange={(e) => setIncludePdf(e.target.checked)}
+          className="h-4 w-4 accent-emerald-700" />
+        Include PDF report (download after check)
+      </label>
+      <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
+        <ShieldCheck className="h-3.5 w-3.5" />
+        {running ? 'Verifying on eVerify…' : 'Check BRN (eVerify)'}
+      </button>
+      {running && (
+        <p aria-live="polite" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+          Solving ALTCHA, verifying, OCR reading the PDF report…
+        </p>
+      )}
+      {error && <ErrorBox error={error} />}
+      {data && (
+        <div className="space-y-3">
+          {pdfBase64 && (
+            <a className={primaryBtnClass} href={`data:application/pdf;base64,${pdfBase64}`}
+              download="bdris-verification.pdf">Download PDF report</a>
+          )}
+          <ResultPanel ok={data.verified === true} title={brnResultTitle(data)}
+            rows={brnRecordRows(data)} raw={raw} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MobileBelongsCheck({ adminToken }: { adminToken?: string | null }) {
   const [nid, setNid] = useState('');
   const [dob, setDob] = useState('');
@@ -599,7 +839,9 @@ function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
 const METHODS: Array<{ id: Method; label: string }> = [
   { id: 'nid-epassport', label: 'NID (e-Passport)' },
   { id: 'nid-captcha', label: 'NID (captcha)' },
-  { id: 'brn', label: 'BRN (captcha)' },
+  { id: 'brn-search', label: 'BRN (Search)' },
+  { id: 'brn-everify', label: 'BRN (eVerify)' },
+  { id: 'brn-captcha', label: 'BRN (captcha)' },
   { id: 'mobile', label: 'Number Belongs To' },
   { id: 'benefit', label: 'FC Bhata Benefit' },
 ];
@@ -610,11 +852,13 @@ const METHODS: Array<{ id: Method; label: string }> = [
 export const IdentityCheckCard = memo(function IdentityCheckCard({
   adminToken,
   locked,
+  initialMethod = 'nid-epassport',
 }: {
   adminToken?: string | null;
   locked: boolean;
+  initialMethod?: Method;
 }) {
-  const [method, setMethod] = useState<Method>('nid-epassport');
+  const [method, setMethod] = useState<Method>(initialMethod);
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#0D1320]">
       <div className={`${locked ? 'mb-2.5' : 'mb-3'} flex flex-wrap items-start justify-between gap-3`}>
@@ -625,7 +869,7 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Identity Check</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              NID, BRN, number belongs-to, or FC Bhata benefit.
+              NID, BRN (Search / eVerify / captcha), number belongs-to, or FC Bhata benefit.
             </p>
           </div>
         </div>
@@ -662,7 +906,9 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
         <>
           {method === 'nid-epassport' && <EpassportNidCheck adminToken={adminToken} />}
           {method === 'nid-captcha' && <CaptchaCheck kind="nid" adminToken={adminToken} />}
-          {method === 'brn' && <CaptchaCheck kind="brn" adminToken={adminToken} />}
+          {method === 'brn-search' && <BrnSearchCheck adminToken={adminToken} />}
+          {method === 'brn-everify' && <BrnEverifyCheck adminToken={adminToken} />}
+          {method === 'brn-captcha' && <CaptchaCheck kind="brn" adminToken={adminToken} />}
           {method === 'mobile' && <MobileBelongsCheck adminToken={adminToken} />}
           {method === 'benefit' && <BenefitCheck adminToken={adminToken} />}
         </>

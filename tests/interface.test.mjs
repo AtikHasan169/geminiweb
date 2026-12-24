@@ -188,14 +188,32 @@ test('playground output shows clean answer, raw collapsed', () => {
   assert.equal(pg.match(/onClick=\{\(\) => void handleSendRequest\(\)\}/g).length, 1);
 });
 
-test('playground Identity Check: NID e-Passport, NID captcha, BRN captcha', () => {
+test('playground Identity Check: NID e-Passport/captcha, BRN Search/eVerify/captcha', () => {
   const pg = read('ui', 'src', 'components', 'PlaygroundView.tsx');
   assert.match(pg, /IdentityCheckCard/);
   const card = read('ui', 'src', 'components', 'IdentityCheckCard.tsx');
   assert.match(card, /Identity Check/);
   assert.match(card, /NID \(e-Passport\)/);
   assert.match(card, /NID \(captcha\)/);
+  assert.match(card, /BRN \(Search\)/);
+  assert.match(card, /BRN \(eVerify\)/);
   assert.match(card, /BRN \(captcha\)/);
+  // BRN Search: BRN+DOB only to /api/brn/search.
+  assert.match(card, /\/api\/brn\/search/);
+  assert.match(card, /Best method: BRN \+ date of birth only/);
+  // BRN eVerify: method everify + name/mobile, optional PDF download.
+  assert.match(card, /\/api\/brn\/verify/);
+  assert.match(card, /method: 'everify'/);
+  assert.match(card, /name_en: nameEn\.trim\(\)/);
+  assert.match(card, /include_pdf: includePdf/);
+  assert.match(card, /Download PDF report/);
+  // Both render the shared record rows + exact stage on error.
+  assert.match(card, /function brnRecordRows/);
+  assert.match(card, /record\.registrationOfficeBn/);
+  assert.match(card, /error\.stage/);
+  // Admin BRN Playground opens this same card on BRN Search.
+  assert.match(read('ui', 'src', 'App.tsx'), /title="BRN Playground"/);
+  assert.match(read('ui', 'src', 'App.tsx'), /initialMethod="brn-search"/);
   assert.match(card, /Number Belongs To/);
   assert.match(card, /FC Bhata Benefit/);
   assert.match(card, /\/api\/nid\/mobile/);

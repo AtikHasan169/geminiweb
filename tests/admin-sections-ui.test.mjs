@@ -30,6 +30,7 @@ test('section code/data load only while expanded; shrink unmounts', () => {
     'Google Session Cookies',
     'e-Passport NID',
     'Income Tax (Number Belongs To)',
+    'BRN Playground',
     'Family Card Saved Families',
     'Devices',
     'Device Groups & Voice',
@@ -59,4 +60,12 @@ test('sliding-token rotation cannot retrigger the auth bootstrap loop', () => {
   // Exactly two auth/status call sites: bootstrap once + throttled
   // 401 re-check. No polling interval may call it.
   assert.equal((app.match(/fetch\('\/api\/auth\/status'/g) || []).length, 2);
+});
+
+test('BRN Playground admin section opens on BRN Search', () => {
+  assert.match(app, /'brn-playground'/);
+  assert.match(app, /title="BRN Playground"/);
+  assert.match(app, /subtitle="BRN Search \/ eVerify \/ captcha methods"/);
+  assert.match(app, /initialMethod="brn-search"/);
+  assert.match(app, /locked=\{isIdentityLocked\}/);
 });

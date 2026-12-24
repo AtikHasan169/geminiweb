@@ -285,7 +285,14 @@ for block in msg.content:
           <p>
             Identity (Admin session or active panel device token only, never the
             API key alone): <code className="font-mono">POST /api/nid/start|guess|validate</code>,{' '}
-            <code className="font-mono">POST /api/brn/start|guess|validate</code>,{' '}
+            BRN methods — Search <code className="font-mono">POST /api/brn/search</code>{' '}
+            with <code className="font-mono">{'{"brn","dob"}'}</code> (best, direct JSON),
+            eVerify <code className="font-mono">POST /api/brn/verify</code>{' '}
+            with <code className="font-mono">{'{"method":"everify","brn","dob","name_en","mobile"}'}</code>{' '}
+            (or <code className="font-mono">{'{"method":"search"}'}</code> for Search),
+            captcha <code className="font-mono">POST /api/brn/start|guess|validate</code> —{' '}
+            all three are visible in Admin → BRN Playground and in the Playground
+            Identity Check card,{' '}
             <code className="font-mono">POST /api/nid/epassport</code> and the
             number-belongs-to check <code className="font-mono">POST /api/nid/mobile</code>{' '}
             with <code className="font-mono">{'{"nid","dob","mobile"}'}</code>, and the
