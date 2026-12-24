@@ -30,7 +30,8 @@ const KNOWN_PATHS = [
   '/v1/messages', '/v1/messages/count_tokens', '/v1beta/models',
   '/gemini/v1beta/models', '/api/nid/health', '/api/brn/health',
   '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
-  '/api/nid/validate', '/api/brn/validate', '/api/nid/epassport',
+  '/api/nid/validate', '/api/brn/validate', '/api/brn/verify',
+  '/api/nid/epassport',
   '/api/nid/epassport/session', '/api/nid/epassport/login',
   '/api/nid/mobile', '/api/nid/benefit', '/api/device/activate', '/api/device/status',
   '/api/device/event', '/api/device/heartbeat', '/api/device/socket',
@@ -83,6 +84,9 @@ const ROUTER_SNIPPETS = [
   "pathname === '/api/brn/guess'",
   "pathname === '/api/nid/validate'",
   "pathname === '/api/brn/validate'",
+  // BDRIS e-Verify (ALTCHA + PDF OCR) sits beside the legacy flow.
+  "pathname === '/api/brn/verify'",
+  'bdrisVerify(body)',
   "pathname === '/api/nid/epassport'",
   // Panel saved-credentials session/login stays, rate limited per actor.
   "pathname === '/api/nid/epassport/session'",
@@ -238,7 +242,7 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     for (const pathname of [
       '/api/nid/mobile', '/api/nid/benefit', '/api/nid/epassport',
       '/api/nid/start', '/api/brn/start',
-      '/api/nid/validate', '/api/brn/validate',
+      '/api/nid/validate', '/api/brn/validate', '/api/brn/verify',
     ]) {
       const anon = await call('POST', pathname, { body: {} });
       assert.equal(anon.status, 401, `${pathname} anonymous`);
@@ -284,6 +288,13 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     assert.equal(mobile.status, 400, 'number-belongs-to route exists past the guard');
     const benefit = await call('POST', '/api/nid/benefit', { headers: adminHeaders, body: {} });
     assert.equal(benefit.status, 400, 'benefit route exists past the guard');
+    // BDRIS e-Verify past the guard: validation error, not 401/404;
+    // wrong method past the guard is 405.
+    const bdris = await call('POST', '/api/brn/verify', { headers: adminHeaders, body: {} });
+    assert.equal(bdris.status, 400, 'bdris verify route exists past the guard');
+    assert.equal(bdris.json.code, 'bad_request');
+    assert.equal(
+      (await call('GET', '/api/brn/verify', { headers: adminHeaders })).status, 405);
 
     // Panel e-Passport session/login past the guard (no MongoDB in
     // this server): exact not_configured contract, username/password
