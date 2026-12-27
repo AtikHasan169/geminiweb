@@ -81,6 +81,7 @@ import {
   epassportAdminSaveCredentials,
   epassportAdminSave,
   epassportAdminStatus,
+  epassportBrnCheck,
   epassportNidCheck,
   epassportPanelLogin,
   epassportPanelSession,
@@ -585,7 +586,7 @@ const VOICE_READ_LIMIT = createRateLimiter({ limit: 240, windowMs: 60_000 });
 function identityLimitBucket(pathname) {
   if (pathname === '/api/nid/mobile') return 'mobile';
   if (pathname === '/api/nid/benefit') return 'benefit';
-  if (pathname === '/api/nid/epassport') return 'epassport';
+  if (pathname === '/api/nid/epassport' || pathname === '/api/brn/epassport') return 'epassport';
   if (pathname === '/api/brn/verify' || pathname === '/api/brn/search') return 'brn_verify';
   if (pathname.endsWith('/start')) return 'start';
   if (pathname.endsWith('/guess')) return 'guess';
@@ -627,7 +628,8 @@ async function route(req, res) {
   // Identity routes are stricter: only an Admin login session (website)
   // or a valid active panel device token may use them. The API key,
   // either password sent directly, and activation keys alone get 401.
-  // Sole exception: POST /api/nid/epassport also accepts the owner's
+  // Sole exception: POST /api/nid/epassport and POST /api/brn/epassport
+  // also accept the owner's
   // EPASSPORT_API_KEY (x-api-key / Bearer) and per-device e-Passport
   // API keys (gw_ep_…, attached to existing device records) for
   // non-panel projects. Bookmarklet device-token flow is unchanged.
@@ -643,10 +645,12 @@ async function route(req, res) {
     || /^\/(?:gemini\/)?v1beta\/models\/.+/.test(pathname)
   );
   if (identityPath) {
-    if (method === 'POST' && pathname === '/api/nid/epassport'
+    if (method === 'POST'
+      && (pathname === '/api/nid/epassport' || pathname === '/api/brn/epassport')
       && hasEpassportApiKey(req)) {
       identityActor = `epassport-api-key:${clientIp(req)}`;
-    } else if (method === 'POST' && pathname === '/api/nid/epassport'
+    } else if (method === 'POST'
+      && (pathname === '/api/nid/epassport' || pathname === '/api/brn/epassport')
       && epassportApiKeyCandidates(req)
         .some((candidate) => candidate.startsWith('gw_ep_'))) {
       // Per-device API key on an existing device record. Only gw_ep_
@@ -2649,12 +2653,15 @@ async function route(req, res) {
     sendJson(res, status, payload, cors);
     return;
   }
-  // e-Passport NID check: {nid, dob} or {nid, day, month, year}. Optional
+  // e-Passport NID check: {nid, dob} or {nid, day, month, year};
+  // BRN twin POST /api/brn/epassport: {brn, dob} (17 digits starting
+  // with the DOB year). Optional
   // x-epassport-key gate (panel check key, else EPASSPORT_CHECK_KEY);
   // panel config + session state in MongoDB. A valid EPASSPORT_API_KEY
   // (identity guard above) is sufficient on its own. Failures a fresh
   // login can fix carry login_needed:true + sitekey for the panel login.
-  if (pathname === '/api/nid/epassport' && method === 'POST') {
+  if ((pathname === '/api/nid/epassport' || pathname === '/api/brn/epassport')
+    && method === 'POST') {
     let body;
     try {
       body = await readJson();
@@ -2663,7 +2670,9 @@ async function route(req, res) {
       sendJson(res, status, { ok: false, error: 'Invalid JSON body.', code: 'bad_request' }, cors);
       return;
     }
-    const { status, payload } = await epassportNidCheck(body, {
+    const checkFn = pathname === '/api/brn/epassport'
+      ? epassportBrnCheck : epassportNidCheck;
+    const { status, payload } = await checkFn(body, {
       checkKey: req.headers['x-epassport-key'],
       apiKeyAuthorized: String(identityActor || '').startsWith('epassport-api-key:'),
     });
@@ -2822,7 +2831,7 @@ async function route(req, res) {
       '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
       '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
       '/api/brn/search/start', '/api/brn/search/guess', '/api/brn/search/submit',
-      '/api/nid/epassport',
+      '/api/nid/epassport', '/api/brn/epassport',
       '/api/nid/epassport/session', '/api/nid/epassport/login',
       '/api/nid/mobile', '/api/nid/benefit',
       '/api/device/activate', '/api/device/status', '/api/device/event',

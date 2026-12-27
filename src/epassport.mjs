@@ -194,6 +194,30 @@ export function parseEpassportInput(body) {
   return { nid: rawNid, dob };
 }
 
+// BRN (portal BRC) input: {brn, dob} or {brn, day, month, year}.
+// Exactly 17 digits, and the first four must be the DOB birth year
+// (same identity rule as the Family Card panel): a mismatch stops
+// before any queue/portal work.
+export function parseEpassportBrnInput(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw codedError(400, 'bad_request', 'Request body must be a JSON object with brn and dob.');
+  }
+  const rawBrn = (typeof body.brn === 'string' || typeof body.brn === 'number')
+    ? normalizeBanglaDigits(body.brn).replace(/\s+/g, '')
+    : '';
+  if (!/^\d{17}$/.test(rawBrn)) {
+    throw codedError(400, 'bad_request', 'BRN must be 17 digits.');
+  }
+  const dob = parseDob(body);
+  if (!dob) {
+    throw codedError(400, 'bad_request', 'Date of birth must be a real date (DD/MM/YYYY, DD-MM-YYYY or YYYY-MM-DD, or day/month/year).');
+  }
+  if (rawBrn.slice(0, 4) !== dob.slice(0, 4)) {
+    throw codedError(400, 'bad_request', 'BRN must start with the date-of-birth year.');
+  }
+  return { brn: rawBrn, dob };
+}
+
 export function normalizePhone(phone) {
   let digits = String(phone || '').replace(/\D/g, '');
   if (digits.startsWith('00880')) digits = digits.slice(2);
@@ -876,7 +900,7 @@ async function buildPersonalPayload(fetchImpl, token, dobIso, phone) {
 
 // Save + check on one draft. Throws a draftUnusable-coded error when the
 // draft itself is the problem, so the caller may recreate it once.
-async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) {
+async function saveAndCheckDraft(fetchImpl, token, draftId, idNumber, dobIso, phone, kind = 'nid') {
   const payload = await buildPersonalPayload(fetchImpl, token, dobIso, phone);
   const saved = await callPortal(
     fetchImpl,
@@ -896,7 +920,7 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
   const checked = await callPortal(
     fetchImpl,
     'GET',
-    `${API}/registrations/${encodeURIComponent(String(draftId))}/nid?NID=${encodeURIComponent(nid)}`,
+    `${API}/registrations/${encodeURIComponent(String(draftId))}/${kind === 'brc' ? 'brc' : 'nid'}?${kind === 'brc' ? 'BRC' : 'NID'}=${encodeURIComponent(idNumber)}`,
     token,
   );
   throwIfPortalAuth(checked.status);
@@ -905,9 +929,9 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
     || content.checkStatus === null || content.checkStatus === undefined
     || String(content.checkStatus).trim() === '') {
     if (isDraftUnusable(checked.status, checked.body)) {
-      throw draftUnusableError('NID check', checked.status);
+      throw draftUnusableError(kind === 'brc' ? 'BRN check' : 'NID check', checked.status);
     }
-    throw upstreamFailure('NID check', checked.status);
+    throw upstreamFailure(kind === 'brc' ? 'BRN check' : 'NID check', checked.status);
   }
   const result = {
     status: content.checkStatus,
@@ -916,6 +940,8 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone) 
     motherFullName: content.motherFullName ?? null,
     dateOfBirth: content.dateOfBirth ?? null,
     placeOfBirth: content.placeOfBirth ?? null,
+    // BRC only: the bookmarklet NID result shape stays byte-identical.
+    ...(kind === 'brc' ? { checkType: 'BRC' } : {}),
   };
   const passed = String(content.checkStatus).trim().toUpperCase() === 'PASSED';
   return { status: 200, payload: { ok: passed, result } };
@@ -982,12 +1008,12 @@ async function createCheckDraft(fetchImpl, token, persistDraftId, knownDrafts = 
 // draft with no create. Only when that draft has become unusable is it
 // (and only it) deleted and replaced, with the check retried once on
 // the fresh draft.
-async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) {
+async function runPortalCheck(fetchImpl, token, idNumber, dobIso, phone, draftStore, kind = 'nid') {
   const reconciled = await reconcileCheckDrafts(fetchImpl, token, draftStore);
   const storedId = reconciled.draftId;
   if (storedId) {
     try {
-      return await saveAndCheckDraft(fetchImpl, token, storedId, nid, dobIso, phone);
+      return await saveAndCheckDraft(fetchImpl, token, storedId, idNumber, dobIso, phone, kind);
     } catch (err) {
       if (!err || !err.draftUnusable) throw err;
       // fall through to recreate-once below
@@ -1001,12 +1027,12 @@ async function runPortalCheck(fetchImpl, token, nid, dobIso, phone, draftStore) 
     }
     await draftStore.persist('');
     const draftId = await createCheckDraft(fetchImpl, token, draftStore.persist);
-    return saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone);
+    return saveAndCheckDraft(fetchImpl, token, draftId, idNumber, dobIso, phone, kind);
   }
   const draftId = await createCheckDraft(
     fetchImpl, token, draftStore.persist, reconciled.drafts,
   );
-  return saveAndCheckDraft(fetchImpl, token, draftId, nid, dobIso, phone);
+  return saveAndCheckDraft(fetchImpl, token, draftId, idNumber, dobIso, phone, kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,6 +1086,9 @@ function enqueueCheck(task, options = { bounded: false }) {
 }
 
 function checkKeyGate(requiredKey, options) {
+  // A valid EPASSPORT_API_KEY was already verified by the server's
+  // identity guard; it is sufficient without x-epassport-key.
+  if (options.apiKeyAuthorized) return null;
   if (!requiredKey) return null;
   const givenRaw = options.checkKey ?? options.header
     ?? (options.headers ? options.headers['x-epassport-key'] : undefined);
@@ -1428,7 +1457,12 @@ async function exchangeForAccessToken({
   return alreadyLeased ? run(true) : withStateLease(store, run);
 }
 
-export async function epassportNidCheck(body, options = {}) {
+// kind 'nid' is the bookmarklet contract (POST /api/nid/epassport);
+// kind 'brc' is POST /api/brn/epassport. Same queue, draft, session
+// and personal-information save; only the input field, validation
+// and the final check call differ.
+async function epassportCheck(body, options, kind) {
+  const parseInput = kind === 'brc' ? parseEpassportBrnInput : parseEpassportInput;
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
   const mongoUri = mongoUriFromEnv(env);
@@ -1440,7 +1474,7 @@ export async function epassportNidCheck(body, options = {}) {
     const gate = checkKeyGate(envString(env, 'EPASSPORT_CHECK_KEY'), options);
     if (gate) return gate;
     try {
-      parseEpassportInput(body);
+      parseInput(body);
     } catch (err) {
       return errorPayload(err.status || 400, err.code || 'bad_request', err.message);
     }
@@ -1478,7 +1512,7 @@ export async function epassportNidCheck(body, options = {}) {
 
       let input;
       try {
-        input = parseEpassportInput(body);
+        input = parseInput(body);
       } catch (err) {
         return errorPayload(err.status || 400, err.code || 'bad_request', err.message);
       }
@@ -1554,7 +1588,7 @@ export async function epassportNidCheck(body, options = {}) {
       };
       try {
         return await runPortalCheck(
-          fetchImpl, accessToken, input.nid, input.dob, phone, draftStore,
+          fetchImpl, accessToken, input.nid || input.brn, input.dob, phone, draftStore, kind,
         );
       } catch (err) {
         if (!err || !err.portalAuth) throw err;
@@ -1584,7 +1618,7 @@ export async function epassportNidCheck(body, options = {}) {
         draftStore.id = cache.state.value.check_draft_id || draftStore.id;
         try {
           return await runPortalCheck(
-            fetchImpl, retryToken, input.nid, input.dob, phone, draftStore,
+            fetchImpl, retryToken, input.nid || input.brn, input.dob, phone, draftStore, kind,
           );
         } catch (retryErr) {
           if (retryErr && retryErr.portalAuth) {
@@ -1626,6 +1660,14 @@ export async function epassportNidCheck(body, options = {}) {
     };
   }
   return queued;
+}
+
+export async function epassportNidCheck(body, options = {}) {
+  return epassportCheck(body, options, 'nid');
+}
+
+export async function epassportBrnCheck(body, options = {}) {
+  return epassportCheck(body, options, 'brc');
 }
 
 // ---------------------------------------------------------------------------

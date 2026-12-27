@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, IdCard, Lock, RefreshCw, ShieldCheck } from 
 
 type Method =
   | 'nid-epassport'
+  | 'brn-epassport'
   | 'nid-captcha'
   | 'brn-search'
   | 'brn-everify'
@@ -171,7 +172,14 @@ function str(value: unknown): string {
   return value === null || value === undefined ? '' : String(value);
 }
 
-function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
+function EpassportCheck({
+  adminToken,
+  kind = 'nid',
+}: {
+  adminToken?: string | null;
+  kind?: 'nid' | 'brn';
+}) {
+  const isBrn = kind === 'brn';
   const [nid, setNid] = useState('');
   const [dob, setDob] = useState('');
   const [running, setRunning] = useState(false);
@@ -183,17 +191,32 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
     setError(null);
     setData(null);
     const cleanNid = cleanIdentityNumber(nid);
-    if (!/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanNid)) {
-      setError({ message: 'NID number must be 10, 12, 13 or 17 digits.' });
+    if (isBrn ? !/^\d{17}$/.test(cleanNid) : !/^(?:\d{10}|\d{12}|\d{13}|\d{17})$/.test(cleanNid)) {
+      setError({
+        message: isBrn
+          ? 'BRN number must be 17 digits.'
+          : 'NID number must be 10, 12, 13 or 17 digits.',
+      });
       return;
     }
-    if (!parseDob(dob)) {
+    const parsedDob = parseDob(dob);
+    if (!parsedDob) {
       setError({ message: 'Date of birth must be DD/MM/YYYY.' });
+      return;
+    }
+    if (isBrn && cleanNid.slice(0, 4) !== String(parsedDob.year)) {
+      setError({ message: 'BRN must start with the date-of-birth year.' });
       return;
     }
     setRunning(true);
     try {
-      setData(await postJson('/api/nid/epassport', { nid: cleanNid, dob: dob.trim() }, adminToken));
+      setData(
+        await postJson(
+          isBrn ? '/api/brn/epassport' : '/api/nid/epassport',
+          isBrn ? { brn: cleanNid, dob: dob.trim() } : { nid: cleanNid, dob: dob.trim() },
+          adminToken,
+        ),
+      );
     } catch (err) {
       setError(err as ApiError);
     } finally {
@@ -206,26 +229,26 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
-          <label htmlFor="identity-nid-epassport-number" className={labelClass}>
-            NID number
+          <label htmlFor={`identity-${kind}-epassport-number`} className={labelClass}>
+            {isBrn ? 'BRN number' : 'NID number'}
           </label>
           <input
-            id="identity-nid-epassport-number"
+            id={`identity-${kind}-epassport-number`}
             type="text"
             inputMode="numeric"
             autoComplete="off"
             value={nid}
             onChange={(e) => setNid(e.target.value)}
-            placeholder="10, 12, 13 or 17 digits"
+            placeholder={isBrn ? '17 digits' : '10, 12, 13 or 17 digits'}
             className={inputClass}
           />
         </div>
         <div>
-          <label htmlFor="identity-nid-epassport-dob" className={labelClass}>
+          <label htmlFor={`identity-${kind}-epassport-dob`} className={labelClass}>
             Date of birth (DD/MM/YYYY)
           </label>
           <input
-            id="identity-nid-epassport-dob"
+            id={`identity-${kind}-epassport-dob`}
             type="text"
             inputMode="numeric"
             autoComplete="off"
@@ -238,7 +261,7 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
       </div>
       <button type="button" onClick={() => void handleCheck()} disabled={running} className={primaryBtnClass}>
         <ShieldCheck className="h-3.5 w-3.5" />
-        {running ? 'Checking…' : 'Check NID (e-Passport)'}
+        {running ? 'Checking…' : isBrn ? 'Check BRN (e-Passport)' : 'Check NID (e-Passport)'}
       </button>
       {error && <ErrorBox error={error} />}
       {data && (
@@ -246,6 +269,7 @@ function EpassportNidCheck({ adminToken }: { adminToken?: string | null }) {
           ok={data.ok === true}
           title={`Status: ${str(result.status) || '—'}`}
           rows={[
+            ...(isBrn ? [['Check type', str(result.checkType)] as [string, string]] : []),
             ['Name', str(result.fullName)],
             ['Father', str(result.fatherFullName)],
             ['Mother', str(result.motherFullName)],
@@ -953,6 +977,7 @@ function BenefitCheck({ adminToken }: { adminToken?: string | null }) {
 
 const METHODS: Array<{ id: Method; label: string }> = [
   { id: 'nid-epassport', label: 'NID (e-Passport)' },
+  { id: 'brn-epassport', label: 'BRN (e-Passport)' },
   { id: 'nid-captcha', label: 'NID (captcha)' },
   { id: 'brn-search', label: 'BRN (Search)' },
   { id: 'brn-everify', label: 'BRN (eVerify)' },
@@ -984,7 +1009,7 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Identity Check</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              NID, BRN (Search / eVerify / captcha), number belongs-to, or FC Bhata benefit.
+              NID, BRN (e-Passport / Search / eVerify / captcha), number belongs-to, or FC Bhata benefit.
             </p>
           </div>
         </div>
@@ -1019,7 +1044,8 @@ export const IdentityCheckCard = memo(function IdentityCheckCard({
         </div>
       ) : (
         <>
-          {method === 'nid-epassport' && <EpassportNidCheck adminToken={adminToken} />}
+          {method === 'nid-epassport' && <EpassportCheck adminToken={adminToken} />}
+          {method === 'brn-epassport' && <EpassportCheck adminToken={adminToken} kind="brn" />}
           {method === 'nid-captcha' && <CaptchaCheck kind="nid" adminToken={adminToken} />}
           {method === 'brn-search' && <BrnSearchCheck adminToken={adminToken} />}
           {method === 'brn-everify' && <BrnEverifyCheck adminToken={adminToken} />}

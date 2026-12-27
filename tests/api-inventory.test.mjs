@@ -32,7 +32,7 @@ const KNOWN_PATHS = [
   '/api/nid/start', '/api/brn/start', '/api/nid/guess', '/api/brn/guess',
   '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
   '/api/brn/search/start', '/api/brn/search/guess', '/api/brn/search/submit',
-  '/api/nid/epassport',
+  '/api/nid/epassport', '/api/brn/epassport',
   '/api/nid/epassport/session', '/api/nid/epassport/login',
   '/api/nid/mobile', '/api/nid/benefit', '/api/device/activate', '/api/device/status',
   '/api/device/event', '/api/device/heartbeat', '/api/device/socket',
@@ -97,6 +97,8 @@ const ROUTER_SNIPPETS = [
   'bdrisSearchGuess(body)',
   'bdrisSearchSubmit(body)',
   "pathname === '/api/nid/epassport'",
+  "pathname === '/api/brn/epassport'",
+  'epassportBrnCheck',
   // Panel saved-credentials session/login stays, rate limited per actor.
   "pathname === '/api/nid/epassport/session'",
   "pathname === '/api/nid/epassport/login'",
@@ -107,7 +109,7 @@ const ROUTER_SNIPPETS = [
   // Number-belongs-to check stays.
   "pathname === '/api/nid/mobile'",
   'mobileNidCheck(body)',
-  'epassportNidCheck(body',
+  'epassportNidCheck',
   "pathname === '/api/device/socket'",
   'deviceSocketHub.handleUpgrade(req, socket, head)',
   "pathname === '/api/ai/socket'",
@@ -249,7 +251,7 @@ test('live guards: existing APIs answer with the same auth shapes', async () => 
     // Identity routes (incl. number-belongs-to + e-Passport + BRN):
     // API key alone never counts; admin session or device token only.
     for (const pathname of [
-      '/api/nid/mobile', '/api/nid/benefit', '/api/nid/epassport',
+      '/api/nid/mobile', '/api/nid/benefit', '/api/nid/epassport', '/api/brn/epassport',
       '/api/nid/start', '/api/brn/start',
       '/api/nid/validate', '/api/brn/validate', '/api/brn/verify', '/api/brn/search',
     ]) {

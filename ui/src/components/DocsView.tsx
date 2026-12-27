@@ -297,7 +297,13 @@ for block in msg.content:
             captcha <code className="font-mono">POST /api/brn/start|guess|validate</code> —{' '}
             all three are visible in Admin → BRN Playground and in the Playground
             Identity Check card,{' '}
-            <code className="font-mono">POST /api/nid/epassport</code> and the
+            e-Passport checks <code className="font-mono">POST /api/nid/epassport</code>{' '}
+            with <code className="font-mono">{'{"nid","dob"}'}</code> and{' '}
+            <code className="font-mono">POST /api/brn/epassport</code> with{' '}
+            <code className="font-mono">{'{"brn","dob"}'}</code> (BRN 17 digits
+            starting with the DOB year; same queue/draft as NID, result
+            carries <code className="font-mono">checkType:"BRC"</code>; test
+            both in the Playground Identity Check card), and the
             number-belongs-to check <code className="font-mono">POST /api/nid/mobile</code>{' '}
             with <code className="font-mono">{'{"nid","dob","mobile"}'}</code>, and the
             FC Bhata benefit check <code className="font-mono">POST /api/nid/benefit</code>{' '}
