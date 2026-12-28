@@ -20,6 +20,7 @@ interface IncometaxStatus {
   login_ok?: boolean;
   message?: string;
   upstream?: { step?: string; status?: number; message?: string; cause?: string } | null;
+  cap?: { mode?: string; last_solve_at?: string | null; last_duration_ms?: number | null; solve_duration_ms?: number | null; stage_ms?: { challenge?: number; solve?: number; redeem?: number } | null; hashes?: number | null; expires_at?: string | null; proxy_source?: string | null; source?: string; failed_stage?: string | null; code?: string; last_error?: string };
   transport?: { mode?: string; configured?: boolean; valid?: boolean; source?: string; protocol?: string | null; host?: string | null; port?: number | null; has_stored_proxy?: boolean; hint?: string };
   proxy_saved?: boolean;
   proxy_cleared?: boolean;
@@ -135,7 +136,10 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
     if (res.status === 401) { onUnauthorized?.(); return null; }
     const data = (await res.json().catch(() => ({}))) as IncometaxStatus;
     if (!res.ok) {
-      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.', raw: { http_status: res.status, code: data.code || null, error: data.error || data.detail || null, upstream: data.upstream || null, proxy_test: data.proxy_test || null } });
+      // Cap failures carry the recorded stage/timings: show them at once
+      // instead of waiting for the status reload to land.
+      if (data.cap) setStatus((prev) => (prev ? { ...prev, cap: data.cap } : prev));
+      setFeedback({ type: 'err', text: data.error || data.detail || 'Income Tax request failed.', raw: { http_status: res.status, code: data.code || null, error: data.error || data.detail || null, upstream: data.upstream || null, cap: data.cap || null, proxy_test: data.proxy_test || null } });
       void loadStatus();
       return null;
     }
@@ -307,6 +311,9 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           ? `last refresh ${new Date(status.last_refresh_at).toLocaleTimeString()}`
           : 'last refresh: —',
         status.needs_admin_login ? 'needs Admin login' : 'auto-refresh on',
+        status.cap?.last_solve_at
+          ? `captcha: Cap solver ${status.cap.last_error ? `failed at ${status.cap.failed_stage || 'unknown'} (${status.cap.last_duration_ms ?? '—'}ms total · challenge ${status.cap.stage_ms?.challenge ?? '—'} · solve ${status.cap.stage_ms?.solve ?? '—'} · redeem ${status.cap.stage_ms?.redeem ?? '—'} · via ${status.cap.source || 'login'} · ${status.cap.proxy_source || 'direct'}${status.cap.code ? ` · ${status.cap.code}` : ''} · at ${new Date(status.cap.last_solve_at).toLocaleTimeString()}): ${status.cap.last_error}` : `ok ${status.cap.last_duration_ms ?? '—'}ms at ${new Date(status.cap.last_solve_at).toLocaleTimeString()} via ${status.cap.source || 'login'} (challenge ${status.cap.stage_ms?.challenge ?? '—'} · solve ${status.cap.stage_ms?.solve ?? '—'} · redeem ${status.cap.stage_ms?.redeem ?? '—'} · ${status.cap.proxy_source || 'direct'}${status.cap.expires_at ? ` · token expires ${new Date(status.cap.expires_at).toLocaleTimeString()}` : ''})`}`
+          : 'captcha: Cap solver not tested since restart',
         status.transport?.configured ? `transport: ${status.transport.protocol || 'invalid'} proxy ${status.transport.host || ''}:${status.transport.port || ''} (${status.transport.source || 'env'})` : 'transport: direct',
       ].join(' · ');
 
@@ -639,6 +646,31 @@ export function IncometaxAdminCard({ adminToken, onUnauthorized }: IncometaxAdmi
           </div>
         </form>
       )}
+
+      <div className="mt-5 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Invisible Captcha (Cap) Solver
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Password login now solves the site Cap challenge server-side
+            (challenge → proof-of-work → redeem → X-Cap-Token). Test runs an
+            anonymous challenge + redeem through the same proxy, no Income Tax login needed (Admin session still required).
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={Boolean(busy)}
+          className={ghostBtn}
+          onClick={() => {
+            setBusy('cap'); setFeedback(null);
+            void post('/api/admin/incometax/cap/test', null, 'Captcha solver test passed.')
+              .finally(() => setBusy(''));
+          }}
+        >
+          {busy === 'cap' ? 'Solving captcha…' : 'Test Captcha Solver'}
+        </button>
+      </div>
 
       <form onSubmit={handleSeed} className="mt-5 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
         <div>

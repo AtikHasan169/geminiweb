@@ -90,6 +90,7 @@ import {
 } from './src/epassport.mjs';
 import {
   incometaxAdminBulkSaveProxy,
+  incometaxAdminCapTest,
   incometaxAdminBulkTestProxies,
   incometaxAdminClearProxy,
   incometaxAdminLogin,
@@ -570,6 +571,7 @@ const INCOMETAX_LOGIN_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_0
 // Bulk proxy checker: each run tests up to 200 proxies from Railway, so
 // it gets its own small budget instead of eating Income Tax login tries.
 const INCOMETAX_BULK_PROXY_LIMIT = createRateLimiter({ limit: 6, windowMs: 10 * 60_000 });
+const INCOMETAX_CAP_TEST_LIMIT = createRateLimiter({ limit: 10, windowMs: 10 * 60_000 });
 
 // Family Card registry (v4.9.455): full family + photos, encrypted.
 // Check/save per authorized actor; Admin list metadata only.
@@ -1289,6 +1291,7 @@ async function route(req, res) {
   }
   if (method === 'POST' && [
     '/api/admin/incometax/login',
+    '/api/admin/incometax/cap/test',
     '/api/admin/incometax/otp',
     '/api/admin/incometax/otp/resend',
     '/api/admin/incometax/credentials',
@@ -1309,19 +1312,21 @@ async function route(req, res) {
       return;
     }
     const isBulkProxy = pathname.startsWith('/api/admin/incometax/proxy/bulk/');
-    const verdict = (isBulkProxy ? INCOMETAX_BULK_PROXY_LIMIT : INCOMETAX_LOGIN_LIMIT)
+    const isCapTest = pathname.endsWith('/cap/test');
+    const verdict = (isCapTest ? INCOMETAX_CAP_TEST_LIMIT
+      : isBulkProxy ? INCOMETAX_BULK_PROXY_LIMIT : INCOMETAX_LOGIN_LIMIT)
       .hit(`admin:${clientIp(req)}`);
     if (!verdict.allowed) {
       sendJson(res, 429, {
         ok: false,
-        error: isBulkProxy ? 'Too many bulk proxy tests. Wait a few minutes and try again.' : 'Too many Income Tax login attempts. Wait a few minutes and try again.',
+        error: isCapTest ? 'Too many captcha solver tests. Wait a few minutes and try again.' : isBulkProxy ? 'Too many bulk proxy tests. Wait a few minutes and try again.' : 'Too many Income Tax login attempts. Wait a few minutes and try again.',
         code: 'rate_limited',
         retry_after: verdict.retryAfter,
       }, { ...cors, 'Retry-After': String(verdict.retryAfter) });
       return;
     }
     let body = {};
-    if (!pathname.endsWith('/reset') && !pathname.endsWith('/otp/resend') && !pathname.endsWith('/proxy/clear')) {
+    if (!pathname.endsWith('/reset') && !pathname.endsWith('/otp/resend') && !pathname.endsWith('/proxy/clear') && !pathname.endsWith('/cap/test')) {
       try {
         body = await readJson();
       } catch (err) {
@@ -1330,7 +1335,8 @@ async function route(req, res) {
         return;
       }
     }
-    const handler = pathname.endsWith('/proxy/bulk/test') ? incometaxAdminBulkTestProxies
+    const handler = pathname.endsWith('/cap/test') ? () => incometaxAdminCapTest()
+      : pathname.endsWith('/proxy/bulk/test') ? incometaxAdminBulkTestProxies
       : pathname.endsWith('/proxy/bulk/save') ? incometaxAdminBulkSaveProxy
       : pathname.endsWith('/proxy/test') ? incometaxAdminTestProxy
       : pathname.endsWith('/proxy/clear') ? () => incometaxAdminClearProxy()

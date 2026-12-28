@@ -321,7 +321,9 @@ export function docStoreFromCollection(collection) {
       // Atomic cross-instance lease (redeploy overlap / replicas): only
       // one owner may hold it until expiry. Returns false when held.
       acquireLease: async (id, owner, ttlMs) => {
-        if (typeof collection.findOneAndUpdate !== 'function') return true;
+        // Fail closed: no atomic update means no lease, never a
+        // silently unleased critical section.
+        if (typeof collection.findOneAndUpdate !== 'function') return false;
         const now = Date.now();
         try {
           const doc = await collection.findOneAndUpdate(

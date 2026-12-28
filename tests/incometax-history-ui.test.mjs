@@ -36,3 +36,18 @@ test('clicking a history row expands profile details, clicking again collapses',
   assert.match(card, /JSON\.stringify\(raw, null, 2\)/);
   assert.match(card, /Download photo/);
 });
+
+test('Admin cap failure display shows stage, timings, proxy and code', () => {
+  // Failure branch of the status pill: failed stage + total and
+  // per-stage timings + source/proxy/code/time, not just the error.
+  assert.match(card, /failed at \$\{status\.cap\.failed_stage \|\| 'unknown'\}/);
+  assert.match(card, /last_duration_ms \?\? '—'\}ms total · challenge \$\{status\.cap\.stage_ms\?\.challenge/);
+  assert.match(card, /solve \$\{status\.cap\.stage_ms\?\.solve/);
+  assert.match(card, /redeem \$\{status\.cap\.stage_ms\?\.redeem/);
+  assert.match(card, /status\.cap\.proxy_source \|\| 'direct'/);
+  assert.match(card, /status\.cap\.code/);
+  // A failed cap test/login response updates the pill immediately and
+  // keeps the cap record in the raw-error details.
+  assert.match(card, /if \(data\.cap\) setStatus\(\(prev\) => \(prev \? \{ \.\.\.prev, cap: data\.cap \} : prev\)\)/);
+  assert.match(card, /cap: data\.cap \|\| null/);
+});

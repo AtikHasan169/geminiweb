@@ -10,11 +10,11 @@
 // Refresh answers data {accessToken, refreshToken, expiresAt, type}; the
 // site refreshes 30 s before expiry; server refreshes 5 min before.
 //
-// The login form also carries a captcha whose generate/validate endpoint
-// literal is not known yet, so no captcha endpoint is guessed: password
-// login is attempted as-is, an upstream captcha/OTP demand surfaces as an
-// exact needs-admin-login status, and the Admin card offers a write-only
-// refresh-token seed (browser-assisted login) as the working path.
+// Login is gated by invisible Cap captcha: challenge -> HashWX
+// proof-of-work + instrumentation -> redeem -> X-Cap-Token header
+// (src/capcaptcha.mjs). Cap token is mandatory: solver failure means no
+// login POST. Admin card offers Test Captcha Solver plus the write-only
+// refresh-token seed as fallback.
 //
 // Credentials + tokens live in ONE AES-256-GCM encrypted MongoDB document
 // (storage-secret chain from mongo.mjs); nothing secret is logged or
@@ -22,6 +22,7 @@
 // refresh tokens are persisted immediately, and a failed refresh falls
 // back to re-login with the stored number/password before giving up.
 import crypto from 'node:crypto';
+import { solveCapChallenge, CAP_PATHS } from './capcaptcha.mjs';
 import dns from 'node:dns';
 import http from 'node:http';
 import net from 'node:net';
@@ -184,6 +185,7 @@ function statusPayload(state, options = {}) {
     has_credentials: Boolean(state.mobile && state.password),
     saved_mobile: state.mobile ? `${state.mobile.slice(0, 3)}****${state.mobile.slice(-3)}` : '',
     has_session: Boolean(state.accessToken),
+    cap: incometaxCapStatus(),
     has_refresh_token: Boolean(state.refreshToken),
     access_expires_at: state.expiresAt || null,
     expires_in_seconds: state.expiresAt
@@ -1010,7 +1012,56 @@ function upstreamFailureSuffix(payload, diagnostics) {
   return ` at ${diagnostics.host}${diagnostics.path}${headers ? ` (${headers})` : ''}`;
 }
 
-async function upstreamPost(path, body, options = {}, accessToken = '', step = 'request') {
+// Overall-deadline propagation for upstream POSTs: options.deadlineAt
+// (epoch ms) + options.signal bound the WHOLE request, redirect hops
+// included, not each hop separately. Callers without them keep the
+// existing per-hop timeouts unchanged.
+function upstreamDeadlineError(step) {
+  return Object.assign(new Error(`Income Tax ${step} exceeded overall deadline`),
+    { name: 'TimeoutError', code: 'CAP_TIMEOUT' });
+}
+
+function upstreamAbortError(options, step) {
+  const reason = options.signal?.reason;
+  if (reason?.code === 'CAP_TIMEOUT' || reason?.code === 'CAP_CANCELLED') return reason;
+  return Object.assign(new Error(`Income Tax ${step} cancelled`),
+    { name: 'AbortError', code: 'CAP_CANCELLED' });
+}
+
+function checkUpstreamDeadline(options, step) {
+  if (options.signal?.aborted) throw upstreamAbortError(options, step);
+  if (Number.isFinite(options.deadlineAt) && options.deadlineAt - Date.now() <= 0) {
+    throw upstreamDeadlineError(step);
+  }
+}
+
+// Race backstop: even a transport that ignores the signal (proxy
+// socket, stubbed fetch) cannot hold the caller past the deadline.
+// The loser keeps its own bounded timeout and a catch handler, so it
+// neither leaks an unhandled rejection nor runs unbounded.
+async function withUpstreamDeadline(promise, options, step) {
+  if (!options.signal && !Number.isFinite(options.deadlineAt)) return promise;
+  checkUpstreamDeadline(options, step);
+  let timer = null;
+  let onAbort = null;
+  const stopped = new Promise((_, reject) => {
+    onAbort = () => reject(upstreamAbortError(options, step));
+    options.signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (Number.isFinite(options.deadlineAt)) {
+      timer = setTimeout(() => reject(upstreamDeadlineError(step)),
+        Math.max(1, options.deadlineAt - Date.now()));
+    }
+  });
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, stopped]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener?.('abort', onAbort);
+  }
+}
+
+async function upstreamPost(path, body, options = {}, accessToken = '', step = 'request', extraHeaders = {}) {
   const target = new URL(baseUrl(options));
   // Origin/Referer are rebuilt per hop below: after the trusted
   // secure -> apex redirect they must name the apex, exactly as a browser
@@ -1023,11 +1074,18 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
     'Sec-Fetch-Mode': 'cors',
     'Sec-Fetch-Dest': 'empty',
     ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+    ...extraHeaders,
   };
   const bodyText = JSON.stringify(body ?? {});
   let proxyState = options.state || null;
   if (!options.fetchImpl && options.proxyUrl == null && !proxyState) {
-    try { proxyState = (await loadState(options)).state; } catch { proxyState = null; }
+    checkUpstreamDeadline(options, step);
+    try {
+      proxyState = (await withUpstreamDeadline(loadState(options), options, step)).state;
+    } catch (err) {
+      if (err?.code === 'CAP_TIMEOUT' || err?.code === 'CAP_CANCELLED') throw err;
+      proxyState = null;
+    }
   }
   const proxy = options.fetchImpl
     ? { configured: false, mode: 'direct', source: 'direct', valid: true }
@@ -1039,26 +1097,41 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
       throw Object.assign(new Error(`Income Tax proxy is invalid: ${proxy.error || PROXY_FORMAT_HINT}`), { code: 'PROXY_CONFIG_INVALID' });
     }
     for (let hop = 0; ; hop += 1) {
+      // Each hop gets only the time left until the overall deadline.
+      checkUpstreamDeadline(options, step);
+      const remainingMs = Number.isFinite(options.deadlineAt)
+        ? Math.max(1, options.deadlineAt - Date.now()) : null;
       const headers = {
         ...baseHeaders,
         Origin: currentUrl.origin,
         Referer: `${currentUrl.origin}/`,
       };
-      let responseHeaders;
-      if (proxy.configured) {
-        ({ status, text, headers: responseHeaders } = await proxyPost(
-          proxy, currentUrl, `${currentUrl.pathname}${currentUrl.search}`,
-          bodyText, headers, options));
-      } else {
+      const attempt = (async () => {
+        if (proxy.configured) {
+          return proxyPost(
+            proxy, currentUrl, `${currentUrl.pathname}${currentUrl.search}`,
+            bodyText, headers,
+            remainingMs == null ? options
+              : { ...options, timeoutMs: Math.min(proxyTimeoutMs(options), remainingMs) });
+        }
         const fetchImpl = options.fetchImpl || fetch;
+        const signals = [AbortSignal.timeout(
+          remainingMs == null ? UPSTREAM_TIMEOUT_MS
+            : Math.min(UPSTREAM_TIMEOUT_MS, remainingMs))];
+        if (options.signal) signals.push(options.signal);
         const res = await fetchImpl(currentUrl, {
           method: 'POST', headers, body: bodyText, redirect: 'manual',
-          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+          signal: AbortSignal.any(signals),
         });
-        status = res.status;
-        text = await res.text().catch(() => '');
-        responseHeaders = res.headers;
-      }
+        return {
+          status: res.status,
+          text: await res.text().catch(() => ''),
+          headers: res.headers,
+        };
+      })();
+      let responseHeaders;
+      ({ status, text, headers: responseHeaders } =
+        await withUpstreamDeadline(attempt, options, step));
       diagnostics = upstreamDiagnostics(currentUrl, responseHeaders);
       if (status < 300 || status >= 400) break;
       const rawLocation = responseHeader(responseHeaders, 'location');
@@ -1095,7 +1168,8 @@ async function upstreamPost(path, body, options = {}, accessToken = '', step = '
       currentUrl = nextUrl;
     }
   } catch (err) {
-    if (err && err.code === 'upstream_redirect') throw err;
+    if (err && (err.code === 'upstream_redirect'
+      || err.code === 'CAP_TIMEOUT' || err.code === 'CAP_CANCELLED')) throw err;
     const cause = networkCause(err);
     const route = proxy.configured
       ? ` via ${proxy.protocol || 'invalid'} proxy ${proxy.host || ''}${proxy.port ? `:${proxy.port}` : ''}` : ' via direct egress';
@@ -1174,8 +1248,307 @@ function accessUsable(state, options = {}) {
 
 // One password login attempt. Returns {kind:'tokens',bundle} |
 // {kind:'otp',userName,message} | throws codedError with exact reason.
-// No captcha endpoint is known, so none is guessed: if the site demands
-// a captcha the error says so and the caller marks needs-admin-login.
+let lastCapSolve = null;
+export function incometaxCapStatus() {
+  return lastCapSolve
+    ? { mode: 'cap-format2', ...lastCapSolve }
+    : {
+      mode: 'cap-format2', source: null, last_solve_at: null,
+      last_duration_ms: null, solve_duration_ms: null, stage_ms: null,
+      hashes: null, expires_at: null, proxy_source: null,
+      failed_stage: null, code: '', last_error: '',
+    };
+}
+
+// Invisible Cap captcha: challenge -> HashWX proof-of-work +
+// instrumentation -> redeem -> token for the X-Cap-Token login header.
+// Tokens are never logged or returned.
+const CAP_DEADLINE_MS = 90_000;
+// Both the challenge (before solving and again before redeem) and the
+// redeemed token (before login) must still have more than this margin
+// left; a missing/invalid expiry fails closed instead of skipping the
+// check. Cap challenges/tokens are short-lived, so an expiry implausibly
+// far ahead is a unit/shape error, not a usable token.
+const CAP_EXPIRY_MARGIN_MS = 10_000;
+const CAP_EXPIRY_MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
+
+// Pin proxy config/state once per attempt so challenge, redeem and
+// login share the same proxy exit.
+async function pinTransportOptions(options = {}) {
+  if (options.fetchImpl || options.proxyUrl != null || options.state) return options;
+  try {
+    const { state } = await loadState(options);
+    return { ...options, state };
+  } catch { return options; }
+}
+
+// Strict expiry parse -> epoch ms, or 0 when missing/invalid. Only a
+// finite positive number, a numeric string (epoch seconds below 1e12,
+// epoch ms at/above it), or a parseable date string counts; booleans,
+// objects, arrays, null/empty and non-positive values never coerce into
+// an expiry.
+function capExpiryMs(value) {
+  let ms = 0;
+  if (typeof value === 'number'
+    || (typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim()))) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) ms = n < 1e12 ? n * 1000 : n;
+  } else if (typeof value === 'string' && value.trim()) {
+    ms = Date.parse(value.trim());
+  }
+  return Number.isFinite(ms) && ms > 0 && ms <= 8_640_000_000_000_000 ? ms : 0;
+}
+
+// Fail closed: no usable expiry (missing, invalid, or implausibly far
+// ahead), or no more than the margin left, means the challenge/token is
+// not used at all.
+function requireCapExpiry(value, code, label, expiredMessage) {
+  const expiresAt = capExpiryMs(value);
+  const remainingMs = expiresAt - Date.now();
+  if (!expiresAt || remainingMs > CAP_EXPIRY_MAX_AHEAD_MS) {
+    throw codedError(502, code,
+      `Income Tax captcha ${label} expiry is missing or invalid.`);
+  }
+  if (remainingMs <= CAP_EXPIRY_MARGIN_MS) {
+    throw codedError(502, code, expiredMessage);
+  }
+  return expiresAt;
+}
+
+async function fetchCapTokenInner(options = {}, source = 'login') {
+  const solve = options.solveCapChallenge || solveCapChallenge;
+  const started = Date.now();
+  const requestedDeadlineMs = Number(options.capDeadlineMs);
+  const deadlineAt = Number.isFinite(options.deadlineAt)
+    ? options.deadlineAt
+    : started + (Number.isFinite(requestedDeadlineMs) && requestedDeadlineMs > 0
+      ? requestedDeadlineMs : CAP_DEADLINE_MS);
+  const deadlineMs = Math.max(0, deadlineAt - started);
+  const stageMs = {};
+  const proxy = options.fetchImpl
+    ? { source: 'direct' }
+    : incometaxProxyConfig(options, options.state || null);
+  let solved = null;
+  // Every failure carries the stage it died in plus the timings of the
+  // stages that ran (including the failed one), so recordCapFailure /
+  // Admin never show "failed at unknown (—ms)".
+  const capFailure = (err, stage) => Object.assign(err, {
+    capPartial: {
+      stage,
+      stageMs: { ...stageMs },
+      durationMs: Date.now() - started,
+      proxySource: proxy.source || 'direct',
+      hashes: solved?.hashes ?? null,
+      solveDurationMs: solved?.durationMs ?? stageMs.solve ?? null,
+    },
+  });
+  // Each stage is raced against the SAME overall deadline/signal the
+  // wrapper created, so challenge, solve and redeem together cannot
+  // exceed it even if a transport/solver ignores the signal; the
+  // signal itself cancels the underlying work (fetch, HashWX workers,
+  // instrumentation). Deadline deaths keep stage + timings.
+  const timed = async (stage, run) => {
+    const stageStart = Date.now();
+    try {
+      checkUpstreamDeadline(options, `cap-${stage}`);
+      const result = await withUpstreamDeadline(run(), options, `cap-${stage}`);
+      if (Date.now() > deadlineAt) throw upstreamDeadlineError(`cap-${stage}`);
+      stageMs[stage] = Date.now() - stageStart;
+      return result;
+    } catch (err) {
+      // Record before snapshotting into capPartial: a finally would run
+      // after the snapshot and drop the failed stage's own timing.
+      stageMs[stage] = Date.now() - stageStart;
+      if (err?.code === 'CAP_CANCELLED' && Date.now() < deadlineAt) {
+        throw capFailure(codedError(502, 'cap_cancelled',
+          `Income Tax captcha ${stage} cancelled.`), stage);
+      }
+      if (err?.code === 'CAP_TIMEOUT' || Date.now() >= deadlineAt) {
+        // Abort now, not whenever the wrapper timer callback runs:
+        // the stage race and the timer expire together, and losing
+        // work must see the signal aborted before this returns.
+        if (!options.signal?.aborted) {
+          options.capAbortController?.abort(upstreamDeadlineError(`cap-${stage}`));
+        }
+        throw capFailure(codedError(502, 'cap_deadline_exceeded',
+          `Income Tax captcha ${stage} exceeded overall deadline of ${Math.round(deadlineMs)} ms.`),
+        stage);
+      }
+      throw capFailure(err, stage);
+    }
+  };
+  const challenge = await timed('challenge', () => upstreamPost(
+    CAP_PATHS.challenge, {}, options, '', 'cap-challenge'));
+  const challengeBody = challenge.payload;
+  if (challenge.status < 200 || challenge.status >= 300 || !challengeBody
+    || challengeBody.format !== 2 || !challengeBody.token
+    || !Array.isArray(challengeBody.challenges) || challengeBody.challenges.length === 0) {
+    throw capFailure(codedError(502, 'cap_challenge_failed',
+      `Income Tax captcha challenge failed (HTTP ${challenge.status}).`), 'challenge');
+  }
+  let challengeExpiry;
+  try {
+    challengeExpiry = requireCapExpiry(challengeBody.expires,
+      'cap_challenge_failed', 'challenge',
+      'Income Tax captcha challenge expired before solving.');
+  } catch (err) {
+    throw capFailure(err, 'challenge');
+  }
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) {
+    throw capFailure(codedError(502, 'cap_deadline_exceeded',
+      'Income Tax captcha solve exceeded deadline before solving.'), 'solve');
+  }
+  try {
+    solved = await timed('solve', () => solve(challengeBody, {
+      ...(options.capOptions || {}),
+      origin: new URL(baseUrl(options)).origin,
+      // Overall deadline + signal propagate into every sub-challenge;
+      // the 60 s solve cap still applies inside it.
+      deadlineAt,
+      signal: options.signal,
+      timeoutMs: Math.min(options.capOptions?.timeoutMs || 60_000, remaining),
+    }));
+  } catch (err) {
+    // timed() already attached stage/timings; deadline/cancel keep
+    // their exact code, other solver failures keep cap_solve_failed.
+    if (err?.code === 'cap_deadline_exceeded' || err?.code === 'cap_cancelled') throw err;
+    throw capFailure(codedError(502, 'cap_solve_failed',
+      `Income Tax captcha solve failed: ${err.message}`), 'solve');
+  }
+  // Solving may have consumed the challenge margin; re-check before
+  // spending a redeem POST on a challenge about to expire.
+  try {
+    requireCapExpiry(challengeExpiry, 'cap_challenge_failed', 'challenge',
+      'Income Tax captcha challenge expired before redeem.');
+  } catch (err) {
+    throw capFailure(err, 'redeem');
+  }
+  if (Date.now() >= deadlineAt) {
+    throw capFailure(codedError(502, 'cap_deadline_exceeded',
+      'Income Tax captcha redeem exceeded deadline before redeem.'), 'redeem');
+  }
+  const redeem = await timed('redeem', () => upstreamPost(CAP_PATHS.redeem,
+    { token: challengeBody.token, solutions: solved.solutions }, options, '', 'cap-redeem'));
+  const token = redeem.payload && redeem.payload.success === true
+    ? redeem.payload.token : '';
+  if (redeem.status < 200 || redeem.status >= 300 || !token) {
+    const reason = redeem.payload?.reason || redeem.payload?.error || '';
+    throw capFailure(codedError(502, 'cap_redeem_failed',
+      `Income Tax captcha redeem failed (HTTP ${redeem.status}${reason ? `: ${String(reason).slice(0, 120)}` : ''}).`),
+    'redeem');
+  }
+  let expiresAt;
+  try {
+    expiresAt = requireCapExpiry(redeem.payload?.expires,
+      'cap_redeem_failed', 'token',
+      'Income Tax captcha token expired before login.');
+  } catch (err) {
+    throw capFailure(err, 'redeem');
+  }
+  if (Date.now() > deadlineAt) {
+    throw capFailure(codedError(502, 'cap_deadline_exceeded',
+      `Income Tax captcha redeem exceeded overall deadline of ${Math.round(deadlineMs)} ms.`),
+    'redeem');
+  }
+  lastCapSolve = {
+    source,
+    last_solve_at: new Date().toISOString(),
+    last_duration_ms: Date.now() - started,
+    solve_duration_ms: solved.durationMs,
+    stage_ms: stageMs,
+    hashes: solved.hashes,
+    expires_at: new Date(expiresAt).toISOString(),
+    proxy_source: proxy.source || 'direct',
+    failed_stage: null,
+    code: '',
+    last_error: '',
+  };
+  return { token, expiresAt };
+}
+
+// Overall cap deadline: ONE absolute deadline + AbortSignal spans
+// challenge -> solve -> redeem (default CAP_DEADLINE_MS total, not per
+// stage). The timer aborts the signal at the deadline; every stage
+// honours it and is also raced against it in fetchCapTokenInner.
+async function fetchCapToken(options = {}, source = 'login') {
+  const requested = Number(options.capDeadlineMs);
+  const deadlineMs = Number.isFinite(requested) && requested > 0
+    ? requested : CAP_DEADLINE_MS;
+  const now = Date.now();
+  const deadlineAt = Number.isFinite(options.deadlineAt)
+    ? Math.min(options.deadlineAt, now + deadlineMs)
+    : now + deadlineMs;
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(upstreamAbortError(options, 'cap'));
+  if (options.signal) {
+    if (options.signal.aborted) onExternalAbort();
+    else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(Object.assign(
+    new Error('Income Tax captcha exceeded overall deadline'),
+    { name: 'TimeoutError', code: 'CAP_TIMEOUT' })),
+  Math.max(1, deadlineAt - now));
+  try {
+    return await fetchCapTokenInner(
+      {
+        ...options, capDeadlineMs: deadlineMs, deadlineAt,
+        signal: controller.signal, capAbortController: controller,
+      },
+      source);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener?.('abort', onExternalAbort);
+  }
+}
+
+function recordCapFailure(err, source = 'login') {
+  const partial = err?.capPartial || {};
+  const stageMs = partial.stageMs && typeof partial.stageMs === 'object'
+    ? { ...partial.stageMs } : null;
+  lastCapSolve = {
+    source,
+    last_solve_at: new Date().toISOString(),
+    last_duration_ms: Number.isFinite(partial.durationMs) ? partial.durationMs : null,
+    solve_duration_ms: Number.isFinite(partial.solveDurationMs)
+      ? partial.solveDurationMs : (stageMs?.solve ?? null),
+    stage_ms: stageMs,
+    hashes: partial.hashes ?? null,
+    expires_at: null,
+    proxy_source: partial.proxySource || null,
+    failed_stage: partial.stage || null,
+    code: err?.code || 'cap_failed',
+    last_error: err?.message || 'Income Tax captcha failed.',
+  };
+}
+
+let capTestInFlight = false;
+export async function incometaxAdminCapTest(options = {}) {
+  if (capTestInFlight) {
+    return adminResult(409, {
+      ok: false, code: 'cap_test_busy',
+      error: 'Captcha solver test already running. Wait for it to finish.',
+      cap: incometaxCapStatus(),
+    });
+  }
+  capTestInFlight = true;
+  try {
+    await fetchCapToken(await pinTransportOptions(options), 'test');
+    const { state } = await loadState(options).catch(() => ({ state: normalizeState({}) }));
+    return adminResult(200, {
+      ...statusPayload(state, options), ok: true,
+      message: 'Captcha solver test passed (anonymous challenge + redeem).',
+      cap: incometaxCapStatus(),
+    });
+  } catch (err) {
+    recordCapFailure(err, 'test');
+    return adminResult(err.status || 502,
+      { ok: false, code: err.code || 'cap_failed', error: err.message, cap: incometaxCapStatus() });
+  } finally {
+    capTestInFlight = false;
+  }
+}
+
 async function attemptLogin(mobile, password, options = {}) {
   // Exact captured public-login structure: identifier-type booleans plus
   // value; mobile is a boolean flag here, not the number itself.
@@ -1183,7 +1556,43 @@ async function attemptLogin(mobile, password, options = {}) {
     mobile: true, tin: false, userId: false,
     value: mobile, password, countryCode: '+88',
   };
-  const { status, payload, diagnostics } = await upstreamPost(INCOMETAX_PATHS.login, body, options, '', 'login');
+  const pinned = await pinTransportOptions(options);
+  const loginOnce = async () => {
+    let cap;
+    try {
+      cap = await fetchCapToken(pinned);
+    } catch (err) {
+      recordCapFailure(err);
+      throw err; // mandatory: no login POST on solver failure
+    }
+    try {
+      requireCapExpiry(cap.expiresAt, 'cap_redeem_failed', 'token',
+        'Income Tax captcha token expired before login.');
+    } catch (caught) {
+      const err = Object.assign(caught, {
+        capPartial: {
+          stage: 'redeem',
+          stageMs: lastCapSolve?.stage_ms || {},
+          durationMs: lastCapSolve?.last_duration_ms ?? null,
+          proxySource: lastCapSolve?.proxy_source || 'direct',
+          hashes: lastCapSolve?.hashes ?? null,
+          solveDurationMs: lastCapSolve?.solve_duration_ms ?? null,
+        },
+      });
+      recordCapFailure(err);
+      throw err;
+    }
+    return upstreamPost(INCOMETAX_PATHS.login, body, pinned, '', 'login',
+      { 'X-Cap-Token': cap.token });
+  };
+  let { status, payload, diagnostics } = await loginOnce();
+  const captchaRejected = !tokenBundle(payload)
+    && (status === 403 || /captcha/i.test(upstreamMessage(payload, '')));
+  if (captchaRejected) {
+    // Exactly one fresh challenge; token never reused. Fresh solver
+    // failure throws cap_* with no second login POST.
+    ({ status, payload, diagnostics } = await loginOnce());
+  }
   const bundle = tokenBundle(payload);
   if (bundle) return { kind: 'tokens', bundle };
   const data = payload && typeof payload.data === 'object' && payload.data ? payload.data : {};
@@ -1200,10 +1609,10 @@ async function attemptLogin(mobile, password, options = {}) {
     };
   }
   const serverMessage = upstreamMessage(payload, 'no server message');
-  const code = /captcha/i.test(serverMessage) ? 'captcha_required' : 'login_failed';
+  const code = (status === 403 || /captcha/i.test(serverMessage)) ? 'captcha_required' : 'login_failed';
   throw Object.assign(codedError(502, code,
     code === 'captcha_required'
-      ? `Income Tax login needs a captcha (HTTP ${status}: ${serverMessage}). Log in in the browser and save the refresh token seed in Admin.`
+      ? `Income Tax login captcha was rejected after Cap solve (HTTP ${status}: ${serverMessage}${upstreamFailureSuffix(payload, diagnostics)}). Use Admin Test captcha to check the solver.`
       : `Income Tax login failed (HTTP ${status}: ${serverMessage}${upstreamFailureSuffix(payload, diagnostics)}).`),
   { upstream: { step: 'login', status, message: serverMessage, payload: safeUpstreamPayload(payload), ...diagnostics } });
 }
@@ -1232,7 +1641,7 @@ async function renewSession(options = {}, { force = false } = {}) {
   const owner = crypto.randomBytes(12).toString('base64url');
   let leased = true;
   if (store.acquireLease) {
-    leased = await store.acquireLease(LEASE_ID, owner, 60_000);
+    leased = await store.acquireLease(LEASE_ID, owner, 180_000);
   }
   if (!leased) {
     // Another instance is renewing: wait briefly, then re-read.
@@ -1405,6 +1814,7 @@ export async function incometaxAdminLogin(body, options = {}) {
     return adminResult(err.status || 502, {
       ok: false, error: err.message, code: err.code || 'login_failed',
       needs_admin_login: true, upstream: err.upstream || null,
+      cap: incometaxCapStatus(),
     });
   }
 }

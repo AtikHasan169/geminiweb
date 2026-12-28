@@ -30,6 +30,34 @@ function jsonRes(status, payload) {
     { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// Cap captcha stub: challenge/redeem answered here, solver stubbed,
+// so login mocks below only see the login/refresh calls.
+const capSolveStub = async () => ({
+  solutions: [{ nonce: '1' }, { nonce: '2' }, { nonce: '3' }, { nonce: '4' },
+    { instr: { i: 'x', state: 'y', d: {}, vp: [412, 915] } }],
+  hashes: 10, durationMs: 5,
+});
+function capAware(fetchImpl) {
+  return async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/checkhomosepense/challenge')) {
+      return jsonRes(200, {
+        token: 'synthetic-challenge', format: 2, behavior: true,
+        expires: Date.now() + 120_000,
+        challenges: [{ protocol: 'hashwx', payload: { c: 'a'.repeat(64), d: 2, n: 16 } }],
+      });
+    }
+    if (u.endsWith('/checkhomosepense/redeem')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.token, 'synthetic-challenge');
+      assert.equal(body.solutions.length, 5);
+      return jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() + 120_000 });
+    }
+    return fetchImpl(url, init);
+  };
+}
+const CAP_OPTS = { solveCapChallenge: capSolveStub };
+
 function bundle(access = 'access-1', refresh = 'refresh-1', expiresAt) {
   return {
     status: 'SUCCESS',
@@ -65,7 +93,7 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
   const before = Date.now();
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 200);
   assert.equal(out.payload.login_ok, true);
   assert.ok(calls[0].url.endsWith('/api/auth-service/open-api/public-login'));
@@ -78,6 +106,7 @@ test('login with number+password saves tokens, 90min fallback expiry', async () 
   assert.equal(calls[0].headers['Sec-Fetch-Site'], 'same-origin');
   assert.equal(calls[0].headers['Sec-Fetch-Mode'], 'cors');
   assert.equal(calls[0].headers['Sec-Fetch-Dest'], 'empty');
+  assert.equal(calls[0].headers['X-Cap-Token'], 'synthetic-cap-token');
   const expires = Date.parse(out.payload.access_expires_at);
   assert.ok(expires - before >= 89 * 60_000 && expires - before <= 91 * 60_000);
   assert.equal(out.payload.token_lifetime_minutes, 90);
@@ -102,7 +131,7 @@ test('login follows same-host 308 redirect with same POST body', async () => {
   };
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 200);
   assert.equal(out.payload.login_ok, true);
   assert.equal(calls.length, 2);
@@ -126,7 +155,7 @@ test('login cross-host 308 redirect is rejected with safe Location', async () =>
   };
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(calls, 1);
   assert.equal(out.status, 502);
   assert.equal(out.payload.code, 'upstream_redirect');
@@ -157,7 +186,7 @@ test('login follows trusted secure to apex Income Tax 308 redirect', async () =>
   };
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 200);
   assert.equal(out.payload.login_ok, true);
   assert.equal(calls.length, 2);
@@ -205,17 +234,17 @@ test('login bodyless 403 after trusted redirect names final host and safe header
   };
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
-  assert.equal(calls, 2);
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
+  assert.equal(calls, 3); // 308 + 403, then one fresh-cap retry login
   assert.equal(out.status, 502);
-  assert.equal(out.payload.code, 'login_failed');
-  assert.match(out.payload.error, /HTTP 403: no server message at incometax\.gov\.bd\/api\/auth-service\/open-api\/public-login/);
+  assert.equal(out.payload.code, 'captcha_required');
+  assert.match(out.payload.error, /captcha was rejected after Cap solve \(HTTP 403: no server message at secure\.incometax\.gov\.bd/);
   assert.match(out.payload.error, /server: cloudflare/);
   assert.match(out.payload.error, /cf-ray: synthetic-ray/);
   assert.equal(out.payload.upstream.payload, null);
   assert.equal(out.payload.upstream.final_url,
-    'https://incometax.gov.bd/api/auth-service/open-api/public-login');
-  assert.equal(out.payload.upstream.host, 'incometax.gov.bd');
+    'https://secure.incometax.gov.bd/api/auth-service/open-api/public-login');
+  assert.equal(out.payload.upstream.host, 'secure.incometax.gov.bd');
   assert.equal(out.payload.upstream.path, '/api/auth-service/open-api/public-login');
   assert.deepEqual(out.payload.upstream.headers, {
     server: 'cloudflare',
@@ -241,7 +270,7 @@ test('login HTTP downgrade redirect to trusted host is rejected', async () => {
   };
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(calls, 1);
   assert.equal(out.status, 502);
   assert.equal(out.payload.code, 'upstream_redirect');
@@ -262,9 +291,9 @@ test('login OTP flow: otp_required then verify-otp saves session', async () => {
     return jsonRes(200, bundle('access-otp', 'refresh-otp'));
   };
   const login = await tax.incometaxAdminLogin(
-    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(login.payload.otp_required, true);
-  const verify = await tax.incometaxAdminVerifyOtp({ otp: '123456' }, { store, env: ENV, fetchImpl });
+  const verify = await tax.incometaxAdminVerifyOtp({ otp: '123456' }, { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(verify.payload.login_ok, true);
   assert.ok(calls[1].url.endsWith('/api/auth-service/open-api/register/verify-otp'));
   assert.deepEqual(calls[1].body, { userName: '01712345678', otp: '123456' });
@@ -275,7 +304,7 @@ test('captcha-blocked login surfaces exact needs-admin-login', async () => {
   const fetchImpl = async () => jsonRes(400,
     { status: 'FAILED', message: 'Captcha verification failed' });
   const out = await tax.incometaxAdminLogin(
-    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 502);
   assert.equal(out.payload.code, 'captcha_required');
   assert.equal(out.payload.needs_admin_login, true);
@@ -289,14 +318,14 @@ test('refresh rotates tokens and persists before expiry', async () => {
   const soon = new Date(Date.now() + 60_000).toISOString();
   let fetchImpl = async () => jsonRes(200, bundle('access-old', 'refresh-old', soon));
   await tax.incometaxAdminLogin(
-    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl });
+    { mobile: '01712345678', password: 'synthetic-pass' }, { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   const calls = [];
   fetchImpl = async (url, init) => {
     calls.push({ url: String(url), body: JSON.parse(init.body), headers: init.headers });
     return jsonRes(200, bundle('access-new', 'refresh-new',
       new Date(Date.now() + 90 * 60_000).toISOString()));
   };
-  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl });
+  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(token, 'access-new');
   assert.ok(calls[0].url.endsWith('/api/auth-service/refresh-token'));
   assert.deepEqual(calls[0].body, { refreshToken: 'refresh-old' });
@@ -314,7 +343,7 @@ test('refresh failure re-logs in with stored number/password', async () => {
   const soon = new Date(Date.now() + 60_000).toISOString();
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle('a1', 'r1', soon)) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle('a1', 'r1', soon))), ...CAP_OPTS });
   const calls = [];
   const fetchImpl = async (url) => {
     calls.push(String(url));
@@ -323,7 +352,7 @@ test('refresh failure re-logs in with stored number/password', async () => {
     }
     return jsonRes(200, bundle('access-relogin', 'refresh-relogin'));
   };
-  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl });
+  const token = await tax.incometaxAccessToken({ store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(token, 'access-relogin');
   assert.equal(calls.length, 2);
   assert.ok(calls[1].endsWith('/public-login'));
@@ -334,7 +363,7 @@ test('refresh+relogin captcha wall marks needs-admin-login, backoff holds', asyn
   const soon = new Date(Date.now() + 60_000).toISOString();
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle('a1', 'r1', soon)) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle('a1', 'r1', soon))), ...CAP_OPTS });
   let loginAttempts = 0;
   const fetchImpl = async (url) => {
     if (String(url).endsWith('/refresh-token')) {
@@ -344,12 +373,12 @@ test('refresh+relogin captcha wall marks needs-admin-login, backoff holds', asyn
     return jsonRes(400, { status: 'FAILED', message: 'Captcha required' });
   };
   await assert.rejects(
-    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl }),
+    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS }),
     (err) => err.code === 'needs_admin_login' && /captcha/i.test(err.message));
   await assert.rejects(
-    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl }),
+    () => tax.incometaxAccessToken({ store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS }),
     (err) => err.code === 'needs_admin_login');
-  assert.equal(loginAttempts, 1);
+  assert.equal(loginAttempts, 2); // first Cap token + one fresh-challenge retry, then backoff
 });
 
 test('seed refresh token validated by immediate refresh', async () => {
@@ -360,7 +389,7 @@ test('seed refresh token validated by immediate refresh', async () => {
     return jsonRes(200, bundle('access-seed', 'refresh-seed'));
   };
   const out = await tax.incometaxAdminSeedRefreshToken(
-    { refresh_token: 'seed-refresh' }, { store, env: ENV, fetchImpl });
+    { refresh_token: 'seed-refresh' }, { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 200);
   assert.equal(out.payload.seed_saved, true);
   assert.equal(JSON.stringify(out.payload).includes('seed-refresh'), false);
@@ -370,7 +399,7 @@ test('mobile check panel verdict minimal; Admin gets full profile + photo', asyn
   const store = memStore();
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle())), ...CAP_OPTS });
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), init, body: JSON.parse(init.body) });
@@ -386,7 +415,7 @@ test('mobile check panel verdict minimal; Admin gets full profile + photo', asyn
   };
   const out = await tax.incometaxMobileCheck(
     { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.deepEqual(out, {
     success: true, belongs: true, name: 'SYNTHETIC PERSON',
     source: 'income-tax', otp_sent: true,
@@ -401,7 +430,7 @@ test('mobile check panel verdict minimal; Admin gets full profile + photo', asyn
   assert.equal(calls[0].init.headers.Authorization, 'Bearer access-1');
   const adminOut = await tax.incometaxMobileCheck(
     { nid: '123456789012', dob: '1990-01-15', mobile: '01712345678' },
-    { store, env: ENV, fetchImpl, includeProfile: true });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS, includeProfile: true });
   assert.equal(adminOut.profile.photo, 'base64photo');
   assert.equal(adminOut.profile.pin, '00000000000000000');
   assert.equal(adminOut.profile.father, 'F');
@@ -412,7 +441,7 @@ test('mobile check mismatch and 401 renew-retry once', async () => {
   const store = memStore();
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle())), ...CAP_OPTS });
   let verifyCalls = 0;
   const fetchImpl = async (url) => {
     if (String(url).endsWith('/refresh-token')) {
@@ -424,7 +453,7 @@ test('mobile check mismatch and 401 renew-retry once', async () => {
   };
   const out = await tax.incometaxMobileCheck(
     { nid: '1234567890', dob: '1990-01-15', mobile: '01712345678' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.success, false);
   assert.equal(out.belongs, false);
   assert.match(out.error, /does not match/);
@@ -446,7 +475,7 @@ test('successful verify saved encrypted in Mongo, dedupe + history, Admin read',
   profileStore.listDocs = async () => [...profileStore.docs.values()];
   await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(200, bundle()) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle())), ...CAP_OPTS });
   const fetchImpl = async () => jsonRes(200, {
     status: 'SUCCESS',
     message: 'NID and phone verified successfully. OTP has been sent.',
@@ -501,13 +530,13 @@ test('upstream network failure shows step and cause, HTTP error shows status/mes
   const out = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
     { store, env: ENV, fetchImpl: down });
-  assert.match(out.payload.error, /login failed: site unreachable via direct egress, attempted secure\.incometax\.gov\.bd:443 \(ECONNRESET: read ECONNRESET\)/);
-  assert.equal(out.payload.upstream.step, 'login');
+  assert.match(out.payload.error, /cap-challenge failed: site unreachable via direct egress, attempted secure\.incometax\.gov\.bd:443 \(ECONNRESET: read ECONNRESET\)/);
+  assert.equal(out.payload.upstream.step, 'cap-challenge');
   assert.equal(out.payload.upstream.attempted, 'secure.incometax.gov.bd:443');
   assert.equal(out.payload.upstream.transport.mode, 'direct');
   const http = await tax.incometaxAdminLogin(
     { mobile: '01712345678', password: 'synthetic-pass' },
-    { store, env: ENV, fetchImpl: async () => jsonRes(503, { errorMessage: 'Service unavailable' }) });
+    { store, env: ENV, fetchImpl: capAware(async () => jsonRes(503, { errorMessage: 'Service unavailable' })), ...CAP_OPTS });
   assert.match(http.payload.error, /HTTP 503: Service unavailable/);
   assert.equal(http.payload.upstream.step, 'login');
   assert.equal(http.payload.upstream.status, 503);
@@ -574,7 +603,7 @@ test('proxy test shows exact target result and exit country, entered proxy not s
   };
   const out = await tax.incometaxAdminTestProxy(
     { proxy_url: 'socks5://synthetic-user:synthetic-pass@proxy.example:1088' },
-    { store, env: ENV, fetchImpl });
+    { store, env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
   assert.equal(out.status, 200);
   assert.equal(out.payload.proxy_test.reachable, true);
   assert.equal(out.payload.proxy_test.http_status, 200);
@@ -1142,4 +1171,422 @@ test('proxy test: exit service 429 falls back to ipapi.co', async () => {
   assert.equal(out.payload.proxy_test.exit.country_code, 'BD');
   assert.match(out.payload.proxy_test.generic.exit_failures[0], /ipwho\.is HTTP 429/);
   assert.equal(calls.length, 3);
+});
+
+test('cap solver failure: zero login POSTs, exact cap error', async () => {
+  const store = memStore();
+  let loginCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/public-login')) loginCalls += 1;
+    return jsonRes(200, bundle());
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl: capAware(fetchImpl),
+      solveCapChallenge: async () => { throw new Error('synthetic solve boom'); } });
+  assert.notEqual(out.status, 200);
+  assert.equal(loginCalls, 0);
+  assert.match(JSON.stringify(out.payload), /cap_solve_failed|solve failed/);
+});
+
+test('expired redeem token: no login POST', async () => {
+  const store = memStore();
+  let loginCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/checkhomosepense/challenge')) {
+      return jsonRes(200, { token: 'synthetic-challenge', format: 2, behavior: true,
+        expires: Date.now() + 120_000,
+        challenges: [{ protocol: 'hashwx', payload: { c: 'a'.repeat(64), d: 2, n: 16 } }] });
+    }
+    if (u.endsWith('/checkhomosepense/redeem')) {
+      return jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() - 1000 });
+    }
+    if (u.endsWith('/public-login')) loginCalls += 1;
+    return jsonRes(200, bundle());
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl, ...CAP_OPTS });
+  assert.notEqual(out.status, 200);
+  assert.equal(loginCalls, 0);
+  assert.match(JSON.stringify(out.payload), /expired/);
+});
+
+test('admin cap test reports stage timings, no token', async () => {
+  const fetchImpl = async () => jsonRes(200, bundle());
+  const out = await tax.incometaxAdminCapTest(
+    { env: ENV, fetchImpl: capAware(fetchImpl), ...CAP_OPTS });
+  assert.equal(out.status, 200);
+  assert.ok(out.payload.cap.stage_ms.challenge >= 0);
+  assert.ok(out.payload.cap.stage_ms.redeem >= 0);
+  assert.ok(out.payload.cap.expires_at);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-cap-token'), false);
+});
+
+// --- Cap failure stage/timings recording (Admin display source) ---
+
+function capChallengeRes(expires = Date.now() + 120_000) {
+  return jsonRes(200, {
+    token: 'synthetic-challenge', format: 2, behavior: true, expires,
+    challenges: [{ protocol: 'hashwx', payload: { c: 'a'.repeat(64), d: 2, n: 16 } }],
+  });
+}
+
+test('cap test solve failure records failed_stage + stage timings', async () => {
+  const fetchImpl = async (url) => (String(url).endsWith('/checkhomosepense/challenge')
+    ? capChallengeRes() : jsonRes(200, bundle()));
+  const out = await tax.incometaxAdminCapTest({
+    env: ENV, fetchImpl,
+    solveCapChallenge: async () => { throw new Error('synthetic solve boom'); },
+  });
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'cap_solve_failed');
+  const cap = out.payload.cap;
+  assert.equal(cap.failed_stage, 'solve');
+  assert.equal(cap.code, 'cap_solve_failed');
+  assert.equal(cap.source, 'test');
+  assert.equal(cap.proxy_source, 'direct');
+  assert.ok(cap.last_duration_ms >= 0);
+  assert.ok(cap.stage_ms.challenge >= 0);
+  assert.ok(cap.stage_ms.solve >= 0, 'failed stage timing recorded');
+  assert.equal(cap.stage_ms.redeem, undefined);
+  assert.match(cap.last_error, /synthetic solve boom/);
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-challenge'), false);
+  // Status endpoint source carries the same record.
+  assert.equal(tax.incometaxCapStatus().failed_stage, 'solve');
+});
+
+test('cap test challenge HTTP + network failures record challenge stage', async () => {
+  const httpOut = await tax.incometaxAdminCapTest({
+    env: ENV, fetchImpl: async () => jsonRes(500, { message: 'down' }), ...CAP_OPTS,
+  });
+  assert.equal(httpOut.payload.cap.failed_stage, 'challenge');
+  assert.equal(httpOut.payload.cap.code, 'cap_challenge_failed');
+  assert.ok(httpOut.payload.cap.stage_ms.challenge >= 0);
+  assert.equal(httpOut.payload.cap.stage_ms.solve, undefined);
+  assert.ok(httpOut.payload.cap.last_duration_ms >= 0);
+
+  const netOut = await tax.incometaxAdminCapTest({
+    env: ENV,
+    fetchImpl: async () => { throw new Error('synthetic network down'); },
+    ...CAP_OPTS,
+  });
+  assert.equal(netOut.payload.cap.failed_stage, 'challenge');
+  assert.ok(netOut.payload.cap.stage_ms.challenge >= 0);
+  assert.ok(netOut.payload.cap.last_duration_ms >= 0);
+  assert.match(netOut.payload.cap.last_error, /cap-challenge failed/);
+});
+
+test('cap test redeem HTTP + network failures record redeem stage, keep hashes', async () => {
+  const redeemHttp = async (url) => (String(url).endsWith('/checkhomosepense/challenge')
+    ? capChallengeRes() : jsonRes(403, { success: false, reason: 'bad solution' }));
+  const httpOut = await tax.incometaxAdminCapTest(
+    { env: ENV, fetchImpl: redeemHttp, ...CAP_OPTS });
+  assert.equal(httpOut.payload.cap.failed_stage, 'redeem');
+  assert.equal(httpOut.payload.cap.code, 'cap_redeem_failed');
+  assert.ok(httpOut.payload.cap.stage_ms.challenge >= 0);
+  assert.ok(httpOut.payload.cap.stage_ms.solve >= 0);
+  assert.ok(httpOut.payload.cap.stage_ms.redeem >= 0);
+  assert.equal(httpOut.payload.cap.hashes, 10);
+  assert.equal(httpOut.payload.cap.solve_duration_ms, 5);
+
+  const redeemNet = async (url) => {
+    if (String(url).endsWith('/checkhomosepense/challenge')) return capChallengeRes();
+    throw new Error('synthetic redeem network down');
+  };
+  const netOut = await tax.incometaxAdminCapTest(
+    { env: ENV, fetchImpl: redeemNet, ...CAP_OPTS });
+  assert.equal(netOut.payload.cap.failed_stage, 'redeem');
+  assert.ok(netOut.payload.cap.stage_ms.redeem >= 0);
+  assert.ok(netOut.payload.cap.last_duration_ms >= 0);
+});
+
+test('cap expired challenge / expired redeem token record their stage', async () => {
+  const expiredChallenge = await tax.incometaxAdminCapTest({
+    env: ENV,
+    fetchImpl: async () => capChallengeRes(Date.now() - 1000),
+    ...CAP_OPTS,
+  });
+  assert.equal(expiredChallenge.payload.cap.failed_stage, 'challenge');
+  assert.match(expiredChallenge.payload.cap.last_error, /expired before solving/);
+  assert.ok(expiredChallenge.payload.cap.stage_ms.challenge >= 0);
+
+  const expiredToken = await tax.incometaxAdminCapTest({
+    env: ENV,
+    fetchImpl: async (url) => (String(url).endsWith('/checkhomosepense/challenge')
+      ? capChallengeRes()
+      : jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() - 1000 })),
+    ...CAP_OPTS,
+  });
+  assert.equal(expiredToken.payload.cap.failed_stage, 'redeem');
+  assert.match(expiredToken.payload.cap.last_error, /expired before login/);
+  assert.ok(expiredToken.payload.cap.stage_ms.redeem >= 0);
+  assert.equal(JSON.stringify(expiredToken.payload).includes('synthetic-cap-token'), false);
+});
+
+test('cap success clears failed_stage/code; login failure payload carries cap', async () => {
+  const ok = await tax.incometaxAdminCapTest(
+    { env: ENV, fetchImpl: capAware(async () => jsonRes(200, bundle())), ...CAP_OPTS });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.payload.cap.failed_stage, null);
+  assert.equal(ok.payload.cap.code, '');
+  assert.equal(ok.payload.cap.last_error, '');
+
+  const store = memStore();
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    {
+      store, env: ENV,
+      fetchImpl: capAware(async () => jsonRes(200, bundle())),
+      solveCapChallenge: async () => { throw new Error('synthetic login solve boom'); },
+    });
+  assert.notEqual(out.status, 200);
+  assert.equal(out.payload.cap.failed_stage, 'solve');
+  assert.equal(out.payload.cap.source, 'login');
+  assert.ok(out.payload.cap.stage_ms.solve >= 0);
+  assert.ok(out.payload.cap.last_duration_ms >= 0);
+});
+
+// --- Cap expiry fail-closed + challenge/token margin ---
+
+// challengeExpires/redeemExpires: value, () => value (computed at call
+// time), or undefined to omit the field entirely.
+function capExpiryHarness({ challengeExpires, redeemExpires, solve } = {}) {
+  const calls = { challenge: 0, solve: 0, redeem: 0, login: 0 };
+  const resolve = (value) => (typeof value === 'function' ? value() : value);
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/checkhomosepense/challenge')) {
+      calls.challenge += 1;
+      const expires = resolve(challengeExpires);
+      return jsonRes(200, {
+        token: 'synthetic-challenge', format: 2, behavior: true,
+        ...(expires === undefined ? {} : { expires }),
+        challenges: [{ protocol: 'hashwx', payload: { c: 'a'.repeat(64), d: 2, n: 16 } }],
+      });
+    }
+    if (u.endsWith('/checkhomosepense/redeem')) {
+      calls.redeem += 1;
+      const expires = resolve(redeemExpires);
+      return jsonRes(200, {
+        success: true, token: 'synthetic-cap-token',
+        ...(expires === undefined ? {} : { expires }),
+      });
+    }
+    if (u.endsWith('/public-login')) calls.login += 1;
+    return jsonRes(200, bundle());
+  };
+  const solveCapChallenge = async (...args) => {
+    calls.solve += 1;
+    return solve ? solve(...args) : capSolveStub(...args);
+  };
+  const login = () => tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store: memStore(), env: ENV, fetchImpl, solveCapChallenge });
+  return { calls, login };
+}
+
+const CAP_INVALID_EXPIRIES = [
+  undefined, null, '', 'not-a-date', true, false, {}, [], 0, -1,
+  () => Date.now() + 48 * 60 * 60 * 1000, // implausibly far ahead
+];
+
+test('cap challenge missing/invalid expiry fails closed before solving', async () => {
+  for (const challengeExpires of CAP_INVALID_EXPIRIES) {
+    const { calls, login } = capExpiryHarness({
+      challengeExpires,
+      redeemExpires: () => Date.now() + 120_000,
+    });
+    const out = await login();
+    assert.notEqual(out.status, 200, `expires=${JSON.stringify(challengeExpires)}`);
+    assert.equal(out.payload.code, 'cap_challenge_failed');
+    assert.match(out.payload.error, /challenge expiry is missing or invalid/);
+    assert.deepEqual(calls, { challenge: 1, solve: 0, redeem: 0, login: 0 });
+  }
+});
+
+test('cap challenge inside expiry margin is not solved', async () => {
+  const { calls, login } = capExpiryHarness({
+    challengeExpires: () => Date.now() + 5_000,
+    redeemExpires: () => Date.now() + 120_000,
+  });
+  const out = await login();
+  assert.notEqual(out.status, 200);
+  assert.equal(out.payload.code, 'cap_challenge_failed');
+  assert.match(out.payload.error, /challenge expired before solving/);
+  assert.deepEqual(calls, { challenge: 1, solve: 0, redeem: 0, login: 0 });
+});
+
+test('cap challenge margin consumed by solving blocks redeem', async () => {
+  const { calls, login } = capExpiryHarness({
+    challengeExpires: () => Date.now() + 10_600,
+    redeemExpires: () => Date.now() + 120_000,
+    solve: async () => {
+      await new Promise((resolve) => { setTimeout(resolve, 900); });
+      return capSolveStub();
+    },
+  });
+  const out = await login();
+  assert.notEqual(out.status, 200);
+  assert.equal(out.payload.code, 'cap_challenge_failed');
+  assert.match(out.payload.error, /challenge expired before redeem/);
+  assert.deepEqual(calls, { challenge: 1, solve: 1, redeem: 0, login: 0 });
+});
+
+test('cap token missing/invalid expiry fails closed before login', async () => {
+  for (const redeemExpires of CAP_INVALID_EXPIRIES) {
+    const { calls, login } = capExpiryHarness({
+      challengeExpires: () => Date.now() + 120_000,
+      redeemExpires,
+    });
+    const out = await login();
+    assert.notEqual(out.status, 200, `expires=${JSON.stringify(redeemExpires)}`);
+    assert.equal(out.payload.code, 'cap_redeem_failed');
+    assert.match(out.payload.error, /token expiry is missing or invalid/);
+    assert.deepEqual(calls, { challenge: 1, solve: 1, redeem: 1, login: 0 });
+  }
+});
+
+test('cap token inside expiry margin is not used for login', async () => {
+  const { calls, login } = capExpiryHarness({
+    challengeExpires: () => Date.now() + 120_000,
+    redeemExpires: () => Date.now() + 5_000,
+  });
+  const out = await login();
+  assert.notEqual(out.status, 200);
+  assert.equal(out.payload.code, 'cap_redeem_failed');
+  assert.match(out.payload.error, /token expired before login/);
+  assert.deepEqual(calls, { challenge: 1, solve: 1, redeem: 1, login: 0 });
+});
+
+test('cap expiry accepts ISO, epoch-seconds and numeric-string forms', async () => {
+  const forms = [
+    {
+      challengeExpires: () => new Date(Date.now() + 120_000).toISOString(),
+      redeemExpires: () => Math.floor((Date.now() + 120_000) / 1000),
+    },
+    {
+      challengeExpires: () => String(Date.now() + 120_000),
+      redeemExpires: () => new Date(Date.now() + 120_000).toISOString(),
+    },
+  ];
+  for (const form of forms) {
+    const { calls, login } = capExpiryHarness(form);
+    const out = await login();
+    assert.equal(out.status, 200, JSON.stringify(out.payload));
+    assert.deepEqual(calls, { challenge: 1, solve: 1, redeem: 1, login: 1 });
+  }
+});
+
+// --- Overall cap deadline: challenge+solve+redeem share ONE deadline ---
+
+test('cap deadline: hung challenge fetch is cut at overall deadline', async () => {
+  let solveCalls = 0;
+  let challengeSignal = null;
+  const fetchImpl = async (url, init) => {
+    challengeSignal = init.signal;
+    // Ignores the abort signal and answers long past the deadline.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return capChallengeRes();
+  };
+  const started = Date.now();
+  const out = await tax.incometaxAdminCapTest({
+    env: ENV, fetchImpl, capDeadlineMs: 120,
+    solveCapChallenge: async () => { solveCalls += 1; return capSolveStub(); },
+  });
+  assert.ok(Date.now() - started < 450, 'challenge bounded by overall deadline');
+  assert.equal(out.status, 502);
+  assert.equal(out.payload.code, 'cap_deadline_exceeded');
+  assert.equal(out.payload.cap.failed_stage, 'challenge');
+  assert.ok(out.payload.cap.stage_ms.challenge >= 0);
+  assert.equal(solveCalls, 0);
+  assert.ok(challengeSignal instanceof AbortSignal);
+  assert.equal(challengeSignal.aborted, true);
+});
+
+test('cap deadline: solver gets deadlineAt+signal, hung solve cut, no redeem', async () => {
+  let redeemCalls = 0;
+  let solveOptions = null;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/checkhomosepense/challenge')) return capChallengeRes();
+    redeemCalls += 1;
+    return jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() + 120_000 });
+  };
+  const before = Date.now();
+  const started = Date.now();
+  const out = await tax.incometaxAdminCapTest({
+    env: ENV, fetchImpl, capDeadlineMs: 150,
+    solveCapChallenge: async (challenge, options) => {
+      solveOptions = options;
+      await new Promise((_, reject) => {
+        options.signal.addEventListener('abort',
+          () => reject(options.signal.reason), { once: true });
+      });
+      return capSolveStub();
+    },
+  });
+  assert.ok(Date.now() - started < 600, 'solve bounded by overall deadline');
+  assert.equal(out.payload.code, 'cap_deadline_exceeded');
+  assert.equal(out.payload.cap.failed_stage, 'solve');
+  assert.equal(redeemCalls, 0);
+  assert.ok(solveOptions.deadlineAt >= before + 100
+    && solveOptions.deadlineAt <= before + 250,
+  `deadlineAt propagated: ${solveOptions.deadlineAt - before} ms`);
+  assert.ok(solveOptions.timeoutMs > 0 && solveOptions.timeoutMs <= 150);
+  assert.ok(solveOptions.signal instanceof AbortSignal);
+  assert.equal(solveOptions.signal.aborted, true);
+});
+
+test('cap deadline: hung redeem fetch is cut at overall deadline', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/checkhomosepense/challenge')) return capChallengeRes();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() + 120_000 });
+  };
+  const started = Date.now();
+  const out = await tax.incometaxAdminCapTest(
+    { env: ENV, fetchImpl, capDeadlineMs: 150, ...CAP_OPTS });
+  assert.ok(Date.now() - started < 450, 'redeem bounded by overall deadline');
+  assert.equal(out.payload.code, 'cap_deadline_exceeded');
+  assert.equal(out.payload.cap.failed_stage, 'redeem');
+  assert.equal(out.payload.cap.hashes, 10, 'solve hashes kept on redeem deadline');
+  assert.equal(JSON.stringify(out.payload).includes('synthetic-cap-token'), false);
+});
+
+test('cap deadline is overall, not per-stage', async () => {
+  // Challenge 70 ms + solve 70 ms: each under the 120 ms deadline,
+  // together over it, so redeem must never be spent.
+  let redeemCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/checkhomosepense/challenge')) {
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      return capChallengeRes();
+    }
+    redeemCalls += 1;
+    return jsonRes(200, { success: true, token: 'synthetic-cap-token', expires: Date.now() + 120_000 });
+  };
+  const started = Date.now();
+  const out = await tax.incometaxAdminCapTest({
+    env: ENV, fetchImpl, capDeadlineMs: 120,
+    solveCapChallenge: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      return capSolveStub();
+    },
+  });
+  assert.ok(Date.now() - started < 450);
+  assert.equal(out.payload.code, 'cap_deadline_exceeded');
+  assert.equal(out.payload.cap.failed_stage, 'solve');
+  assert.equal(redeemCalls, 0);
+});
+
+test('cap deadline: success inside a short overall deadline still passes', async () => {
+  const out = await tax.incometaxAdminCapTest({
+    env: ENV,
+    fetchImpl: capAware(async () => jsonRes(200, bundle())),
+    capDeadlineMs: 5000,
+    ...CAP_OPTS,
+  });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.cap.failed_stage, null);
 });

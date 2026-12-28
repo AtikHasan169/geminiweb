@@ -105,6 +105,27 @@ const CONFIG_CACHE_TTL_MS = 60_000;
 const TOKEN_WORKER_INTERVAL_MS = 60_000;
 const TOKEN_REFRESH_LEAD_MS = 120_000;
 const TOKEN_WORKER_FAILURE_BACKOFF_MS = 15 * 60_000;
+// Cross-instance lease: renewed while held so slow portal/Mongo work
+// cannot outlive it and let a second instance rotate the same token.
+const LEASE_TTL_MS = 90_000;
+const LEASE_RENEW_MS = 30_000;
+const LEASE_WAIT_MS = 95_000;
+// Whole-check / admin-mutation holders may legitimately run minutes
+// (several 30s upstream timeouts); waiters for those paths wait longer.
+const LEASE_WAIT_LONG_MS = 240_000;
+const LEASE_MAX_HOLD_MS = 300_000;
+// expires_in trust bounds: missing/invalid gets a short assumed life
+// (worker refreshes well before it), absurd values are capped, and
+// expiry is counted from request start, not response receipt.
+const EXPIRES_IN_FALLBACK_S = 300;
+const EXPIRES_IN_MAX_S = 3600;
+
+function boundedExpiresIn(raw) {
+  const parsed = typeof raw === 'number' ? raw
+    : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+  if (!Number.isInteger(parsed) || parsed <= 0) return EXPIRES_IN_FALLBACK_S;
+  return Math.min(parsed, EXPIRES_IN_MAX_S);
+}
 
 function codedError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -234,6 +255,11 @@ function normalizeState(state) {
   let expires = Number(source.access_expires_at);
   // Tolerate a millisecond epoch written by another implementation.
   if (Number.isFinite(expires) && expires > 4_102_444_800) expires /= 1000;
+  // A stored expiry far beyond any plausible token life is not
+  // trusted: treat as expired so the refresh token is exchanged.
+  if (Number.isFinite(expires) && expires > Date.now() / 1000 + EXPIRES_IN_MAX_S + 60) {
+    expires = 0;
+  }
   const draftId = source.check_draft_id;
   return {
     refresh_token: typeof source.refresh_token === 'string' ? source.refresh_token.trim() : '',
@@ -503,15 +529,21 @@ function resolveDocStore(env, options) {
       loadDoc: async (id) => (await mongoDocStore()).loadDoc(id),
       saveDoc: async (id, doc) => (await mongoDocStore()).saveDoc(id, doc),
       deleteDoc: async (id) => (await mongoDocStore()).deleteDoc(id),
+      // Fail closed: a real Mongo store without lease support must not
+      // silently drop cross-instance protection.
       acquireLease: async (id, owner, ttlMs) => {
         const store = await mongoDocStore();
-        return store.acquireLease ? store.acquireLease(id, owner, ttlMs) : true;
+        if (!store.acquireLease) {
+          throw codedError(502, 'upstream_error', 'MongoDB state store lease is unavailable.');
+        }
+        return store.acquireLease(id, owner, ttlMs);
       },
       releaseLease: async (id, owner) => {
         const store = await mongoDocStore();
         if (store.releaseLease) return store.releaseLease(id, owner);
         return undefined;
       },
+      supportsAuxDocs: true,
     };
   }
   return {
@@ -520,6 +552,10 @@ function resolveDocStore(env, options) {
       ? (id, owner, ttlMs) => injected.acquireLease(id, owner, ttlMs) : undefined,
     releaseLease: injected && injected.releaseLease
       ? (id, owner) => injected.releaseLease(id, owner) : undefined,
+    // Per-document load/saveState-only test stores cannot hold the
+    // attempt-marker doc; a store with saveDoc can, and marker
+    // failures there fail closed.
+    supportsAuxDocs: Boolean(injected && typeof injected.saveDoc === 'function'),
   };
 }
 
@@ -549,6 +585,7 @@ async function readJsonResponse(res) {
 }
 
 async function exchangeRefreshToken(fetchImpl, refreshToken) {
+  const startedAtS = Date.now() / 1000;
   let res;
   try {
     res = await fetchImpl(`${BASE}/auth/v1/oauth/token`, {
@@ -603,7 +640,10 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
         + 'token in the browser or any script, the server owns its rotation.',
       );
     }
-    const ambiguousRefresh = status >= 500 || status === 0 || status >= 200;
+    // Only 400/401 above prove the token dead. 403/404/429/5xx/2xx-
+    // without-token may mean upstream rotated (or a WAF intervened):
+    // ambiguous, never auto-retry the same token.
+    const ambiguousRefresh = true;
     throw Object.assign(
       codedError(
         502,
@@ -613,13 +653,14 @@ async function exchangeRefreshToken(fetchImpl, refreshToken) {
       { ambiguousRefresh, loginNeeded: ambiguousRefresh },
     );
   }
-  const parsedExpires = Number.parseInt(body.expires_in, 10);
+  const expiresIn = boundedExpiresIn(body.expires_in);
   return {
     accessToken,
     refreshToken: typeof body.refresh_token === 'string' && body.refresh_token.trim()
       ? body.refresh_token.trim()
       : refreshToken,
-    expiresIn: Number.isFinite(parsedExpires) && parsedExpires > 0 ? parsedExpires : 899,
+    expiresIn,
+    accessExpiresAt: startedAtS + expiresIn,
   };
 }
 
@@ -841,15 +882,19 @@ function upstreamErrorText(body) {
 }
 
 const DRAFT_LIMIT_PATTERN = /limit|maximum|max\b|exceed|too many|quota|already have|not allowed to create/;
-const DRAFT_UNUSABLE_PATTERN = /not found|does not exist|no such|locked|already (verified|submitted|completed|checked)|submitted|completed|not editable|cannot (be )?(edited|modified|updated)/;
+const DRAFT_UNUSABLE_PATTERN = /not found|does not exist|no such (registration|application|draft)|already (verified|submitted|completed|checked)|(registration|application|draft) (is )?(locked|submitted|completed)|not editable|cannot (be )?(edited|modified|updated)/;
 
-// A save/check failure that means THIS draft can no longer be reused
-// (gone, locked, submitted, or its NID already verified). Auth failures
-// and 5xx are not draft problems and never trigger a recreate.
+// A save/check failure that PROVES this draft can no longer be reused
+// (gone, locked, submitted, or its NID already verified). Only 404/410
+// prove that alone; 400/409/422 need proven-gone/locked/submitted text
+// (a bare validation error must never delete the sole draft), and
+// auth/403/429/5xx/network failures are never draft problems.
 function isDraftUnusable(status, body) {
-  if ([400, 404, 409, 410, 422].includes(status)) return true;
-  if (status >= 200 && status < 300) return false;
-  return DRAFT_UNUSABLE_PATTERN.test(upstreamErrorText(body));
+  if (status === 404 || status === 410) return true;
+  if ([400, 409, 422].includes(status)) {
+    return DRAFT_UNUSABLE_PATTERN.test(upstreamErrorText(body));
+  }
+  return false;
 }
 
 function draftUnusableError(what, status) {
@@ -924,6 +969,14 @@ async function saveAndCheckDraft(fetchImpl, token, draftId, idNumber, dobIso, ph
     token,
   );
   throwIfPortalAuth(checked.status);
+  // HTTP success gate: a 403/429/5xx body containing PASSED is not a
+  // result. Proven draft-gone still recreates; anything else fails.
+  if (checked.status < 200 || checked.status >= 300) {
+    if (isDraftUnusable(checked.status, checked.body)) {
+      throw draftUnusableError(kind === 'brc' ? 'BRN check' : 'NID check', checked.status);
+    }
+    throw upstreamFailure(kind === 'brc' ? 'BRN check' : 'NID check', checked.status);
+  }
   const content = checked.body.content;
   if (!content || typeof content !== 'object' || Array.isArray(content)
     || content.checkStatus === null || content.checkStatus === undefined
@@ -969,13 +1022,40 @@ async function createCheckDraft(fetchImpl, token, persistDraftId, knownDrafts = 
   const created = await callPortal(fetchImpl, 'POST', `${API}/registrations`, token, {
     registrationType: 'NEW_PASSPORT',
   });
-  const draftId = created.body.content && typeof created.body.content === 'object'
+  const rawDraftId = created.body.content && typeof created.body.content === 'object'
     ? created.body.content.id
     : undefined;
+  const draftId = (typeof rawDraftId === 'string' || typeof rawDraftId === 'number')
+    && String(rawDraftId).trim() !== ''
+    ? rawDraftId
+    : undefined;
   throwIfPortalAuth(created.status);
-  if (created.status < 200 || created.status >= 300 || draftId === null || draftId === undefined) {
+  if (created.status < 200 || created.status >= 300 || draftId === undefined) {
+    // Ambiguous create (response lost / 5xx / 2xx without id): the
+    // draft may exist upstream. Reconcile once and adopt a matching
+    // check draft instead of orphaning a slot and creating another.
+    if (created.status === 0 || created.status >= 500
+      || (created.status >= 200 && created.status < 300)) {
+      const relist = await callPortal(fetchImpl, 'GET', `${API}/registrations`, token);
+      throwIfPortalAuth(relist.status);
+      if (relist.status >= 200 && relist.status < 300) {
+        const listed = extractDrafts(relist.body.content) || [];
+        const knownIds = new Set((drafts || []).map((draft) => String(draft && draft.id)));
+        const matching = listed.filter(
+          (draft) => draft && isMatchingCheckDraft(draft)
+            && (typeof draft.id === 'string' || typeof draft.id === 'number')
+            && String(draft.id).trim() !== ''
+            && !knownIds.has(String(draft.id)),
+        );
+        if (matching.length > 0) {
+          const adoptedId = String(oldestMatchingDraft(matching).id);
+          await persistDraftId(adoptedId);
+          return adoptedId;
+        }
+      }
+    }
     const limitLike = DRAFT_LIMIT_PATTERN.test(upstreamErrorText(created.body))
-      || drafts.length >= 5;
+      || (drafts.length >= 5 && [400, 409, 422].includes(created.status));
     if (limitLike) {
       throw codedError(
         502,
@@ -1287,22 +1367,83 @@ function hasUsableAccessToken(state) {
 // overlap / second replica exchanging the same one-time refresh token.
 // Real Mongo stores provide an atomic lease; injected single-process
 // test stores may omit it (the FIFO already serializes them).
-async function acquireStateLease(store) {
-  if (!store.acquireLease) return { leased: false, release: async () => {} };
+// In-process reentrancy: every e-Passport operation already runs on
+// the one FIFO queue, so a nested lease request from the holder (whole
+// check -> exchange / draft persist) is the same critical section, not
+// a second instance. Cross-instance exclusion is the Mongo lease.
+const heldLeases = new Map();
+
+async function acquireStateLease(store, waitMs = LEASE_WAIT_MS) {
+  if (!store.acquireLease) {
+    return { leased: false, assertHeld: () => {}, release: async () => {} };
+  }
+  const held = heldLeases.get(LEASE_ID);
+  if (held) {
+    held.count += 1;
+    let released = false;
+    return {
+      leased: true,
+      assertHeld: held.assertHeld,
+      release: async () => {
+        if (released) return;
+        released = true;
+        await held.releaseEntry();
+      },
+    };
+  }
   const owner = crypto.randomUUID();
-  const deadline = Date.now() + 95_000;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     let acquired;
     try {
-      acquired = await store.acquireLease(LEASE_ID, owner, 90_000);
-    } catch {
+      acquired = await store.acquireLease(LEASE_ID, owner, LEASE_TTL_MS);
+    } catch (err) {
+      if (err && err.code && err.status) throw err;
       throw codedError(502, 'upstream_error', 'MongoDB state store is unreachable.');
     }
     if (acquired) {
+      const entry = { count: 1, lost: false, timer: null, assertHeld: null };
+      entry.assertHeld = () => {
+        if (entry.lost) {
+          throw codedError(
+            502,
+            'upstream_error',
+            'e-Passport session lease was lost to another instance; the operation was stopped before writing shared state. Try again shortly.',
+          );
+        }
+      };
+      // Renewal (same owner re-acquire extends expiry in Mongo). A
+      // failed renewal fences later writes via assertHeld.
+      const heldSinceMs = Date.now();
+      entry.timer = setInterval(() => {
+        // Max-hold cap: a hung holder must not renew forever and
+        // permanently block the other instance.
+        if (Date.now() - heldSinceMs > LEASE_MAX_HOLD_MS) {
+          entry.lost = true;
+          clearInterval(entry.timer);
+          return;
+        }
+        store.acquireLease(LEASE_ID, owner, LEASE_TTL_MS)
+          .then((renewed) => { if (!renewed) entry.lost = true; })
+          .catch(() => { entry.lost = true; });
+      }, LEASE_RENEW_MS);
+      if (typeof entry.timer.unref === 'function') entry.timer.unref();
+      entry.releaseEntry = async () => {
+        entry.count -= 1;
+        if (entry.count > 0) return;
+        clearInterval(entry.timer);
+        heldLeases.delete(LEASE_ID);
+        try { await store.releaseLease(LEASE_ID, owner); } catch { /* expires */ }
+      };
+      heldLeases.set(LEASE_ID, entry);
+      let released = false;
       return {
         leased: true,
+        assertHeld: entry.assertHeld,
         release: async () => {
-          try { await store.releaseLease(LEASE_ID, owner); } catch { /* expires */ }
+          if (released) return;
+          released = true;
+          await entry.releaseEntry();
         },
       };
     }
@@ -1313,10 +1454,10 @@ async function acquireStateLease(store) {
   }
 }
 
-async function withStateLease(store, task) {
-  const lease = await acquireStateLease(store);
+async function withStateLease(store, task, waitMs = LEASE_WAIT_MS) {
+  const lease = await acquireStateLease(store, waitMs);
   try {
-    return await task(lease.leased);
+    return await task(lease.leased, lease);
   } finally {
     await lease.release();
   }
@@ -1326,11 +1467,68 @@ function refreshHash(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
+// Attempt-marker doc: {markers: {refreshHash: attempted_at_s}} plus
+// legacy {refresh_hash, attempted_at}. Multiple quarantined hashes
+// coexist: a new attempt never overwrites another token's quarantine,
+// and clearing one hash never deletes another instance's marker.
+function markerHashes(doc) {
+  const hashes = new Map();
+  if (doc && typeof doc === 'object') {
+    if (doc.markers && typeof doc.markers === 'object') {
+      for (const [hash, at] of Object.entries(doc.markers)) {
+        if (hash) hashes.set(hash, Number(at) || 0);
+      }
+    }
+    if (typeof doc.refresh_hash === 'string' && doc.refresh_hash) {
+      if (!hashes.has(doc.refresh_hash)) {
+        hashes.set(doc.refresh_hash, Number(doc.attempted_at) || 0);
+      }
+    }
+  }
+  return hashes;
+}
+
+async function readAttemptMarkers(store) {
+  try {
+    return markerHashes(await loadDocOr502(store, ATTEMPT_ID));
+  } catch (err) {
+    // Fail closed where the store can hold aux docs: an unreadable
+    // quarantine must not become "no quarantine". Per-document test
+    // stores without aux docs keep the old no-marker behaviour.
+    if (store.supportsAuxDocs) throw err;
+    return new Map();
+  }
+}
+
+async function writeAttemptMarkers(store, hashes) {
+  if (hashes.size === 0) {
+    await store.deleteDoc(ATTEMPT_ID);
+    return;
+  }
+  const markers = {};
+  for (const [hash, at] of hashes) markers[hash] = at;
+  const [firstHash, firstAt] = hashes.entries().next().value;
+  await store.saveDoc(ATTEMPT_ID, {
+    _id: ATTEMPT_ID,
+    markers,
+    refresh_hash: firstHash,
+    attempted_at: firstAt,
+  });
+}
+
+async function clearAttemptMarker(store, hash) {
+  try {
+    const hashes = await readAttemptMarkers(store);
+    if (!hashes.delete(hash)) return;
+    await writeAttemptMarkers(store, hashes);
+  } catch { /* quarantine stays; login/seed replacement clears it */ }
+}
+
 async function exchangeForAccessToken({
   fetchImpl, store, stateSecret, cache, storedRefreshToken, seedRefreshToken,
-  forceExchange = false, alreadyLeased = false,
+  forceExchange = false, alreadyLeased = null, heldLease = null, visitedRefreshHashes = new Set(),
 }) {
-  const run = async (leased) => {
+  const run = async (leased, lease = { assertHeld: () => {} }) => {
     // Fresh read inside a real cross-instance lease: another instance
     // may have rotated while this job waited in either queue. Without
     // a lease the in-process FIFO + caller re-read already serialize.
@@ -1345,10 +1543,21 @@ async function exchangeForAccessToken({
       || (leased && cache.state.value.access_token !== preLeaseAccess))
       && hasUsableAccessToken(cache.state.value)) {
       if (cache.pendingStatePersist) {
+        // Retry the outstanding persist before using the token; a
+        // newer stored rotation (different refresh token) wins and
+        // the pending copy is dropped instead of overwriting it.
+        if (leased && fresh && fresh.present && !fresh.error
+          && fresh.value.refresh_token
+          && fresh.value.refresh_token !== cache.state.value.refresh_token
+          && hasUsableAccessToken(fresh.value)) {
+          cache.state = fresh;
+          cache.pendingStatePersist = false;
+          return fresh.value.access_token;
+        }
+        lease.assertHeld();
         const doc = encodeStateDoc(cache.state.value, stateSecret);
         await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
         cache.pendingStatePersist = false;
-        try { await store.deleteDoc(ATTEMPT_ID); } catch { /* marker hash differs now */ }
       }
       return cache.state.value.access_token;
     }
@@ -1365,8 +1574,17 @@ async function exchangeForAccessToken({
     // Quarantine: a previous attempt with this exact token may have
     // rotated upstream before its response/persist was lost. Retrying
     // it can revoke the grant, so require a fresh portal login.
-    const attemptDoc = await loadDocOr502(store, ATTEMPT_ID).catch(() => null);
-    if (attemptDoc && attemptDoc.refresh_hash === refreshHash(firstCandidate)) {
+    const candidateHash = refreshHash(firstCandidate);
+    if (visitedRefreshHashes.has(candidateHash)) {
+      throw loginNeededError(
+        502,
+        'upstream_error',
+        'e-Passport token refresh already failed for this token in this attempt; '
+        + 'it will not be exchanged again. Log in again with hCaptcha to refresh the shared session.',
+      );
+    }
+    const markers = await readAttemptMarkers(store);
+    if (markers.has(candidateHash)) {
       if (cache.tokenWorker) cache.tokenWorker.loginNeeded = true;
       throw loginNeededError(
         502,
@@ -1378,17 +1596,17 @@ async function exchangeForAccessToken({
     }
     // Marker first: if this process dies after upstream rotation but
     // before persisting, the next instance quarantines instead of reuse.
+    markers.set(candidateHash, Date.now() / 1000);
     try {
-      await store.saveDoc(ATTEMPT_ID, {
-        _id: ATTEMPT_ID,
-        refresh_hash: refreshHash(firstCandidate),
-        attempted_at: Date.now() / 1000,
-      });
+      lease.assertHeld();
+      await writeAttemptMarkers(store, markers);
     } catch (err) {
+      if (err && err.code && err.status) throw err;
       // Injected per-document test stores may not accept extra docs;
-      // the real Mongo store does. Other write failures abort before
-      // exchanging, so no rotation can be lost.
-      if (!/not writable/i.test(String(err && err.message))) {
+      // the real Mongo store does. Where aux docs are supported a
+      // marker write failure aborts before exchanging, so no
+      // rotation can be lost unquarantined.
+      if (store.supportsAuxDocs || !/not writable/i.test(String(err && err.message))) {
         throw codedError(502, 'upstream_error', 'MongoDB state store is unreachable.');
       }
     }
@@ -1402,24 +1620,28 @@ async function exchangeForAccessToken({
         if (err.loginNeeded) cache.tokenWorker.loginNeeded = true;
       }
       if (!err.ambiguousRefresh) {
-        // Definitive rejection (400/401): token is dead, marker moot.
-        try { await store.deleteDoc(ATTEMPT_ID); } catch { /* ignore */ }
+        // Definitive rejection (400/401): token is dead, its marker
+        // is moot; other quarantined hashes stay.
+        await clearAttemptMarker(store, candidateHash);
         // Another writer may have rotated meanwhile: one fallback with
         // the freshest stored state, never the failed token again.
         const reread = await fetchStateEntry(store, stateSecret).catch(() => null);
-        if (reread && !reread.error) {
+        if (reread && !reread.error && !cache.pendingStatePersist) {
           cache.state = reread;
           if (hasUsableAccessToken(reread.value)) {
             if (cache.tokenWorker) cache.tokenWorker.loginNeeded = false;
             return reread.value.access_token;
           }
           if (reread.value.refresh_token
-            && reread.value.refresh_token !== firstCandidate) {
+            && reread.value.refresh_token !== firstCandidate
+            && visitedRefreshHashes.size < 1) {
             return exchangeForAccessToken({
               fetchImpl, store, stateSecret, cache,
               storedRefreshToken: reread.value.refresh_token,
               seedRefreshToken: '',
               alreadyLeased: leased,
+              heldLease: lease,
+              visitedRefreshHashes: new Set([...visitedRefreshHashes, candidateHash]),
             });
           }
         }
@@ -1429,13 +1651,14 @@ async function exchangeForAccessToken({
     const nextState = {
       refresh_token: exchanged.refreshToken,
       access_token: exchanged.accessToken,
-      access_expires_at: Date.now() / 1000 + exchanged.expiresIn,
+      access_expires_at: exchanged.accessExpiresAt,
       check_draft_id: (cache.state && cache.state.value.check_draft_id)
         || (fresh && fresh.value.check_draft_id) || '',
     };
     cache.state = stateEntry(nextState, true, Date.now() / 1000);
     const doc = encodeStateDoc(nextState, stateSecret);
     try {
+      lease.assertHeld();
       await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
       cache.pendingStatePersist = false;
     } catch (err) {
@@ -1444,7 +1667,7 @@ async function exchangeForAccessToken({
       cache.pendingStatePersist = true;
       throw err;
     }
-    try { await store.deleteDoc(ATTEMPT_ID); } catch { /* hash differs now */ }
+    await clearAttemptMarker(store, candidateHash);
     if (cache.tokenWorker) {
       cache.tokenWorker.lastOkAt = Date.now() / 1000;
       cache.tokenWorker.lastErrorAt = null;
@@ -1454,7 +1677,9 @@ async function exchangeForAccessToken({
     }
     return exchanged.accessToken;
   };
-  return alreadyLeased ? run(true) : withStateLease(store, run);
+  return alreadyLeased === null
+    ? withStateLease(store, run)
+    : run(alreadyLeased, heldLease || { assertHeld: () => {} });
 }
 
 // kind 'nid' is the bookmarklet contract (POST /api/nid/epassport);
@@ -1496,6 +1721,7 @@ async function epassportCheck(body, options, kind) {
   // session. Bounded: past EPASSPORT_MAX_QUEUED_CHECKS running+waiting
   // checks, answer busy at once instead of queueing without limit.
   const queued = enqueueCheck(async () => {
+    let checkLease = null;
     try {
       const cache = getEpassportCache(env, options);
       // Panel config first (from memory within its TTL, reloaded once
@@ -1526,6 +1752,11 @@ async function epassportCheck(body, options, kind) {
         );
       }
       const seedRefreshToken = effective.refresh_token;
+      // Whole-check cross-instance lease: token exchange, draft
+      // reconcile/create/delete and the check itself are one critical
+      // section, so a redeploy overlap cannot interleave draft/session
+      // work. Nested exchange/draft-persist leases reenter this hold.
+      checkLease = await acquireStateLease(store, LEASE_WAIT_LONG_MS);
 
       // Token state: cold-loaded once, then served from memory. A
       // still-valid cached access token means this check makes zero
@@ -1538,7 +1769,7 @@ async function epassportCheck(body, options, kind) {
       }
 
       let accessToken = '';
-      if (hasUsableAccessToken(cache.state.value)) {
+      if (hasUsableAccessToken(cache.state.value) && !cache.pendingStatePersist) {
         accessToken = cache.state.value.access_token;
       } else {
         // Refresh needed. Unless the state was just cold-loaded above,
@@ -1549,9 +1780,11 @@ async function epassportCheck(body, options, kind) {
           cache.state = await fetchStateEntry(store, stateSecret);
           if (cache.state.error) throw cache.state.error;
         }
-        if (hasUsableAccessToken(cache.state.value)) {
+        if (hasUsableAccessToken(cache.state.value) && !cache.pendingStatePersist) {
           accessToken = cache.state.value.access_token;
         } else {
+          // Pending persist: exchangeForAccessToken retries only the
+          // persist before the token is used, never re-exchanges.
           accessToken = await exchangeForAccessToken({
             fetchImpl,
             store,
@@ -1569,7 +1802,7 @@ async function epassportCheck(body, options, kind) {
       const draftStore = {
         id: cache.state.value.check_draft_id || '',
         persist: async (id) => {
-          await withStateLease(store, async (leased) => {
+          await withStateLease(store, async (leased, lease) => {
             // Merge onto freshest state so a rotation by another
             // instance is never overwritten with stale tokens.
             let base = cache.state.value;
@@ -1579,6 +1812,7 @@ async function epassportCheck(body, options, kind) {
             }
             const nextState = { ...base, check_draft_id: id };
             const doc = encodeStateDoc(nextState, stateSecret);
+            lease.assertHeld();
             await storeWriteOr502(() => store.saveDoc(STATE_ID, doc));
             cache.state = stateEntry(nextState, true, docUpdatedAt(doc));
             cache.pendingStatePersist = false;
@@ -1596,10 +1830,15 @@ async function epassportCheck(body, options, kind) {
         // stored state once (another writer may already have rotated),
         // otherwise force one refresh exchange — rotation persisted
         // before use — and retry the check exactly once.
-        cache.state = await fetchStateEntry(store, stateSecret);
-        if (cache.state.error) throw cache.state.error;
+        // Never discard a pending unpersisted rotation on reload:
+        // it is the newest session; force-exchange its refresh token.
+        if (!cache.pendingStatePersist) {
+          cache.state = await fetchStateEntry(store, stateSecret);
+          if (cache.state.error) throw cache.state.error;
+        }
         let retryToken = '';
-        if (hasUsableAccessToken(cache.state.value)
+        if (!cache.pendingStatePersist
+          && hasUsableAccessToken(cache.state.value)
           && cache.state.value.access_token !== accessToken) {
           retryToken = cache.state.value.access_token;
         } else {
@@ -1646,6 +1885,8 @@ async function epassportCheck(body, options, kind) {
         return result;
       }
       return errorPayload(502, 'upstream_error', 'e-Passport check failed.');
+    } finally {
+      if (checkLease) await checkLease.release();
     }
   }, { bounded: true });
   if (!queued) {
@@ -1821,7 +2062,9 @@ async function refreshStatusCache(cache, store, env, stateSecret) {
     }
     if (!transportFailed || hadCache) {
       if (freshConfig) cache.config = freshConfig;
-      if (freshState) cache.state = freshState;
+      // A pending unpersisted rotation is newer than the stored doc;
+      // a status reload must never discard it.
+      if (freshState && !cache.pendingStatePersist) cache.state = freshState;
       if (freshCredentials) cache.credentials = freshCredentials;
     }
   }
@@ -2126,7 +2369,12 @@ export async function epassportAdminSave(body, options = {}) {
   const stateSecret = envString(env, 'EPASSPORT_STATE_SECRET');
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
+    let adminLease = null;
     try {
+      // Cross-instance: admin mutation must not interleave with a
+      // check/login in another instance (reset resurrection, stale
+      // session surviving a new seed).
+      adminLease = await acquireStateLease(store, LEASE_WAIT_LONG_MS);
       const cache = getEpassportCache(env, options);
       // Read the stored config fresh for the merge (admin saves are
       // rare, and merging onto a within-TTL cached copy could revert a
@@ -2164,6 +2412,8 @@ export async function epassportAdminSave(body, options = {}) {
         return errorPayload(err.status, err.code, err.message);
       }
       return errorPayload(502, 'upstream_error', 'e-Passport admin save failed.');
+    } finally {
+      if (adminLease) await adminLease.release();
     }
   });
 }
@@ -2176,7 +2426,9 @@ export async function epassportAdminReset(options = {}) {
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
     const cache = getEpassportCache(env, options);
+    let adminLease = null;
     try {
+      adminLease = await acquireStateLease(store, LEASE_WAIT_LONG_MS);
       await storeWriteOr502(() => store.deleteDoc(CONFIG_ID));
       await storeWriteOr502(() => store.deleteDoc(STATE_ID));
       await storeWriteOr502(() => store.deleteDoc(CREDENTIALS_ID));
@@ -2205,6 +2457,8 @@ export async function epassportAdminReset(options = {}) {
         return errorPayload(err.status, err.code, err.message);
       }
       return errorPayload(502, 'upstream_error', 'e-Passport admin reset failed.');
+    } finally {
+      if (adminLease) await adminLease.release();
     }
   });
 }
@@ -2238,7 +2492,9 @@ export async function epassportAdminSaveCredentials(body, options = {}) {
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
     const cache = getEpassportCache(env, options);
+    let adminLease = null;
     try {
+      adminLease = await acquireStateLease(store, LEASE_WAIT_LONG_MS);
       const doc = encodeCredentialsDoc(values, env);
       await storeWriteOr502(() => store.saveDoc(CREDENTIALS_ID, doc));
       cache.credentials = credentialsEntry(
@@ -2253,6 +2509,7 @@ export async function epassportAdminSaveCredentials(body, options = {}) {
       }
       return errorPayload(502, 'upstream_error', 'Saved e-Passport login could not be stored.');
     } finally {
+      if (adminLease) await adminLease.release();
       values.password = '';
     }
   });
@@ -2266,7 +2523,9 @@ export async function epassportAdminRemoveCredentials(options = {}) {
   const store = resolveDocStore(env, options);
   return enqueueCheck(async () => {
     const cache = getEpassportCache(env, options);
+    let adminLease = null;
     try {
+      adminLease = await acquireStateLease(store, LEASE_WAIT_LONG_MS);
       await storeWriteOr502(() => store.deleteDoc(CREDENTIALS_ID));
       cache.credentials = emptyCredentialsEntry();
       const result = await buildAdminStatus(env, options);
@@ -2278,6 +2537,8 @@ export async function epassportAdminRemoveCredentials(options = {}) {
         return errorPayload(err.status, err.code, err.message);
       }
       return errorPayload(502, 'upstream_error', 'Saved e-Passport login could not be removed.');
+    } finally {
+      if (adminLease) await adminLease.release();
     }
   });
 }
@@ -2330,6 +2591,7 @@ function loginFailure(status, code, message, extra = {}) {
 }
 
 async function loginWithPassword(fetchImpl, values) {
+  const startedAtS = Date.now() / 1000;
   const form = {
     username: values.username,
     password: values.password,
@@ -2365,11 +2627,12 @@ async function loginWithPassword(fetchImpl, values) {
   const accessToken = typeof body.access_token === 'string' ? body.access_token.trim() : '';
   const refreshToken = typeof body.refresh_token === 'string' ? body.refresh_token.trim() : '';
   if (status >= 200 && status < 300 && accessToken && refreshToken) {
-    const parsedExpires = Number.parseInt(body.expires_in, 10);
+    const expiresIn = boundedExpiresIn(body.expires_in);
     return {
       accessToken,
       refreshToken,
-      expiresIn: Number.isFinite(parsedExpires) && parsedExpires > 0 ? parsedExpires : 899,
+      expiresIn,
+      accessExpiresAt: startedAtS + expiresIn,
     };
   }
   if (status >= 200 && status < 300) {
@@ -2458,7 +2721,9 @@ export async function epassportAdminLogin(body, options = {}) {
       cache.config = configEntryFresh;
       if (configEntryFresh.error) throw configEntryFresh.error;
       const stateEntryFresh = await fetchStateEntry(store, stateSecret);
-      cache.state = stateEntryFresh;
+      // Keep a pending unpersisted rotation until this login actually
+      // succeeds; a failed login must not discard the newest session.
+      if (!cache.pendingStatePersist) cache.state = stateEntryFresh;
       const credentialsFresh = await fetchCredentialsEntry(store, env);
       cache.credentials = credentialsFresh;
       const saved = credentialsFresh.value;
@@ -2508,12 +2773,14 @@ export async function epassportAdminLogin(body, options = {}) {
       const nextState = {
         refresh_token: exchanged.refreshToken,
         access_token: exchanged.accessToken,
-        access_expires_at: Date.now() / 1000 + exchanged.expiresIn,
+        access_expires_at: exchanged.accessExpiresAt,
         // Re-login must not lose the dedicated check draft.
-        check_draft_id: (stateEntryFresh.value && stateEntryFresh.value.check_draft_id) || '',
+        check_draft_id: (cache.state && cache.state.value.check_draft_id)
+          || (stateEntryFresh.value && stateEntryFresh.value.check_draft_id) || '',
       };
       const stateDoc = encodeStateDoc(nextState, stateSecret);
       try {
+        lease.assertHeld();
         await storeWriteOr502(() => store.saveDoc(STATE_ID, stateDoc));
       } catch {
         cache.state = stateEntry(nextState, true, Date.now() / 1000);
