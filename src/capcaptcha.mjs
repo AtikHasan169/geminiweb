@@ -703,8 +703,8 @@ export const CAP_PATHS = {
 import { Worker } from 'node:worker_threads';
 
 const HASHWX_WORKER_CODE = `
-const { parentPort, workerData } = require('node:worker_threads');
-const crypto = require('node:crypto');
+import { parentPort, workerData } from 'node:worker_threads';
+import crypto from 'node:crypto';
 (async () => {
   const { c, d, n, wasmBase64, maxHashes } = workerData;
   const bytes = Buffer.from(wasmBase64, 'base64');
@@ -808,6 +808,8 @@ export async function solveHashwxParallel(payload, options = {}) {
       }
       worker.once('message', (msg) => finish(resolve, msg));
       worker.once('error', (err) => finish(reject, err));
+      worker.once?.('exit', (code) => finish(reject,
+        new Error(`hashwx worker exited (${code}) without a result`)));
     });
   } catch (err) {
     // Never restart sequentially after a timeout/cancellation: the

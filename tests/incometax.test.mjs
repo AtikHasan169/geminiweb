@@ -1590,3 +1590,33 @@ test('cap deadline: success inside a short overall deadline still passes', async
   assert.equal(out.status, 200);
   assert.equal(out.payload.cap.failed_stage, null);
 });
+
+test('captcha reject: exactly one fresh cap token, retry succeeds', async () => {
+  const store = memStore();
+  const seq = [];
+  let challengeN = 0; let loginN = 0;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/checkhomosepense/challenge')) {
+      challengeN += 1; seq.push('challenge');
+      return jsonRes(200, { token: `challenge-${challengeN}`, format: 2, behavior: true,
+        expires: Date.now() + 120_000,
+        challenges: [{ protocol: 'hashwx', payload: { c: 'a'.repeat(64), d: 2, n: 16 } }] });
+    }
+    if (u.endsWith('/checkhomosepense/redeem')) {
+      seq.push('redeem');
+      const body = JSON.parse(init.body);
+      return jsonRes(200, { success: true, token: `cap-${body.token}`, expires: Date.now() + 120_000 });
+    }
+    loginN += 1; seq.push(`login:${init.headers['X-Cap-Token']}`);
+    if (loginN === 1) return jsonRes(403, { status: 'FAILED', message: 'Captcha verification failed' });
+    return jsonRes(200, bundle());
+  };
+  const out = await tax.incometaxAdminLogin(
+    { mobile: '01712345678', password: 'synthetic-pass' },
+    { store, env: ENV, fetchImpl, ...CAP_OPTS });
+  assert.equal(out.status, 200);
+  assert.equal(out.payload.login_ok, true);
+  assert.deepEqual(seq, ['challenge', 'redeem', 'login:cap-challenge-1',
+    'challenge', 'redeem', 'login:cap-challenge-2']);
+});
